@@ -55,6 +55,7 @@ fn nsec3_short_hash_keeps_miekg_fixed_length_octet() {
 }
 
 // RFC 4034 §3.1.5: Calendar RRSIG timestamps outside the serial window are rejected.
+// RFC 3597 §5: Generic RDATA for known types follows the type's wire layout.
 #[test]
 fn generic_known_types_follow_wire_layouts() {
     for (rtype, length, data, expected) in [

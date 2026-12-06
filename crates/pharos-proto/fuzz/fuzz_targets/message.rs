@@ -51,11 +51,13 @@ fuzz_target!(|wire: &[u8]| {
         }
         assert!(raw.is_empty());
     }
+    // RFC 1035 §4.1.1: QDCOUNT specifies the number of Question entries.
     if let Ok(message) = Message::parse(wire) {
         assert_eq!(
             message.questions().count(),
             usize::from(message.question_count())
         );
+        // RFC 1035 §4.1.3: RDLENGTH bounds each resource record's RDATA field.
         for record in message
             .answers()
             .chain(message.authorities())

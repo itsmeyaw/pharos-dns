@@ -63,6 +63,7 @@ fn compare(c: &mut Criterion) {
     let mut wire = Vec::with_capacity(512);
     c.bench_function("pharos/build_five_a", |b| {
         b.iter(|| {
+            // RFC 1035 §§3.4.1,4.1.1-4.1.3: This benchmark builds a header, Question, A records.
             let mut builder = MessageBuilder::new(&mut wire, 512, 0x1234, 0x8180).unwrap();
             builder.question(name, Type(1), Class(1)).unwrap();
             for i in 0..5 {

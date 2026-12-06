@@ -38,17 +38,21 @@ pub fn typify_response(message: Option<&Message<'_>>, now: i64) -> ResponseType 
     let Some(message) = message else {
         return ResponseType::OtherError;
     };
+    // RFC 2136 §2.2: UPDATE messages use opcode 5.
     if message.opcode() == Opcode::UPDATE {
         return ResponseType::Update;
     }
+    // RFC 1996 §3.2: NOTIFY transactions use the NOTIFY opcode.
     if message.opcode() == Opcode::NOTIFY
         || message
             .questions()
             .next()
+            // RFC 1995 §3: IXFR queries use QTYPE IXFR.
             .is_some_and(|q| matches!(q.qtype, Type::AXFR | Type::IXFR))
     {
         return ResponseType::Meta;
     }
+    // RFC 3225 §3: The DO bit indicates that the resolver can accept DNSSEC security RRs.
     if message.opt().is_some_and(|opt| opt.dnssec_ok())
         && message
             .answers()
@@ -66,6 +70,7 @@ pub fn typify_response(message: Option<&Message<'_>>, now: i64) -> ResponseType 
     {
         return ResponseType::OtherError;
     }
+    // RFC 1035 §4.1.1: RCODE states the response status.
     let rcode = message.rcode();
     if message.answer_count() > 0 {
         if rcode == Rcode::NOERROR {
@@ -96,6 +101,7 @@ pub fn typify_response(message: Option<&Message<'_>>, now: i64) -> ResponseType 
         ResponseType::NoData
     } else if rcode == Rcode::NXDOMAIN {
         ResponseType::NxDomain
+    // RFC 9520 §2.1: SERVFAIL signals a name-server processing failure.
     } else if matches!(rcode, Rcode::SERVFAIL | Rcode::NOTIMP | Rcode::REFUSED) {
         // RFC 9520 §§2.2, 3.2: REFUSED is a cacheable resolution failure.
         ResponseType::ServerError

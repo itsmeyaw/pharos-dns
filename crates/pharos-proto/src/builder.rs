@@ -146,13 +146,16 @@ impl<'a, B: MessageBuffer> MessageBuilder<'a, B> {
     /// opcode, RCODE and other flags in their respective header bit positions.
     /// Maximum sizes below 512 octets are treated as 512.
     // RFC 3226 §2.4: DNSSEC-capable servers can use UDP messages larger than 512 octets.
+    // RFC 1035 §4.2.2: The two-octet TCP length field caps DNS Messages at 65,535 octets.
     pub fn new(wire: &'a mut B, max_size: usize, id: u16, flags: u16) -> Result<Self, BuildError> {
+        // RFC 6891 §6.2.5: A UDP payload limit below 512 octets is treated as 512.
         if max_size > usize::from(u16::MAX) || max_size.max(MIN_MESSAGE_SIZE) > wire.max_capacity()
         {
             return Err(BuildError::InvalidMaxSize);
         }
         wire.clear_buffer();
         // RFC 1035 §4.1.1: the header starts with ID, flags, and four section counts.
+        // RFC 1035 §§2.3.2, 4.1.1: Encode header numeric fields most-significant octet first.
         wire.append_buffer(&id.to_be_bytes());
         // RFC 1035 §4.1.1: the reserved header Z bit is zero on the wire.
         wire.append_buffer(&(flags & !0x0040).to_be_bytes());
@@ -255,6 +258,7 @@ impl<'a, B: MessageBuffer> MessageBuilder<'a, B> {
         {
             return Err(BuildError::InvalidRdata);
         }
+        // RFC 4398 §4: a CERT RR must not carry more than 65,535 octets of RDATA.
         if rdata.len() > usize::from(u16::MAX) {
             return Err(BuildError::RdataTooLong);
         }
@@ -282,18 +286,21 @@ impl<'a, B: MessageBuffer> MessageBuilder<'a, B> {
         if rtype == Type::OPT && (index != 3 || self.has_opt || name.labels().next().is_some()) {
             return Err(BuildError::InvalidRdata);
         }
+        // RFC 1035 §4.1: Write sections in Question, Answer, Authority, Additional order.
         if index < self.section {
             return Err(BuildError::SectionOrder);
         }
         self.check_count(index)?;
         let start = self.wire.len();
         let slots = self.offset_count;
-        // RFC 1035 §4.1.3: each RR contains NAME, TYPE, CLASS, TTL, RDLENGTH, and RDATA.
+        // RFC 1035 §3.2.1: Each RR carries NAME, TYPE, CLASS, TTL, RDLENGTH, and RDATA.
         let result = (|| {
             self.write_name(name)?;
+            // RFC 1035 §2.3.2: Multi-octet numbers are sent most-significant octet first.
             self.write_bytes(&rtype.0.to_be_bytes())?;
             self.write_bytes(&class.0.to_be_bytes())?;
             // RFC 8767 §4: TTL is an unsigned duration; high-order-bit values remain positive.
+            // RFC 2181 §7.2: SOA TTLs are not required to be emitted as zero.
             self.write_bytes(&ttl.to_be_bytes())?;
             let length_offset = self.wire.len();
             self.write_bytes(&[0, 0])?;
@@ -378,6 +385,7 @@ impl<'a, B: MessageBuffer> MessageBuilder<'a, B> {
                     return Err(error);
                 }
                 // RFC 2181 §9: omitting optional Additional data alone does not set TC.
+                // RFC 1035 §4.1.1: Set TC when required response content is truncated.
                 if index < 3 {
                     self.wire[2] |= 0x02;
                 }
@@ -405,6 +413,7 @@ impl<'a, B: MessageBuffer> MessageBuilder<'a, B> {
         name: NameRef<'_>,
         compress: bool,
     ) -> Result<(), BuildError> {
+        // RFC 5936 §3.4: Match compressed AXFR name suffixes byte-for-byte to preserve label case.
         // RFC 4343 §4.1: Preserve label case when writing DNS names.
         for (index, label) in name.labels().enumerate() {
             let pointer = self.offsets[..self.offset_count]
@@ -430,6 +439,7 @@ impl<'a, B: MessageBuffer> MessageBuilder<'a, B> {
                 self.offsets[self.offset_count] = self.wire.len() as u16;
                 self.offset_count += 1;
             }
+            // RFC 6891 §5: Generate only standard labels; never generate deprecated Binary Labels.
             self.write_bytes(&[label.len() as u8])?;
             self.write_bytes(label)?;
         }

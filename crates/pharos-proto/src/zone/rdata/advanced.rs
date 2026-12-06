@@ -49,6 +49,7 @@ pub(super) fn parse(
                 let lat = coordinate(fields, &mut i, &mut index, 90, "N", "S", false)?;
                 let lon = coordinate(fields, &mut i, &mut index, 180, "E", "W", true)?;
                 let alt = at!(i, fields.get(i).ok_or("missing LOC altitude"))?;
+                // RFC 1876 §3: altitude takes an optional "m" suffix and may be negative.
                 let alt = at!(i, loc_float(alt.strip_suffix(['m', 'M']).unwrap_or(alt)))?;
                 i += 1;
                 // RFC 1876 §3: altitude is a signed centimeter offset from -100,000 meters.
@@ -81,6 +82,7 @@ pub(super) fn parse(
                 for (offset, (slot, field)) in precision.iter_mut().zip(&fields[i..]).enumerate() {
                     *slot = at!(i + offset, loc_precision(field))?;
                 }
+                // RFC 1876 §2: RDATA is VERSION 0, SIZE, HORIZ PRE, VERT PRE, then LAT, LON, ALT.
                 out.extend([0, precision[0], precision[1], precision[2]]);
                 out.extend(lat.to_be_bytes());
                 out.extend(lon.to_be_bytes());
@@ -88,6 +90,7 @@ pub(super) fn parse(
             }
             // RFC 8005 §5: HIP stores the HIT and public-key lengths before their octets.
             // RFC 8005 §6: HIP text uses an integer algorithm, hex HIT, Base64 key, and RVS names.
+            // RFC 8005 §3: The HIP RR is class independent, so parsing ignores the zone class.
             Type::HIP => {
                 // RFC 8005 §5.2: The PK algorithm is an octet, unchecked against the registry.
                 let algorithm = num!(0, number(field!(0, "missing HIP algorithm")))?;
@@ -115,6 +118,7 @@ pub(super) fn parse(
                 // RFC 8005 §5.5: The decoded key is written unchanged in its algorithm's format.
                 out.extend(key);
                 at!(2, check_size(&out))?;
+                // RFC 1035 §5.1: Relative domain names resolve against the current origin.
                 // RFC 8005 §4.1: RVS names use the origin, including the owner name.
                 for (offset, field) in fields[3..].iter().enumerate() {
                     // RFC 8005 §5.6: HIP appends uncompressed RVS names in preference order.
@@ -127,6 +131,7 @@ pub(super) fn parse(
             }
             // RFC 4398 §2: CERT contains a type, key tag, algorithm and base64 certificate.
             Type::CERT => {
+                // RFC 4398 §2.1: CERT type values 1–8, 253, and 254 have the listed mnemonics.
                 let cert_type = match field!(0, "missing CERT type") {
                     "PKIX" => 1,
                     "SPKI" => 2,
@@ -148,22 +153,25 @@ pub(super) fn parse(
                     dnssec_algorithm(field!(2, "missing CERT algorithm"), false)
                 )?);
                 let prefix = out.len();
+                // RFC 4398 §2.2: The certificate or CRL is Base64 in whitespace-split substrings.
                 out.extend(base64_tail(fields, 3).map_err(|(field, error)| {
                     index = field;
                     error
                 })?);
+                // RFC 4398 §4: CERT payload is limited to the 65,535-octet RDATA maximum.
                 check_tail_size(&out, prefix, fields, 3).map_err(|(field, error)| {
                     index = field;
                     error
                 })?;
             }
             // RFC 7477 §2.1.1.2.1: the Type Bit Map uses the NSEC wire encoding.
+            // RFC 7477 §2.1.2: CSYNC presents serial and flags as integers, then RRType mnemonics.
             Type::CSYNC => {
                 // RFC 7477 §2.1.1.1: SOA Serial is a 32-bit copy of the child-zone serial.
                 num!(0, put32(&mut out, field!(0, "missing CSYNC serial")))?;
                 // RFC 7477 §2.1.1.2: the Flags field occupies 16 bits.
                 let flags: u16 = num!(1, number(field!(1, "missing CSYNC flags")))?;
-                // RFC 7477 §2.1.1.2: IMMEDIATE and SOAMINIMUM are the two defined flags.
+                // RFC 7477 §6: only IMMEDIATE (bit 0) and SOAMINIMUM (bit 1) are registered flags.
                 if flags & !3 != 0 {
                     index = 1;
                     return Err("invalid CSYNC flags".into());
@@ -174,6 +182,7 @@ pub(super) fn parse(
                     index = fields.len();
                     return Err("CSYNC bitmap must not be empty".into());
                 }
+                // RFC 7477 §2.1.2: bitmap entries are RRType mnemonics or TYPEnnn (RFC 3597 §5).
                 for (offset, field) in fields[2..].iter().enumerate() {
                     if at!(offset + 2, type_code(field))? == 0 {
                         return Err("TYPE0 is not a bitmap RR type".into());
@@ -185,16 +194,18 @@ pub(super) fn parse(
             // RFC 8777 §4.3.1: AMTRELAY uses precedence, D-bit, type, and relay fields.
             Type::IPSECKEY | Type::AMTRELAY => {
                 // RFC 4025 §2.2: IPSECKEY precedence is an 8-bit value.
+                // RFC 8777 §4.2.1: AMTRELAY precedence is an 8-bit field.
                 out.push(num!(0, number(field!(0, "missing gateway precedence")))?);
                 let (kind, gateway) = if rtype == Type::IPSECKEY {
                     let kind = num!(1, number(field!(1, "missing gateway type")))?;
-                    // RFC 4025 §2.1: IPSECKEY gateway types are 0 through 3.
+                    // RFC 4025 §2.3: IPSECKEY gateway types are 0 through 3.
                     if kind > 3 {
                         index = 1;
                         return Err("invalid IPSECKEY gateway type".into());
                     }
                     out.push(kind);
                     // RFC 4025 §3.1: the algorithm is an unsigned integer without mnemonics.
+                    // RFC 4025 §2.1 (erratum 7402): the algorithm field is a full 8-bit octet.
                     out.push(num!(2, number(field!(2, "missing IPSECKEY algorithm")))?);
                     (kind, fields.get(3).copied().unwrap_or(""))
                 } else {
@@ -223,6 +234,7 @@ pub(super) fn parse(
                     3,
                     gateway_wire(&mut addr, kind, gateway, origin, raw_non_ascii,)
                 )?;
+                // RFC 8777 §4.3.1: AMTRELAY has exactly precedence, D-bit, type, and relay fields.
                 if rtype == Type::AMTRELAY && fields.len() > 4 {
                     index = 4;
                     return Err("extra AMTRELAY fields".into());
@@ -349,6 +361,7 @@ fn coordinate(
 ) -> Result<u32, String> {
     *error_index = *i;
     let deg: u32 = number(fields.get(*i).ok_or("missing LOC degrees")?)?;
+    // RFC 1876 §3: latitude degrees are 0 to 90 and longitude degrees 0 to 180.
     if deg > max {
         return Err("invalid LOC degrees".into());
     }
@@ -359,6 +372,7 @@ fn coordinate(
     let mut over_limit_index = *i;
     if !direction.eq_ignore_ascii_case(positive) && !direction.eq_ignore_ascii_case(negative) {
         let min: u32 = number(direction)?;
+        // RFC 1876 §3: minutes are 0 to 59.
         if min > 59 {
             return Err("invalid LOC minutes".into());
         }
@@ -390,6 +404,7 @@ fn coordinate(
         return Err("LOC coordinate out of range".into());
     }
     *i += 1;
+    // RFC 1876 §2: 2^31 is the equator or prime meridian; N and E are above it, S and W below.
     if direction.eq_ignore_ascii_case(positive) {
         Ok((1u32 << 31) + value)
     } else if direction.eq_ignore_ascii_case(negative) {
@@ -624,6 +639,7 @@ fn gateway_wire(
     // RFC 4025 §2.5: IP addresses use network-order octets and names use uncompressed wire form.
     match kind {
         // RFC 4025 §3.1: gateway type 0 requires "." when no gateway is indicated.
+        // RFC 8777 §4.3.1: AMTRELAY relay type 0 requires "." as the relay field.
         0 if field != "." => return Err("invalid empty gateway".into()),
         1 => {
             let ip: IpAddr = field.parse().map_err(|_| "invalid gateway IPv4")?;
@@ -639,6 +655,7 @@ fn gateway_wire(
         }
         3 if field.is_empty() => return Err("invalid gateway name".into()),
         // RFC 4025 §2.3: Gateway type 3 contains an uncompressed wire-format domain name.
+        // RFC 8777 §4.2.3: AMTRELAY relay type 3 is an uncompressed wire-encoded domain name.
         3 => name(out, field, origin, raw_non_ascii, 3)?,
         _ => {}
     }
@@ -670,6 +687,7 @@ fn apl(out: &mut Vec<u8>, field: &str) -> Result<(), String> {
             .to_vec(),
         _ => return Err("invalid APL family".into()),
     };
+    // RFC 3123 §4.1: IPv4 PREFIX is 0 to 32 bits (RFC 3123 §4.2: IPv6 is 0 to 128).
     if usize::from(prefix) > bytes.len() * 8 {
         return Err("invalid APL prefix".into());
     }
@@ -678,12 +696,14 @@ fn apl(out: &mut Vec<u8>, field: &str) -> Result<(), String> {
             return Err("APL address has host bits".into());
         }
     }
+    // RFC 3123 §4.1: No trailing zero octets in the AFDPART; AFDLENGTH is the shortest length.
     let used = bytes
         .iter()
         .rposition(|&byte| byte != 0)
         .map_or(0, |pos| pos + 1);
     out.extend(family.to_be_bytes());
     out.push(prefix);
+    // RFC 3123 §4: Byte 3 holds the N negation flag in bit 7 and AFDLENGTH in the low 7 bits.
     out.push((used as u8) | if negated { 0x80 } else { 0 });
     out.extend(&bytes[..used]);
     Ok(())

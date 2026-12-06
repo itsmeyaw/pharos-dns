@@ -84,7 +84,8 @@ impl<'a> SvcParams<'a> {
     }
 }
 
-// RFC 9460 §§2.4.1, 7.1.1: mandatory keys must exist, and no-default-alpn needs alpn.
+// RFC 9460 §§7.1.1, 8: no-default-alpn requires alpn, and every mandatory key must be present.
+// RFC 9460 §§2.4.3, 7.1.1: Mandatory keys must exist; no-default-alpn requires alpn.
 pub(crate) fn validate_svc_param_relations(bytes: &[u8]) -> Result<(), RdataError> {
     let mut rest = bytes;
     let mut mandatory = None;
@@ -217,8 +218,11 @@ pub(crate) fn compressible_names(
         | Type::MR => (0, 1, Some(0)),
         Type::MINFO | Type::RP => (0, 2, Some(0)),
         Type::SOA => (0, 2, Some(20)),
+        // RFC 6895 §3.1.4: AFSDB RDATA starts with a 16-bit subtype followed by a domain name.
         Type::MX | Type::AFSDB | Type::RT => (2, 1, Some(0)),
+        // RFC 2163 §4, RFC 3597 §4: PX has a 16-bit preference and two compressible names.
         Type::PX => (2, 2, Some(0)),
+        // RFC 2535 §4.1: SIG RDATA has an 18-octet fixed prefix followed by the signer's name.
         Type::SIG => (18, 1, None),
         Type::NXT => (0, 1, None),
         Type::SRV => (6, 1, Some(0)),
@@ -229,6 +233,7 @@ pub(crate) fn compressible_names(
             }
             (len - rest.len(), 1, Some(0))
         }
+        // RFC 2230 §3.1: KX names are never compressed; report no compressible names.
         _ => return Ok([None, None]),
     };
     let mut cursor = offset.checked_add(prefix).ok_or(RdataError)?;
@@ -262,6 +267,7 @@ fn valid_txt(mut bytes: &[u8]) -> Result<(), RdataError> {
 }
 
 // RFC 6840 §6.4: An NSEC3 type bitmap may be empty for an empty non-terminal.
+// RFC 5155 §3.2.1: NSEC3 Type Bit Maps use the canonical window encoding defined for NSEC.
 fn valid_bitmap(mut bytes: &[u8]) -> Result<(), RdataError> {
     // RFC 4034 §4.1.2: bitmap windows are ordered, 1–32 octets, and have no trailing zeros.
     let mut previous = None;
@@ -282,6 +288,7 @@ fn valid_bitmap(mut bytes: &[u8]) -> Result<(), RdataError> {
     Ok(())
 }
 
+// RFC 4034 §4.1.2 and RFC 7477 §2.1.1.2.1: These type bitmaps contain at least one window block.
 fn valid_nsec_bitmap(bytes: &[u8]) -> Result<(), RdataError> {
     if bytes.is_empty() {
         return Err(RdataError);
@@ -302,6 +309,7 @@ fn display_bitmap(f: &mut fmt::Formatter<'_>, mut bytes: &[u8]) -> fmt::Result {
                     let code = window * 256 + (index * 8 + bit) as u16;
                     // RFC 4034 §4.1.2: Receivers ignore the reserved TYPE0 bitmap bit.
                     if code != 0 {
+                        // RFC 5155 §3.3: Present unknown bitmap types using RFC 3597 TYPE syntax.
                         write!(f, " {}", Type(code))?;
                     }
                 }
@@ -391,6 +399,7 @@ fn display_bytes(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
     Ok(())
 }
 
+// RFC 1035 §3.3: Encode a character-string as one length octet followed by up to 255 data octets.
 fn write_character_string<B: MessageBuffer>(
     writer: &mut RdataWriter<'_, '_, B>,
     bytes: &[u8],
@@ -422,11 +431,13 @@ fn display_svc_key(f: &mut fmt::Formatter<'_>, key: u16) -> fmt::Result {
         5 => f.write_str("ech"),
         6 => f.write_str("ipv6hint"),
         7 => f.write_str("dohpath"),
+        // RFC 9540 §8.1: SvcParamKey 8 is registered as "ohttp".
         8 => f.write_str("ohttp"),
         _ => write!(f, "key{key}"),
     }
 }
 
+// RFC 9460 Appendix A.1: Escape SvcParamValue octets for zone-file presentation.
 fn display_svc_bytes(f: &mut fmt::Formatter<'_>, bytes: &[u8], alpn: bool) -> fmt::Result {
     for &byte in bytes {
         match byte {
@@ -447,6 +458,7 @@ fn display_svc_params(f: &mut fmt::Formatter<'_>, params: SvcParams<'_>) -> fmt:
         display_svc_key(f, key)?;
         f.write_str("=\"")?;
         match key {
+            // RFC 9460 §8: Present mandatory SvcParam keys as a comma-separated list.
             0 => {
                 for (i, pair) in value.chunks(2).enumerate() {
                     if i != 0 {
@@ -455,6 +467,7 @@ fn display_svc_params(f: &mut fmt::Formatter<'_>, params: SvcParams<'_>) -> fmt:
                     display_svc_key(f, u16::from_be_bytes([pair[0], pair[1]]))?;
                 }
             }
+            // RFC 9460 §§7.1.1, A.1: Present alpn as comma-separated IDs with list escaping.
             1 => {
                 let mut rest = value;
                 let mut first = true;
@@ -469,9 +482,13 @@ fn display_svc_params(f: &mut fmt::Formatter<'_>, params: SvcParams<'_>) -> fmt:
                 }
             }
             // RFC 9540 §4: The ohttp SvcParam has an empty presentation and wire value.
+            // RFC 9460 §7.1.1: no-default-alpn has an empty presentation value.
             2 | 8 => {}
+            // RFC 9460 §7.2: Present port values as decimal integers.
             3 => write!(f, "{}", u16::from_be_bytes([value[0], value[1]]))?,
+            // RFC 9460 §7.3: ipv4hint is presented as a comma-separated list of IPv4 addresses.
             4 => {
+                // RFC 9460 §7.3: Present IPv4 hints as a comma-separated address list.
                 for (i, ip) in value.chunks(4).enumerate() {
                     if i != 0 {
                         f.write_str(",")?;
@@ -486,6 +503,7 @@ fn display_svc_params(f: &mut fmt::Formatter<'_>, params: SvcParams<'_>) -> fmt:
                 6,
                 true,
             )?,
+            // RFC 9460 §7.3: ipv6hint is presented as a comma-separated list of IPv6 addresses.
             6 => {
                 for (i, ip) in value.chunks(16).enumerate() {
                     if i != 0 {
@@ -576,6 +594,7 @@ pub enum Rdata<'a> {
         target: NameRef<'a>,
         params: &'a [u8],
     },
+    // RFC 4034 §5.1: The DS algorithm field occupies one octet.
     Ds {
         key_tag: u16,
         algorithm: u8,
@@ -615,6 +634,7 @@ pub enum Rdata<'a> {
         next: NameRef<'a>,
         bitmap: &'a [u8],
     },
+    // RFC 5155 §3: NSEC3 RDATA is class independent.
     Nsec3 {
         hash_algorithm: u8,
         flags: u8,
@@ -661,11 +681,13 @@ pub enum Rdata<'a> {
 }
 
 impl<'a> Rdata<'a> {
+    // RFC 4034 §2: DNSKEY format is independent of RR class.
     /// Parses standalone data. Embedded compression pointers refer to `bytes`.
     pub fn parse(rtype: Type, bytes: &'a [u8]) -> Result<Self, RdataError> {
         Self::parse_in_message(rtype, bytes, 0, bytes.len())
     }
 
+    // RFC 1035 §3.3.14: TXT RDATA consists of one or more character-strings.
     /// Iterates over TXT character strings without copying. Returns `None` for
     /// other types; manually constructed malformed TXT data stops at the error.
     pub fn txt_strings(&self) -> Option<impl Iterator<Item = &'a [u8]>> {
@@ -679,6 +701,7 @@ impl<'a> Rdata<'a> {
         }))
     }
 
+    // RFC 9460 §2.2: Expose SvcParams only after framing and value validation.
     /// Returns validated service parameters, or `None` for other or malformed data.
     pub fn svc_params(&self) -> Option<SvcParams<'a>> {
         match *self {
@@ -688,6 +711,7 @@ impl<'a> Rdata<'a> {
     }
 
     // RFC 1035 §3.3: Standard RR RDATA formats are identical across classes.
+    // RFC 8976 §2: Parse ZONEMD by RR type; RDATA is class-independent.
     pub(crate) fn parse_in_message(
         rtype: Type,
         wire: &'a [u8],
@@ -704,15 +728,17 @@ impl<'a> Rdata<'a> {
             return Err(RdataError);
         }
         match rtype {
-            // RFC 1035 §3.4.1: A RDATA is a four-octet Internet address.
+            // RFC 1034 §3.6: IN-class A RDATA is a 32-bit Internet address.
+            // RFC 3596 §1: Existing IPv4 address support remains alongside AAAA.
             Type::A => Ok(Self::A(Ipv4Addr::from(
                 <[u8; 4]>::try_from(bytes).map_err(|_| RdataError)?,
             ))),
-            // RFC 3596 §2.2: AAAA RDATA is a 128-bit IPv6 address in network order.
+            // RFC 3596 §2.1: AAAA stores one IPv6 address per record.
             Type::AAAA => Ok(Self::Aaaa(Ipv6Addr::from(
                 <[u8; 16]>::try_from(bytes).map_err(|_| RdataError)?,
             ))),
             // RFC 1035 §3.3.1: CNAME RDATA names the canonical domain name.
+            // RFC 6672 §2.1: DNAME handling does not depend on DNS class.
             Type::NS | Type::CNAME | Type::DNAME | Type::PTR => {
                 let name = NameRef::parse(wire, offset).map_err(|_| RdataError)?;
                 if name.wire_len() != len {
@@ -811,6 +837,7 @@ impl<'a> Rdata<'a> {
                     target: &bytes[4..],
                 })
             }
+            // RFC 2782 §The "Weight" field: Weight is an unsigned 16-bit network-order value.
             // RFC 2782 §The format of the SRV RR: SRV has priority, weight, port, and target.
             Type::SRV => {
                 let header = bytes.get(..6).ok_or(RdataError)?;
@@ -853,11 +880,13 @@ impl<'a> Rdata<'a> {
             }
             // RFC 9460 §2.2: SVCB RDATA contains priority, target, and SvcParams.
             // RFC 9460 §6: SVCB and HTTPS use the same RDATA processing.
+            // RFC 9460 §14.3: SVCB and HTTPS share the Service Parameter Keys registry.
             Type::SVCB | Type::HTTPS => {
                 let header = bytes.get(..2).ok_or(RdataError)?;
                 let priority = u16::from_be_bytes([header[0], header[1]]);
                 let target = NameRef::parse(wire, offset + 2).map_err(|_| RdataError)?;
                 let params = bytes.get(2 + target.wire_len()..).ok_or(RdataError)?;
+                // RFC 9460 §9: HTTPS RRs permit all SvcParam keys defined by the HTTP mapping.
                 SvcParams::parse(params)?;
                 Ok(if rtype == Type::SVCB {
                     Self::Svcb {
@@ -962,13 +991,15 @@ impl<'a> Rdata<'a> {
             // RFC 5155 §3.2: NSEC3 adds a next hash and bitmap after the salt.
             // RFC 5155 §4.2: NSEC3PARAM ends after its length-prefixed salt.
             // RFC 5155 §4.1: NSEC3PARAM mirrors the first four NSEC3 RDATA fields.
+            // RFC 5155 §4: NSEC3PARAM RDATA is class-independent.
             Type::NSEC3 | Type::NSEC3PARAM => {
                 let h = bytes.get(..4).ok_or(RdataError)?;
                 let (salt, rest) = character_string(&bytes[4..])?;
                 // RFC 5155 §4.1.1: NSEC3PARAM carries an NSEC3 hash-algorithm identifier.
+                // RFC 5155 §4.1.3: Iterations counts additional hash operations.
                 let (hash_algorithm, flags, iterations) =
                     (h[0], h[1], u16::from_be_bytes([h[2], h[3]]));
-                // RFC 5155 §3.1.2: only NSEC3 Opt-Out bit is defined.
+                // RFC 5155 §3.1.2.1: The sole Opt-Out flag occupies the least significant bit.
                 if rtype == Type::NSEC3 && flags & !1 != 0 {
                     return Err(RdataError);
                 }
@@ -1003,6 +1034,7 @@ impl<'a> Rdata<'a> {
             }
             // RFC 7477 §2.1.1.2: IMMEDIATE and SOAMINIMUM are the two defined flags.
             Type::CSYNC => {
+                // RFC 7477 §2.1.1: CSYNC has a 32-bit serial, 16-bit flags, and type bitmap.
                 let header = bytes.get(..6).ok_or(RdataError)?;
                 let flags = u16::from_be_bytes([header[4], header[5]]);
                 let bitmap = bytes.get(6..).ok_or(RdataError)?;
@@ -1013,6 +1045,7 @@ impl<'a> Rdata<'a> {
                 Ok(Self::Unknown(rtype, bytes))
             }
             // RFC 6698 §2.1.4: TLSA association data is the unparsed remainder after fixed fields.
+            // RFC 6698 §2.1: TLSA RDATA has three one-octet fields followed by association data.
             Type::TLSA => {
                 let h = bytes.get(..3).ok_or(RdataError)?;
                 Ok(Self::Tlsa {
@@ -1026,14 +1059,17 @@ impl<'a> Rdata<'a> {
             Type::SSHFP => {
                 let h = bytes.get(..2).ok_or(RdataError)?;
                 Ok(Self::Sshfp {
+                    // RFC 4255 §§3.1.1–3.1.2: Keep algorithm and fingerprint-type octets as-is.
                     algorithm: h[0],
                     fingerprint_type: h[1],
+                    // RFC 4255 §3.1.3: Fingerprint is an opaque RDATA octet string.
                     fingerprint: &bytes[2..],
                 })
             }
             // RFC 8976 §2.2.4: a ZONEMD digest is at least 12 octets.
             Type::ZONEMD => {
                 let h = bytes.get(..18).ok_or(RdataError)?;
+                // RFC 8976 §2.2.3: SHA384 and SHA512 ZONEMD digests have exact lengths.
                 let expected = match h[5] {
                     1 => Some(48),
                     2 => Some(64),
@@ -1047,8 +1083,10 @@ impl<'a> Rdata<'a> {
                     serial: u32::from_be_bytes([h[0], h[1], h[2], h[3]]),
                     // RFC 8976 §2.2.2: Scheme is an 8-bit unsigned method identifier.
                     scheme: h[4],
+                    // RFC 8976 §2.2.3: Hash Algorithm is an 8-bit unsigned identifier.
                     hash_algorithm: h[5],
                     // RFC 8976 §2.2.3: SHA384 and SHA512 digests are not truncated.
+                    // RFC 8976 §2.2.4: Digest is the RDATA remainder after its six-octet prefix.
                     digest: &bytes[6..],
                 })
             }
@@ -1081,6 +1119,7 @@ impl<'a> Rdata<'a> {
             _ if unsupported_name_type(rtype) => Err(RdataError),
             // shortcut: other record types stay opaque, add typed formats before zone parsing.
             // RFC 4701 §3.1: DHCID RDATA stays opaque bytes, not parsed.
+            // RFC 1035 §3.3.10: NULL RDATA carries arbitrary opaque octets.
             _ => Ok(Self::Unknown(rtype, bytes)),
         }
     }
@@ -1131,7 +1170,7 @@ impl<'a> Rdata<'a> {
             Self::A(addr) => writer.write_bytes(&addr.octets()),
             // RFC 3596 §2.2: AAAA RDATA is a 128-bit IPv6 address in network order.
             Self::Aaaa(addr) => writer.write_bytes(&addr.octets()),
-            // RFC 3597 §4: Embedded names in RFC 1035 well-known RDATA may be compressed.
+            // RFC 1035 §3.3: NS, CNAME, and PTR RDATA name fields may be compressed.
             Self::Ns(name) | Self::Cname(name) | Self::Ptr(name) => writer.write_name(*name),
             // RFC 6672 §2.1 and §2.5: DNAME target names must not be compressed.
             Self::Dname(name) => writer.write_uncompressed_name(*name),
@@ -1194,6 +1233,7 @@ impl<'a> Rdata<'a> {
                 writer.write_bytes(&weight.to_be_bytes())?;
                 writer.write_bytes(target)
             }
+            // RFC 2782 §The format of the SRV RR: Encode priority, weight, port, then target.
             Self::Srv {
                 priority,
                 weight,
@@ -1203,7 +1243,7 @@ impl<'a> Rdata<'a> {
                 writer.write_bytes(&priority.to_be_bytes())?;
                 writer.write_bytes(&weight.to_be_bytes())?;
                 writer.write_bytes(&port.to_be_bytes())?;
-                // RFC 3597 §4: SRV target names are not compressed by senders.
+                // RFC 2782 §The format of the SRV RR: Do not compress the Target name.
                 writer.write_uncompressed_name(*target)
             }
             Self::Naptr {
@@ -1244,6 +1284,7 @@ impl<'a> Rdata<'a> {
                 writer.write_uncompressed_name(*target)?;
                 writer.write_bytes(params)
             }
+            // RFC 4034 §5.1: DS RDATA contains key tag, algorithm, digest type, and digest.
             // RFC 7344 §3.1: CDS RDATA uses the DS wire format.
             Self::Ds {
                 key_tag,
@@ -1284,6 +1325,7 @@ impl<'a> Rdata<'a> {
                 writer.write_bytes(&[*protocol, *algorithm])?;
                 writer.write_bytes(public_key)
             }
+            // RFC 4034 §3.1: Encode RRSIG fields in their specified wire order and widths.
             Self::Rrsig {
                 type_covered,
                 algorithm,
@@ -1297,6 +1339,7 @@ impl<'a> Rdata<'a> {
             } => {
                 writer.write_bytes(&type_covered.0.to_be_bytes())?;
                 writer.write_bytes(&[*algorithm, *labels])?;
+                // RFC 4034 §3.1.5: Encode signature times as 32-bit network-order seconds.
                 for value in [original_ttl, expiration, inception] {
                     writer.write_bytes(&value.to_be_bytes())?;
                 }
@@ -1348,6 +1391,7 @@ impl<'a> Rdata<'a> {
                 write_character_string(writer, salt)
             }
             // RFC 6698 §2.1.4: TLSA association data follows the three fixed fields verbatim.
+            // RFC 6698 §2.1: TLSA has three one-octet fields, then association data.
             Self::Tlsa {
                 usage,
                 selector,
@@ -1386,6 +1430,7 @@ impl<'a> Rdata<'a> {
                 {
                     return Err(BuildError::InvalidRdata);
                 }
+                // RFC 8976 §2.2.1: Encode Serial as a 32-bit unsigned network-order integer.
                 writer.write_bytes(&serial.to_be_bytes())?;
                 writer.write_bytes(&[*scheme, *hash_algorithm])?;
                 writer.write_bytes(digest)
@@ -1476,6 +1521,7 @@ impl<'a> Rdata<'a> {
                 writer.write_bytes(bytes)
             }
             // RFC 3597 §3: Unknown RDATA is transmitted unchanged as binary data.
+            // RFC 3597 §4: Do not compress names in opaque RDATA.
             Self::Unknown(_, bytes) => writer.write_bytes(bytes),
         }
     }
@@ -1484,16 +1530,21 @@ impl<'a> Rdata<'a> {
 impl fmt::Display for Rdata<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            // RFC 1035 §3.4.1: Present an A address as four dotted-decimal octets.
             Self::A(addr) => write!(f, "{addr}"),
             // RFC 5952 §4.3: Display hexadecimal letters in lowercase.
+            // RFC 5952 §4.2.1: Use "::" to shorten IPv6 text as much as possible.
             Self::Aaaa(addr) => write!(f, "{addr}"),
+            // RFC 1035 §5.1: Present embedded domain names using master-file name syntax.
             Self::Ns(name) | Self::Cname(name) | Self::Dname(name) | Self::Ptr(name) => {
                 write!(f, "{name}")
             }
+            // RFC 1035 §3.3.9: Present MX preference followed by exchange name.
             Self::Mx {
                 preference,
                 exchange,
             } => write!(f, "{preference} {exchange}"),
+            // RFC 1035 §3.3.13: Present SOA names followed by five unsigned decimal fields.
             Self::Soa {
                 mname,
                 rname,
@@ -1506,6 +1557,7 @@ impl fmt::Display for Rdata<'_> {
                 f,
                 "{mname} {rname} {serial} {refresh} {retry} {expire} {minimum}"
             ),
+            // RFC 1035 §3.3.14: Present each TXT character-string as a quoted string.
             &Self::Txt(mut bytes) => {
                 if valid_txt(bytes).is_err() {
                     return write!(f, "{}", Self::Unknown(Type::TXT, bytes));
@@ -1522,6 +1574,7 @@ impl fmt::Display for Rdata<'_> {
                 }
                 Ok(())
             }
+            // RFC 1035 §3.3.2: Present HINFO CPU and OS character-strings in order.
             Self::Hinfo { cpu, os } => {
                 display_quoted(f, cpu)?;
                 f.write_str(" ")?;
@@ -1545,12 +1598,14 @@ impl fmt::Display for Rdata<'_> {
                 write!(f, "{priority} {weight} ")?;
                 display_octets(f, target)
             }
+            // RFC 2782 §The format of the SRV RR: Present priority, weight, port, and target.
             Self::Srv {
                 priority,
                 weight,
                 port,
                 target,
             } => {
+                // RFC 2782 §The format of the SRV RR: Present priority, weight, port, and target.
                 write!(f, "{priority} {weight} {port} {target}")
             }
             Self::Naptr {
@@ -1570,6 +1625,7 @@ impl fmt::Display for Rdata<'_> {
                 display_quoted(f, regexp)?;
                 write!(f, " {replacement}")
             }
+            // RFC 9460 §2.1: Present SVCB and HTTPS as SvcPriority, TargetName, and SvcParams.
             Self::Svcb {
                 priority,
                 target,
@@ -1580,6 +1636,7 @@ impl fmt::Display for Rdata<'_> {
                 target,
                 params,
             } => {
+                // RFC 9460 §2.1: Present SVCB priority and TargetName before SvcParams.
                 write!(f, "{priority} {target}")?;
                 match SvcParams::parse(params) {
                     Ok(params) => display_svc_params(f, params),
@@ -1616,6 +1673,7 @@ impl fmt::Display for Rdata<'_> {
                 public_key,
             } => {
                 // RFC 4034 §2.2: The DNSKEY public key uses Base64 presentation.
+                // RFC 4034 §2.2: Present DNSKEY flags, protocol, and algorithm in decimal.
                 write!(f, "{flags} {protocol} {algorithm} ")?;
                 display_base(
                     f,
@@ -1694,6 +1752,7 @@ impl fmt::Display for Rdata<'_> {
                     display_hex(f, salt)
                 }
             }
+            // RFC 6698 §2.2: Present TLSA association data as hexadecimal.
             Self::Tlsa {
                 usage,
                 selector,

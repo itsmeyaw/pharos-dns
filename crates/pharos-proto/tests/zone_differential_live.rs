@@ -703,6 +703,7 @@ fn documented_generic_divergence(case: &Case, miekg: &str, pharos: &str) -> Opti
     let kind = mutation;
     if matches!(kind, "empty" | "octet" | "bad-length" | "truncated-pointer")
         || kind.starts_with("pointer-")
+        // RFC 6891 §6.1.1: OPT RRs are transaction-only; MUST NOT be stored in master files.
         || kind.starts_with("edns-")
         || kind == "mx-pointer-forward"
     {

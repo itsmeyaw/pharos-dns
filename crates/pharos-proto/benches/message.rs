@@ -3,6 +3,7 @@ use pharos_proto::{Class, Message, MessageBuilder, Name, NameRef, Section, Type}
 use std::hint::black_box;
 
 fn message_benchmarks(criterion: &mut Criterion) {
+    // RFC 1035 §§4.1.1-4.1.2: This query fixture encodes a DNS header and Question.
     let query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03www\x07example\x03com\0\x00\x01\x00\x01";
     criterion.bench_function("message/parse_query", |bencher| {
         bencher.iter(|| Message::parse(black_box(query)).unwrap())
@@ -29,6 +30,7 @@ fn message_benchmarks(criterion: &mut Criterion) {
     let mut wire = Vec::with_capacity(512);
     criterion.bench_function("message/build_five_a", |bencher| {
         bencher.iter(|| {
+            // RFC 1035 §§3.4.1,4.1.1-4.1.3: This fixture builds a header, Question, and A records.
             let mut builder = MessageBuilder::new(&mut wire, 512, 0x1234, 0x8180).unwrap();
             builder.question(name, Type(1), Class(1)).unwrap();
             for i in 0..5 {
@@ -73,6 +75,7 @@ fn message_benchmarks(criterion: &mut Criterion) {
 fn large_response() -> Vec<u8> {
     let name = NameRef::parse(b"\x01a\0", 0).unwrap();
     let mut wire = Vec::with_capacity(usize::from(u16::MAX));
+    // RFC 1035 §§3.4.1,4.1.1-4.1.3: This fixture builds a DNS header, Question, and A records.
     let mut builder =
         MessageBuilder::new(&mut wire, usize::from(u16::MAX), 0x1234, 0x8180).unwrap();
     builder.question(name, Type::A, Class::IN).unwrap();
@@ -94,6 +97,7 @@ fn large_response() -> Vec<u8> {
     wire
 }
 
+// RFC 1035 §§4.1.1-4.1.4: This fixture encodes a DNS Message with backward compression pointers.
 fn pointer_chain_message(repeated_names: usize) -> Vec<u8> {
     let additional_count = u16::try_from(repeated_names + 1).unwrap();
     let mut wire = Vec::with_capacity(1024);

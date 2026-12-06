@@ -42,6 +42,7 @@ impl<'a> EdnsOptions<'a> {
             if remaining.len() - 4 < len {
                 return Err(EdnsOptionError::Truncated);
             }
+            // RFC 8914 §2: Parse EXTRA-TEXT from length-bounded EDE data, not a terminator scan.
             parse_option(code, &remaining[4..4 + len])?;
             remaining = &remaining[4 + len..];
         }
@@ -161,6 +162,7 @@ impl ClientSubnet {
 pub enum EdnsOption<'a> {
     Nsid(&'a [u8]),
     Cookie(&'a [u8]),
+    // RFC 9103 §7.8: Represent EDE options used by XoT messages.
     ExtendedError {
         info_code: u16,
         extra_text: &'a [u8],
@@ -178,8 +180,9 @@ pub enum EdnsOption<'a> {
 impl EdnsOption<'_> {
     pub fn code(&self) -> u16 {
         match self {
-            // RFC 5001 §2.3: NSID uses EDNS option code 3.
+            // RFC 5001 §4: IANA allocated EDNS option code 3 for the NSID option.
             Self::Nsid(_) => 3,
+            // RFC 7873 §4: COOKIE uses EDNS option code 10.
             Self::Cookie(_) => 10,
             // RFC 8914 §2: EDE uses EDNS option code 15.
             Self::ExtendedError { .. } => 15,
@@ -258,6 +261,7 @@ fn parse_option(code: u16, data: &[u8]) -> Result<EdnsOption<'_>, EdnsOptionErro
     Ok(match code {
         // RFC 5001 §2.3: NSID option data is an opaque byte string.
         3 => EdnsOption::Nsid(data),
+        // RFC 7873 §8: DNS COOKIE uses EDNS option code 10.
         10 => EdnsOption::Cookie(data),
         12 => EdnsOption::Padding(data),
         // RFC 8914 §2: EDE starts with a 16-bit info code followed by optional text.
@@ -280,6 +284,7 @@ fn parse_option(code: u16, data: &[u8]) -> Result<EdnsOption<'_>, EdnsOptionErro
             [hi, lo] => EdnsOption::TcpKeepalive(Some(u16::from_be_bytes([*hi, *lo]))),
             _ => return Err(invalid()),
         },
+        // RFC 7871 §6: ECS FAMILY is 1 or 2, PREFIX-LENGTHs fit it, OPTION-LENGTH is exact.
         8 => {
             if data.len() < 4 {
                 return Err(invalid());
@@ -287,6 +292,7 @@ fn parse_option(code: u16, data: &[u8]) -> Result<EdnsOption<'_>, EdnsOptionErro
             let family = u16::from_be_bytes([data[0], data[1]]);
             let source_prefix = data[2];
             let scope_prefix = data[3];
+            // RFC 7871 §7.2.1: An ECS option with unknown FAMILY is malformed; send FORMERR.
             let bits = match family {
                 1 => 32,
                 2 => 128,
@@ -317,6 +323,7 @@ fn parse_option(code: u16, data: &[u8]) -> Result<EdnsOption<'_>, EdnsOptionErro
                 address,
             })
         }
+        // RFC 6891 §6.1.2: Ignore unknown option semantics; keep the payload as opaque bytes.
         _ => EdnsOption::Unknown { code, data },
     })
 }
@@ -377,6 +384,7 @@ fn hex(f: &mut fmt::Formatter<'_>, data: &[u8], upper: bool) -> fmt::Result {
 
 // RFC 9824 §9: EDE INFO-CODE 30 means Invalid Query Type.
 const EDE_DESCRIPTIONS: [&str; 31] = [
+    // RFC 8914 §4: INFO-CODE values 0 through 24 map to the listed EDE descriptions.
     "Other",
     "Unsupported DNSKEY Algorithm",
     "Unsupported DS Digest Type",
@@ -387,10 +395,15 @@ const EDE_DESCRIPTIONS: [&str; 31] = [
     "Signature Expired",
     "Signature Not Yet Valid",
     "DNSKEY Missing",
+    // RFC 8914 §4.11: EDE INFO-CODE 10 denotes RRSIGs Missing.
     "RRSIGs Missing",
+    // RFC 8914 §4.12: EDE INFO-CODE 11 denotes No Zone Key Bit Set.
     "No Zone Key Bit Set",
+    // RFC 8914 §4.13: EDE INFO-CODE 12 denotes NSEC Missing.
     "NSEC Missing",
+    // RFC 8914 §4.14: EDE INFO-CODE 13 denotes Cached Error.
     "Cached Error",
+    // RFC 8914 §4.15: EDE INFO-CODE 14 denotes Not Ready.
     "Not Ready",
     "Blocked",
     "Censored",
@@ -403,7 +416,9 @@ const EDE_DESCRIPTIONS: [&str; 31] = [
     "Network Error",
     "Invalid Data",
     "Signature Expired Before Valid",
+    // RFC 9250 §8.3: EDE INFO-CODE 26 means Too Early.
     "Too Early",
+    // RFC 9276 §6: EDE INFO-CODE 27 means Unsupported NSEC3 Iterations Value.
     "Unsupported NSEC3 Iterations Value",
     "Unable To Conform To Policy",
     "Synthesized",

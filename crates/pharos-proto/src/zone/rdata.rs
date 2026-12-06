@@ -117,6 +117,7 @@ fn parse_rdata_inner(
             *index = fields.len();
             return Err("missing generic RDATA length".into());
         }
+        // RFC 3597 §5: Generic RDATA length is an unsigned decimal octet count.
         let len: u16 = num!(1, number(fields[1]))?;
         // RFC 3597 §5: Every generic hexadecimal word has an even digit count.
         if let Some((field, _)) = fields
@@ -165,6 +166,7 @@ fn parse_rdata_inner(
             );
         }
         // RFC 5952 §4: accept every legitimate RFC 4291 IPv6 text form when parsing addresses.
+        // RFC 3596 §2.4: Master-file AAAA data uses IPv6 address text.
         Type::AAAA => {
             at!(fields.len().min(1), count(fields, 1))?;
             *index = 0;
@@ -179,11 +181,13 @@ fn parse_rdata_inner(
         // RFC 1035 §3.3: domain names in RDATA are encoded as uncompressed names.
         // RFC 6672 §2.1: DNAME RDATA contains one fully qualified target name.
         // RFC 1034 §3.6.2: CNAME RDATA identifies the canonical name of an alias.
+        // RFC 1035 §§3.3.11–3.3.12: NS and PTR RDATA each contain one domain name.
         Type::NS | Type::CNAME | Type::PTR | Type::DNAME => {
             at!(fields.len().min(1), count(fields, 1))?;
             at!(0, name(&mut out, fields[0], origin, raw_non_ascii, 0))?;
         }
         Type::MX => {
+            // RFC 1035 §3.3.9: MX RDATA contains a 16-bit preference and an exchange domain name.
             at!(fields.len().min(2), count(fields, 2))?;
             num!(0, put16(&mut out, fields[0]))?;
             at!(1, name(&mut out, fields[1], origin, raw_non_ascii, 1))?;
@@ -202,7 +206,7 @@ fn parse_rdata_inner(
             }
         }
         // RFC 4408 §3.1.1: SPF uses TXT's character-string layout.
-        // RFC 7208 §3.1: SPF uses TXT layout for CoreDNS compatibility (ADR 0002).
+        // RFC 7208 §14.1: SPF RDATA matches TXT; TYPE99 stays for CoreDNS compat (ADR 0002).
         Type::TXT | Type::SPF => {
             for (i, field) in fields.iter().enumerate() {
                 let data = at!(i, unescape(field))?;
@@ -223,7 +227,7 @@ fn parse_rdata_inner(
                 length_bytes(&mut out, &value)?;
             }
         }
-        // RFC 2782 §3 and RFC 3403 §4.3: SRV and NAPTR use 16-bit integers.
+        // RFC 2782 §The format of the SRV RR and RFC 3403 §4.3: SRV and NAPTR use 16-bit integers.
         // RFC 2782 §The format of the SRV RR: SRV has priority, weight, port, and target.
         Type::SRV => {
             at!(fields.len().min(4), count(fields, 4))?;
@@ -263,6 +267,7 @@ fn parse_rdata_inner(
             if tag.is_empty() || !tag.iter().all(u8::is_ascii_alphanumeric) {
                 return Err("invalid CAA tag".into());
             }
+            // RFC 8659 §4.1: Records MUST clear the reserved flag bits (all but bit 0).
             if flag & 0x7f != 0 {
                 return Err("invalid CAA flags".into());
             }
@@ -274,8 +279,10 @@ fn parse_rdata_inner(
         // RFC 7553 §4.5: URI RDATA is two 16-bit integers followed by Target octets.
         Type::URI => {
             at!(fields.len().min(3), count(fields, 3))?;
+            // RFC 7553 §§4.2-4.3: Priority and Weight each range from 0 through 65535.
             num!(0, put16(&mut out, fields[0]))?;
             num!(1, put16(&mut out, fields[1]))?;
+            // RFC 7553 §4.4: Target is not a <character-string>, so it has no 255-octet limit.
             let target = at!(2, unescape(fields[2]))?;
             // RFC 7553 §4.4: URI Target must contain at least one octet.
             if target.is_empty() {
@@ -313,18 +320,20 @@ fn parse_rdata_inner(
                 return Err("invalid DNSKEY flags".into());
             }
             out.extend(flags.to_be_bytes());
+            // RFC 4034 §2.2: The DNSKEY protocol field is an unsigned decimal integer, value 3.
             let protocol: u8 = num!(1, number(fields[1]))?;
             if protocol != 3 {
                 return Err("DNSKEY protocol must be 3".into());
             }
             out.push(protocol);
             out.push(num!(2, dnssec_algorithm(fields[2], true))?);
+            // RFC 4034 §2.2: Whitespace may separate chunks of DNSKEY Base64 text.
             out.extend(at!(
                 base64_error_index(fields, 3),
                 base64(&fields[3..].concat())
             )?);
         }
-        // RFC 6698 §2.2, RFC 8162 §2 and RFC 4255 §3: association data is hexadecimal.
+        // RFC 6698 §2.2, RFC 8162 §2 and RFC 4255 §3.2: association data is hexadecimal.
         Type::TLSA | Type::SMIMEA | Type::SSHFP => {
             let prefix = if rtype == Type::SSHFP { 2 } else { 3 };
             if fields.len() <= prefix {
@@ -350,6 +359,7 @@ fn parse_rdata_inner(
             out.push(num!(1, number(fields[1]))?);
             out.push(num!(2, number(fields[2]))?);
             let digest = at!(hex_error_index(fields, 3), hex(&fields[3..].concat()))?;
+            // RFC 8976 §2.2.3: SHA384 and SHA512 ZONEMD digests use full, fixed-length outputs.
             let expected = match out[5] {
                 1 => Some(48),
                 2 => Some(64),
@@ -367,9 +377,13 @@ fn parse_rdata_inner(
                 *index = fields.len();
                 return Err("missing RRSIG fields".into());
             }
+            // RFC 2535 §4.1.1: SIG Type Covered is the 16-bit type of the covered RRs.
             out.extend(at!(0, type_code(fields[0]))?.to_be_bytes());
+            // RFC 2535 §4.1.2: SIG Algorithm is one octet numbered as in RFC 2535 §3.2.
             out.push(num!(1, dnssec_algorithm(fields[1], false))?);
+            // RFC 2535 §4.1.3: SIG Labels is a one-octet owner label count, without root and "*".
             out.push(num!(2, number(fields[2]))?);
+            // RFC 2535 §4.1.4: SIG Original TTL is a 32-bit field kept apart from the cached TTL.
             num!(3, put32(&mut out, fields[3]))?;
             out.extend(num!(4, timestamp(fields[4], timestamp_now))?.to_be_bytes());
             out.extend(num!(5, timestamp(fields[5], timestamp_now))?.to_be_bytes());
@@ -386,6 +400,7 @@ fn parse_rdata_inner(
                 *index = fields.len();
                 return Err("NSEC bitmap must not be empty".into());
             }
+            // RFC 4034 §4.2: The NSEC Next Domain Name field is represented as a domain name.
             at!(0, name(&mut out, fields[0], origin, raw_non_ascii, 0))?;
             for (i, field) in fields[1..].iter().enumerate() {
                 if at!(i + 1, type_code(field))? == 0 {
@@ -394,7 +409,7 @@ fn parse_rdata_inner(
             }
             bitmap(&mut out, &fields[1..])?;
         }
-        // RFC 5155 §4.3: NSEC3PARAM uses decimal fields and hex salt; "-" is empty salt.
+        // RFC 5155 §§3.3, 4.3: NSEC3/NSEC3PARAM use decimal fields, hex salt; "-" is empty salt.
         Type::NSEC3 | Type::NSEC3PARAM => {
             let required = if rtype == Type::NSEC3 { 5 } else { 4 };
             if fields.len() < required || (rtype == Type::NSEC3PARAM && fields.len() != required) {
@@ -555,6 +570,7 @@ fn generic_rdata(rtype: Type, data: &[u8]) -> Result<Vec<u8>, String> {
         // RFC 3123 §4: APL RDATA consists of zero or more address-family items.
         42 => b"q",
         44 => b"11r",
+        // RFC 4025 §2.1: IPSECKEY RDATA has precedence, gateway type, algorithm, gateway, key.
         45 => b"111gr",
         50 => b"112llb",
         51 => b"112l",
@@ -725,6 +741,7 @@ fn generic_rdata(rtype: Type, data: &[u8]) -> Result<Vec<u8>, String> {
                 crate::SvcParams::parse(&out[params_start..])
                     .map_err(|_| "invalid generic SVCB parameters")?;
             }
+            // RFC 6891 §6.1.2: OPT RDATA contains zero or more option tuples.
             b'o' => {
                 while pos < data.len() {
                     let h = data
@@ -778,6 +795,7 @@ fn generic_rdata(rtype: Type, data: &[u8]) -> Result<Vec<u8>, String> {
                 _ => {}
             },
             b'g' => {}
+            // RFC 8005 §5: Generic HIP RDATA is 4-octet header, HIT, public key, then RVS names.
             b'h' if !missing => {
                 let hit = usize::from(out[0]);
                 let key = usize::from(u16::from_be_bytes([out[2], out[3]]));
@@ -808,6 +826,7 @@ fn generic_rdata(rtype: Type, data: &[u8]) -> Result<Vec<u8>, String> {
                     let addr = data
                         .get(pos + 4..pos + 4 + size)
                         .ok_or("truncated generic APL address")?;
+                    // RFC 3123 §4.1: No trailing zero octets in AFDPART; reject one.
                     if addr.last() == Some(&0) {
                         return Err("invalid generic APL address".into());
                     }
@@ -951,6 +970,7 @@ fn dnssec_algorithm(value: &str, insensitive: bool) -> Result<u8, String> {
     } else {
         value.to_owned()
     };
+    // RFC 5702 §7: IANA assigns algorithm 8 to RSASHA256 and 10 to RSASHA512.
     match value.as_str() {
         "RSAMD5" => Ok(1),
         "DH" => Ok(2),
@@ -969,6 +989,7 @@ fn dnssec_algorithm(value: &str, insensitive: bool) -> Result<u8, String> {
         "ECDSAP384SHA384" => Ok(14),
         // RFC 8080 §5: mnemonic ED25519 is DNSSEC algorithm 15.
         "ED25519" => Ok(15),
+        // RFC 8080 §7: DNSSEC algorithm 16 has the mnemonic ED448.
         "ED448" => Ok(16),
         "INDIRECT" => Ok(252),
         "PRIVATEDNS" => Ok(253),
@@ -1071,6 +1092,7 @@ fn hex(value: &str) -> Result<Vec<u8>, String> {
 
 // RFC 4648 §3.5: Go's standard decoder accepts nonzero unused padding bits.
 // RFC 4648 §12: malformed encoded input returns an error without panicking.
+// RFC 4648 §4: Decode Base64 quanta to up to three octets; padding only in the final quantum.
 fn base64(value: &str) -> Result<Vec<u8>, String> {
     let bytes = value.as_bytes();
     if !bytes.len().is_multiple_of(4) {
@@ -1111,6 +1133,7 @@ fn base64(value: &str) -> Result<Vec<u8>, String> {
 
 // RFC 5155 §3.3: NSEC3 hashes use unpadded base32hex.
 // RFC 4648 §7: decode 5-bit groups using the extended-hex alphabet.
+// RFC 4648 §3.3: Reject non-alphabet characters; lowercase is accepted (RFC 4343 §2).
 fn base32hex(value: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut bits = 0u32;
@@ -1170,6 +1193,7 @@ fn bitmap(out: &mut Vec<u8>, fields: &[&str]) -> Result<(), String> {
 // RFC 9460 §2.1: named SvcParam keys also have a keyNNNN presentation form.
 fn svc_key(value: &str) -> Result<u16, String> {
     // RFC 9460 §14.3.2: Initial SvcParam key names map to assigned numeric identifiers.
+    // RFC 9460 §9.2.3: No SvcParamKey maps to the Alt-Svc max-age parameter.
     let key = match value {
         "mandatory" => 0,
         "alpn" => 1,
@@ -1179,6 +1203,7 @@ fn svc_key(value: &str) -> Result<u16, String> {
         "ech" => 5,
         "ipv6hint" => 6,
         "dohpath" => 7,
+        // RFC 9540 §8.1: SvcParamKey 8 is registered as "ohttp".
         "ohttp" => 8,
         _ => {
             let digits = value.strip_prefix("key").ok_or("unknown SvcParam key")?;
@@ -1250,6 +1275,7 @@ fn svc_params(out: &mut Vec<u8>, fields: &[&str], index: &mut usize) -> Result<(
                 let mut keys = Vec::new();
                 let mut rest = value.unwrap_or("");
                 while !rest.is_empty() {
+                    // RFC 9460 §8: The mandatory value contains no escape sequences.
                     let (key, next) = rest.split_once(',').unwrap_or((rest, ""));
                     keys.push(svc_key(key).unwrap_or(u16::MAX));
                     rest = next;
@@ -1267,6 +1293,7 @@ fn svc_params(out: &mut Vec<u8>, fields: &[&str], index: &mut usize) -> Result<(
                 }
             }
             // RFC 9540 §4: the ohttp parameter's presentation and wire values are empty.
+            // RFC 9460 §7.1.1: no-default-alpn has an empty presentation value.
             2 | 8 => {
                 if value.is_some_and(|v| !v.is_empty()) {
                     return Err("SvcParam must be empty".into());
@@ -1329,6 +1356,7 @@ fn svc_params(out: &mut Vec<u8>, fields: &[&str], index: &mut usize) -> Result<(
 }
 
 // RFC 4034 §3.1.5: timestamps are UTC dates in YYYYMMDDHHMMSS form.
+// RFC 2535 §7.2: SIG times may use YYYYMMDDHHMMSS, converted to 32-bit seconds.
 fn timestamp(value: &str, now: Option<i64>) -> Result<u32, String> {
     if value.len() != 14 {
         return number(value);

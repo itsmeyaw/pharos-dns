@@ -68,13 +68,16 @@ impl TsigKey {
     #[must_use]
     pub fn new(name: Name, algorithm: TsigAlgorithm, secret: &[u8]) -> Self {
         // RFC 8945 §6: TSIG algorithm names select the corresponding HMAC.
+        // RFC 6234 §7.1: aws-lc-rs supplies RFC 2104 HMAC keys over SHA.
         let key = aws_hmac::Key::new(
             match algorithm {
                 TsigAlgorithm::Sha1 => aws_hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+                // RFC 6234 §6.2: HMAC-SHA-224 uses SHA-224's §6.1 initial value.
                 TsigAlgorithm::Sha224 => aws_hmac::HMAC_SHA224,
-                // RFC 8945 §10: HMAC-SHA-256 is mandatory and implemented as a precaution.
+                // RFC 8945 §6: HMAC-SHA-256 is mandatory and implemented.
                 TsigAlgorithm::Sha256 => aws_hmac::HMAC_SHA256,
                 TsigAlgorithm::Sha384 => aws_hmac::HMAC_SHA384,
+                // RFC 6234 §§5.2, 6.4: aws-lc-rs HMAC-SHA-512 uses 80 SHA-512 rounds.
                 TsigAlgorithm::Sha512 => aws_hmac::HMAC_SHA512,
             },
             secret,
@@ -157,10 +160,12 @@ impl TsigKey {
         };
         // RFC 8945 §5.2.2.1: truncated MACs have a mandatory minimum size.
         // RFC 8945 §6: The MAC floor permits the recommended 96-bit SHA-1 truncation.
+        // RFC 8945 §5.2.2.1: Reject requested MAC lengths longer than the keyed hash output.
         if mac_len > self.algorithm.len() || mac_len < 10.max(self.algorithm.len() / 2) {
             return Err(TsigError::Format);
         }
         self.validate_sign(wire, time, mac_len)?;
+        // RFC 8945 §4.3: MAC fields are ordered, with no separators or padding.
         let mut digest = self.digest();
         if let Some(mac) = prior_mac {
             let len = u16::try_from(mac.len()).map_err(|_| TsigError::Format)?;
@@ -199,6 +204,7 @@ impl TsigKey {
         Ok(())
     }
 
+    // RFC 8945 §§5.1, 5.3: Append TSIG as the final Additional RR and increment ARCOUNT.
     fn append(&self, wire: &mut Vec<u8>, time: u64, fudge: u16, mac: &[u8]) {
         // RFC 8945 §4.2: append the TSIG fields in wire order.
         let id = [wire[0], wire[1]];
@@ -231,6 +237,7 @@ impl TsigKey {
         if query[2] & 0x80 != 0 {
             return Err(TsigError::Format);
         }
+        // RFC 8945 §10.1: Verify the Query MAC before signing a TSIG error Response.
         let failure = match self.verify(query, now, None, minimum_mac) {
             Err(
                 error @ (TsigError::BadKey
@@ -246,6 +253,7 @@ impl TsigKey {
         if now >= 1 << 48 {
             return Err(TsigError::Format);
         }
+        // RFC 8945 §3: TSIG Error values are BADSIG 16, BADKEY 17, BADTIME 18, and BADTRUNC 22.
         let code: u16 = match failure {
             TsigError::BadSig => 16,
             TsigError::BadKey => 17,
@@ -264,6 +272,7 @@ impl TsigKey {
         } else {
             0
         };
+        // RFC 8945 §4.2: BADTIME Other Data holds server time as a 48-bit unsigned integer.
         let server_time = now.to_be_bytes();
         let other = if failure == TsigError::BadTime {
             &server_time[2..]
@@ -282,6 +291,7 @@ impl TsigKey {
             .map(|label| label.len() + 1)
             .sum::<usize>()
             + 1;
+        // RFC 8945 §10.1: Keep the error Response unsigned until the Query MAC is authenticated.
         let mac_len = if authenticated {
             self.algorithm.len()
         } else {
@@ -333,6 +343,7 @@ impl TsigKey {
         Ok(Some(failure))
     }
 
+    // RFC 8945 §5.4: Verify responses using the same TSIG checks as requests.
     /// Verifies a signed Message, requiring the Query MAC for a Response.
     /// `minimum_mac` is the local truncation policy in octets (0 uses RFC minimum).
     pub fn verify<'a>(
@@ -359,6 +370,7 @@ impl TsigKey {
         self.check_key(tsig.owner, tsig.algorithm)?;
         let len = tsig.mac.len();
         // RFC 8945 §5.2.2.1: reject MACs shorter than 10 octets or half the hash.
+        // RFC 8945 §5.2.2.1: Reject received MACs longer than the keyed hash output.
         if len > self.algorithm.len() || len < 10.max(self.algorithm.len() / 2) {
             return Err(TsigError::Format);
         }
@@ -389,10 +401,11 @@ impl TsigKey {
         if constant_time::verify_slices_are_equal(&tag.as_ref()[..len], tsig.mac).is_err() {
             return Err(TsigError::BadSig);
         }
-        // RFC 8945 §5.2.3: check time only after authenticating the MAC.
+        // RFC 8945 §§5.2, 10.1: Verify the Query MAC before checking Time Signed.
         if now.abs_diff(tsig.time_signed) > u64::from(tsig.fudge) {
             return Err(TsigError::BadTime);
         }
+        // RFC 8945 §5.2.4: A MAC below local truncation policy returns BADTRUNC.
         if len < minimum_mac {
             return Err(TsigError::BadTrunc);
         }

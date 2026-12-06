@@ -81,6 +81,7 @@ fuzz_target!(|wire: &[u8]| {
             assert_eq!(ours.version(), theirs.version());
             assert_eq!(ours.flags(), theirs.as_record().ttl().as_secs() as u16);
             assert_eq!(ours.dnssec_ok(), theirs.dnssec_ok());
+            // RFC 6891 §6.1.2: Each EDNS option has a 16-bit code and length, then option data.
             let options = ours.options();
             let mut raw = options.as_bytes();
             let mut ours = options.iter();

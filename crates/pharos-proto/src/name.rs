@@ -5,13 +5,15 @@ use std::{
     str::FromStr,
 };
 
-// RFC 1035 §2.3.4: wire names are at most 255 octets and labels at most 63 octets.
+// RFC 1034 §3.5: DNS labels are limited to 63 octets.
+// RFC 1034 §3.1: DNS labels are at most 63 octets and complete names at most 255 octets.
 const MAX_NAME_LEN: usize = 255;
 const MAX_LABEL_LEN: usize = 63;
 const MAX_LABELS: usize = 127;
 // RFC 1035 §4.1.4 requires backward targets; local per-name and per-Message caps bound parser work.
 const MAX_POINTER_HOPS_PER_NAME: usize = 255;
 
+// RFC 1034 §3.1: Store names as length-prefixed labels ending in the zero-length root.
 /// An absolute domain name used in configuration and authoritative data.
 #[derive(Clone, Debug)]
 pub struct Name {
@@ -74,6 +76,7 @@ impl Name {
             output[0] = 0;
             return Ok(&output[..1]);
         }
+        // RFC 1035 §3.1: Encode names as length-prefixed labels ending in the root.
         let bytes = &value.as_bytes()[..value.len() - 1];
         let mut position = 0;
         let mut len = 1;
@@ -116,7 +119,7 @@ impl Name {
                 // RFC 4343 §2.1: Non-ASCII octets require escapes in ASCII presentation.
                 return Err(NameError::InvalidEscape);
             }
-            // RFC 1035 §2.3.4: Limit labels to 63 octets and full names to 255 octets.
+            // RFC 2181 §11: Limit each label to 63 octets and the full name to 255 octets.
             if len - label > MAX_LABEL_LEN {
                 return Err(NameError::LabelTooLong);
             }
@@ -131,6 +134,7 @@ impl Name {
         Ok(&output[..=len])
     }
 
+    // RFC 1034 §3.1: Resolve relative presentation names against the configured origin.
     /// Parses a presentation name, resolving relative names against `origin`.
     pub fn parse(value: &str, origin: &Origin) -> Result<Self, NameError> {
         // RFC 1035 §5.1: @ denotes the current origin; relative names append it.
@@ -151,6 +155,7 @@ impl Name {
     #[must_use]
     pub fn canonical(&self) -> String {
         let mut output = String::new();
+        // RFC 4034 §6.2: Canonical DNS presentation names lowercase ASCII letters.
         write_presentation(&mut output, labels(&self.wire), true)
             .expect("writing to a String cannot fail");
         output
@@ -165,7 +170,7 @@ impl Name {
     /// Borrows this validated uncompressed name as a Message name view.
     #[must_use]
     pub fn as_name_ref(&self) -> NameRef<'_> {
-        // RFC 1035 §2.3.4: `Name` stores the validated uncompressed wire encoding.
+        // RFC 1035 §3.1: DNS names use length-prefixed labels terminated by the root label.
         NameRef {
             message: &self.wire,
             offset: 0,
@@ -279,6 +284,7 @@ impl Name {
     }
 }
 
+// RFC 1034 §3.1: Absolute domain names end with a dot; relative names do not.
 fn is_absolute(value: &str) -> bool {
     value.ends_with('.')
         && value.as_bytes()[..value.len() - 1]
@@ -304,6 +310,7 @@ impl fmt::Display for Name {
     }
 }
 
+// RFC 1034 §3.5: Names differing only in ASCII letter case are identical.
 impl PartialEq for Name {
     fn eq(&self, other: &Self) -> bool {
         equal_labels(labels(&self.wire), labels(&other.wire))
@@ -312,6 +319,7 @@ impl PartialEq for Name {
 
 impl Eq for Name {}
 
+// RFC 4343 §3: Hash ASCII letters case-insensitively so hashing agrees with equality.
 impl Hash for Name {
     fn hash<H: Hasher>(&self, state: &mut H) {
         for byte in &self.wire {
@@ -321,6 +329,7 @@ impl Hash for Name {
 }
 
 impl Ord for Name {
+    // RFC 2535 §8.2: Sort labels right-to-left, case-folded; shorter names first.
     fn cmp(&self, other: &Self) -> Ordering {
         // RFC 4034 §6.1: canonical name order compares labels from right to left.
         let (left_offsets, left_count) = label_offsets(&self.wire);
@@ -410,6 +419,7 @@ impl<'a> NameRef<'a> {
         }
     }
 
+    // RFC 1035 §4.1.4: Compressed names use their encoded length in enclosing length fields.
     /// Returns the encoded length at the original message offset.
     #[must_use]
     pub const fn wire_len(&self) -> usize {
@@ -580,12 +590,14 @@ impl<'a> Iterator for NameRefLabels<'a> {
     }
 }
 
+// RFC 1035 §3.3: A domain name is a sequence of labels terminated by the zero-length root label.
 fn check_message_name(
     message: &[u8],
     offset: usize,
     pointer_budget: &mut usize,
 ) -> Result<usize, NameError> {
     let mut position = offset;
+    // RFC 1035 §3.1: Expanded wire name, lengths and root included, is at most 255 octets.
     let mut wire_len = 0;
     let mut expanded_len = 0;
     let mut pointer_hops = 0;
@@ -597,6 +609,7 @@ fn check_message_name(
         }
         let length = *message.get(position).ok_or(NameError::Truncated)?;
         match length {
+            // RFC 6895 §3.3.2: The zero-length ROOT label terminates every name.
             0 => {
                 expanded_len += 1;
                 if expanded_len > MAX_NAME_LEN {
@@ -644,6 +657,7 @@ fn check_message_name(
                 pointer_limit = position;
                 position = target;
             }
+            // RFC 6891 §5: Binary Labels must not be generated or passed in DNS communications.
             _ => return Err(NameError::InvalidLabelType),
         }
     }
@@ -652,6 +666,7 @@ fn check_message_name(
 // RFC 6895 §3.3.2: The zero-length root label terminates each name.
 // RFC 1035 §3.1: Wire names use length-prefixed labels ending in the root label.
 pub(crate) fn check_uncompressed(wire: &[u8]) -> Result<(), NameError> {
+    // RFC 1035 §3.1: The complete wire-format domain name is at most 255 octets.
     if wire.len() > MAX_NAME_LEN {
         return Err(NameError::NameTooLong);
     }
@@ -673,7 +688,8 @@ pub(crate) fn check_uncompressed(wire: &[u8]) -> Result<(), NameError> {
     }
 }
 
-// RFC 4343 §2: DNS labels may contain any 8-bit octet.
+// RFC 2181 §11: Accept any binary octet in DNS labels.
+// RFC 1035 §3.1: DNS labels may contain any 8-bit octet.
 fn push_label(wire: &mut Vec<u8>, label: &[u8]) -> Result<(), NameError> {
     if label.is_empty() {
         return Err(NameError::EmptyLabel);
@@ -717,7 +733,7 @@ fn label_at(wire: &[u8], offset: usize) -> &[u8] {
 
 fn equal_label(left: &[u8], right: &[u8]) -> bool {
     // RFC 6895 §3.3.1: Text labels compare ASCII uppercase and lowercase letters as equal.
-    // RFC 4343 §3: ASCII letters in DNS labels compare case-insensitively.
+    // RFC 4343 §3.3: DNS label case comparisons do not depend on CLASS.
     left.len() == right.len()
         && left
             .iter()
@@ -752,12 +768,14 @@ const fn ascii_lower(byte: u8) -> u8 {
     }
 }
 
+// RFC 1034 §3.1: Present labels from most specific to least specific, separated by dots.
 fn write_presentation<'a>(
     output: &mut impl Write,
     labels: impl Iterator<Item = &'a [u8]>,
     canonical: bool,
 ) -> fmt::Result {
     // RFC 4343 §2.1: escape dots and non-printing label octets in presentation form.
+    // RFC 9110 §17.4: escaped names keep attacker-chosen octets from being read as log structure.
     let mut first = true;
     for label in labels {
         if !first {
@@ -765,7 +783,9 @@ fn write_presentation<'a>(
         }
         first = false;
         for byte in label {
+            // RFC 4343 §4: Preserve label case on ordinary DNS presentation output.
             let byte = if canonical { ascii_lower(*byte) } else { *byte };
+            // RFC 1035 §5.1: Backslash quotes special characters in domain-name text.
             if matches!(
                 byte,
                 b'.' | b' ' | b'\'' | b'@' | b';' | b'(' | b')' | b'"' | b'\\'

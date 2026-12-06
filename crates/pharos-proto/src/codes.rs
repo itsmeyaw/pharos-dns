@@ -46,6 +46,7 @@ dns_code! {
     /// A DNS Message operation code. Unknown values display as a decimal number.
     Opcode, u8, "", {
         QUERY = 0 => "QUERY",
+        // RFC 3425 §§3, 5: Opcode 1 stays obsolete IQUERY and is not reassigned.
         IQUERY = 1 => "IQUERY",
         STATUS = 2 => "STATUS",
         NOTIFY = 4 => "NOTIFY",
@@ -66,6 +67,7 @@ dns_code! {
     // RFC 6895 §2.3: Header, OPT, TSIG, and TKEY share RCODEs, with context exceptions 9 and 16.
     /// A DNS Response code, including extended RCODEs. Unknown values display as a decimal number.
     Rcode, u16, "", {
+        // RFC 2136 §2.2: Define the RCODE values used for UPDATE responses.
         NOERROR = 0 => "NOERROR",
         FORMERR = 1 => "FORMERR",
         SERVFAIL = 2 => "SERVFAIL",
@@ -86,12 +88,13 @@ dns_code! {
         BADKEY = 17 => "BADKEY",
         // RFC 8945 §3: DNS RCODE BADTIME is 18.
         BADTIME = 18 => "BADTIME",
-        // RFC 2930 §7: TKEY errors 19, 20, and 21 mean BADMODE, BADNAME, and BADALG.
+        // RFC 2930 §2.6; RFC 6895 §2.3: TKEY errors 19, 20, 21 map to BADMODE, BADNAME, BADALG.
         BADMODE = 19 => "BADMODE",
         BADNAME = 20 => "BADNAME",
         BADALG = 21 => "BADALG",
         // RFC 8945 §3: DNS RCODE BADTRUNC is 22.
         BADTRUNC = 22 => "BADTRUNC",
+        // RFC 7873 §8: BADCOOKIE is RCODE 23.
         BADCOOKIE = 23 => "BADCOOKIE",
     }
 }
@@ -125,8 +128,10 @@ impl Rcode {
 }
 
 // RFC 1035 §3.6: TYPE and CLASS use disjoint mnemonic spaces.
+// RFC 1034 §3.6: Resource type and class identifiers are 16-bit values.
 dns_code! {
     // RFC 1035 §4.1.3: CLASS is a 16-bit unsigned field.
+    // RFC 1035 §3.2.4: IN, CS, CH, and HS are the standard CLASS values.
     /// A DNS class or QCLASS. Unknown values display in RFC 3597 `CLASS` form.
     Class, u16, "CLASS", {
         IN = 1 => "IN",
@@ -135,6 +140,7 @@ dns_code! {
         HS = 4 => "HS",
         // RFC 2136 §1.3: NONE is CLASS 254.
         NONE = 254 => "NONE",
+        // RFC 1035 §3.2.5: QCLASS value 255 means any class.
         ANY = 255 => "CLASS255",
     }
 }
@@ -142,6 +148,7 @@ dns_code! {
 // RFC 1034 §3.6: RR types identify the resource described by their RDATA.
 dns_code! {
     // RFC 3597 §5: Unknown RR types display as TYPE followed by the decimal type code.
+    // RFC 1035 §3.2.2: These constants assign standard RR TYPE values.
     /// A DNS resource record type or QTYPE. Unknown values display in RFC 3597 `TYPE` form.
     Type, u16, "TYPE", {
         A = 1 => "A",
@@ -154,7 +161,7 @@ dns_code! {
         MG = 8 => "MG",
         MR = 9 => "MR",
         NULL = 10 => "NULL",
-        // RFC 1035 §3.4.2: WKS uses RR type code 11.
+        // RFC 1035 §3.2.2: WKS uses RR TYPE code 11.
         WKS = 11 => "WKS",
         PTR = 12 => "PTR",
         HINFO = 13 => "HINFO",
@@ -173,8 +180,11 @@ dns_code! {
         RT = 21 => "RT",
         // RFC 1706 §5: NSAP uses RR type code 22.
         NSAP = 22 => "NSAP",
+        // RFC 1348 §The NSAP-PTR RR: NSAP-PTR uses DNS TYPE code 23.
         NSAP_PTR = 23 => "NSAP-PTR",
+        // RFC 2535 §4: SIG uses RR TYPE code 24.
         SIG = 24 => "SIG",
+        // RFC 2535 §3: KEY uses RR TYPE code 25.
         KEY = 25 => "KEY",
         // RFC 2163 §4: PX is type 26 for X.400/RFC822 mapping data.
         PX = 26 => "PX",
@@ -184,6 +194,7 @@ dns_code! {
         AAAA = 28 => "AAAA",
         // RFC 1876 §1: LOC is DNS resource record type 29.
         LOC = 29 => "LOC",
+        // RFC 2535 §5.1: NXT uses RR TYPE code 30.
         NXT = 30 => "NXT",
         EID = 31 => "EID",
         NIMLOC = 32 => "NIMLOC",
@@ -202,9 +213,10 @@ dns_code! {
         OPT = 41 => "OPT",
         // RFC 3123 §3: APL is DNS type 42.
         APL = 42 => "APL",
+        // RFC 4033 §3: Define DNSSEC's DS, RRSIG, NSEC, and DNSKEY record types.
         // RFC 4034 §5: DS RR type value is 43.
         DS = 43 => "DS",
-        // RFC 4255 §3: The SSHFP resource-record type code is 44.
+        // RFC 4255 §5: IANA allocated RR type code 44 for SSHFP.
         SSHFP = 44 => "SSHFP",
         // RFC 4025 §1: IPSECKEY has DNS resource record type 45.
         IPSECKEY = 45 => "IPSECKEY",
@@ -218,6 +230,7 @@ dns_code! {
         DHCID = 49 => "DHCID",
         // RFC 5155 §3: NSEC3 uses RR type code 50.
         NSEC3 = 50 => "NSEC3",
+        // RFC 5155 §4: NSEC3PARAM uses RR type code 51.
         NSEC3PARAM = 51 => "NSEC3PARAM",
         // RFC 6698 §7.1: TLSA uses DNS RR type code 52.
         TLSA = 52 => "TLSA",
@@ -232,7 +245,7 @@ dns_code! {
         CDS = 59 => "CDS",
         // RFC 7344 §3.2: CDNSKEY uses RR type code 60.
         CDNSKEY = 60 => "CDNSKEY",
-        // RFC 7929 §8.1: OPENPGPKEY uses DNS RR type value 61.
+        // RFC 7929 §2: OPENPGPKEY uses type value 61 and is class independent.
         OPENPGPKEY = 61 => "OPENPGPKEY",
         // RFC 7477 §6: CSYNC has DNS RR type code 62.
         CSYNC = 62 => "CSYNC",
@@ -242,6 +255,7 @@ dns_code! {
         SVCB = 64 => "SVCB",
         // RFC 9460 §14.2: HTTPS uses RR type code 65.
         HTTPS = 65 => "HTTPS",
+        // RFC 7208 §14.1: IANA assigned SPF DNS RR and Qtype code 99 (per RFC 4408 §12.1).
         // RFC 4408 §12.1: SPF is assigned DNS RR and Qtype code 99.
         SPF = 99 => "SPF",
         UINFO = 100 => "UINFO",
@@ -266,8 +280,10 @@ dns_code! {
         TKEY = 249 => "TKEY",
         // RFC 8945 §3: TSIG resource record type code is 250.
         TSIG = 250 => "TSIG",
+        // RFC 1035 §3.2.3: QTYPE includes every TYPE plus AXFR, MAILB, MAILA, and ANY.
         // RFC 1995 §2: IXFR uses DNS QTYPE 251.
         IXFR = 251 => "IXFR",
+        // RFC 1035 §3.2.3: AXFR, MAILB, MAILA, and ANY are QTYPE values.
         AXFR = 252 => "AXFR",
         MAILB = 253 => "MAILB",
         MAILA = 254 => "MAILA",
@@ -276,13 +292,14 @@ dns_code! {
         URI = 256 => "URI",
         CAA = 257 => "CAA",
         AVC = 258 => "AVC",
-        // RFC 8777 §5: AMTRELAY is assigned RR type 260.
+        // RFC 8777 §4.1: AMTRELAY uses type code 260.
         AMTRELAY = 260 => "AMTRELAY",
         // RFC 9606 §8.1: RESINFO uses DNS RR type code 261.
         RESINFO = 261 => "RESINFO",
         TA = 32768 => "TA",
         // RFC 4431 §4: IANA assigned DNS type code 32769 to DLV.
         DLV = 32769 => "DLV",
+        // RFC 6895 §3.1: RRTYPE 65535 is reserved for Standards Action.
         RESERVED = 65535 => "Reserved",
     }
 }

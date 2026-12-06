@@ -135,6 +135,7 @@ impl<R: BufRead> ZoneParser<R> {
         }
     }
 
+    // RFC 2308 §4: A caller-supplied default TTL is independent of SOA.MINIMUM.
     /// Sets the initial default TTL, as if specified on a prior record.
     pub fn set_default_ttl(&mut self, ttl: u32) {
         self.ttl = Some(ttl);
@@ -156,6 +157,7 @@ impl<R: BufRead> ZoneParser<R> {
     }
 
     // RFC 1035 §5.1: parentheses join physical lines and semicolons start comments.
+    // RFC 1034 §3.6.1: Parentheses allow a resource record to continue across physical lines.
     fn read_entry(&mut self) -> Result<Option<(Vec<Token>, bool, usize)>, ZoneError> {
         let mut tokens = Vec::new();
         let mut token = String::new();
@@ -311,6 +313,7 @@ impl<R: BufRead> ZoneParser<R> {
                 columns.resize(token.len(), column);
                 i += 1;
             }
+            // RFC 1035 §5.1: Blank lines and comment-only lines are allowed between entries.
             if parens.is_empty() && !quote {
                 if active {
                     tokens.push(Token {
@@ -352,6 +355,7 @@ impl<R: BufRead> ZoneParser<R> {
             }
         };
         reject_quote(&tokens[0])?;
+        // RFC 1034 §3.6.1: A leading blank means the owner is inherited from the previous RR.
         // RFC 1035 §5.1: a leading blank denotes an inherited owner, not a control entry.
         if !inherited
             && ["$ORIGIN", "$TTL", "$INCLUDE", "$GENERATE"]
@@ -480,11 +484,13 @@ impl<R: BufRead> ZoneParser<R> {
             Name::parse(&normalize_escapes(&tokens[0]), &self.origin)
                 .map_err(|e| err(&e.to_string()))?
         };
+        // RFC 1712 §4: omitted TTL and class default to the last defined value.
         let mut ttl = self.ttl;
         // RFC 1035 §5.1: class defaults to IN only before any class has been specified.
         let mut class = self.class.unwrap_or(Class::IN);
         let mut saw_class = false;
         let mut saw_ttl = false;
+        // RFC 1034 §3.6.1: Integer TTL and class/type mnemonics precede RDATA, with type last.
         let rtype = loop {
             let field = tokens
                 .get(i)
@@ -527,6 +533,7 @@ impl<R: BufRead> ZoneParser<R> {
             return Err(err_at(i - 1, "obsolete record type"));
         }
         // RFC 6895 §3.1: query-only and meta types are not stored as zone RRs.
+        // RFC 6891 §6.1.1: Do not store OPT pseudo-RRs in or load them from master files.
         if matches!(rtype.0, 0 | 41 | 249..=255) {
             return Err(err_at(i - 1, "invalid zone record type"));
         }
@@ -552,8 +559,10 @@ impl<R: BufRead> ZoneParser<R> {
         for (index, token) in tokens[i..].iter().enumerate() {
             let svc_param = !generic && (rtype == Type::SVCB || rtype == Type::HTTPS) && index >= 2;
             // RFC 3403 §4.3: NAPTR flags, services, and regexp fields are quoted strings.
+            // RFC 7553 §4.4: A quoted URI Target is parsed as one presentation field.
             let quoted_string = !generic
                 && ((rtype == Type::NAPTR && (2..5).contains(&index))
+                    // RFC 8659 §4.1.1: CAA Value may be quoted.
                     || ((rtype == Type::CAA || rtype == Type::URI) && index == 2));
             if !generic
                 && rtype == Type::NAPTR
@@ -754,7 +763,7 @@ fn has_raw_non_ascii(value: &[u8]) -> bool {
     false
 }
 
-// RFC 9460 §2.1: Digit escapes require three decimal digits and one octet value.
+// RFC 1035 §5.1 and RFC 9460 §A: SvcParam zone-file escapes use three-digit decimal octets.
 fn invalid_svc_escape(value: &str) -> bool {
     let bytes = value.as_bytes();
     let mut i = 0;

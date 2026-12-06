@@ -214,6 +214,7 @@ pub fn parse_record_text<'b>(
 
     // RFC 1035 §5.1: class and TTL may appear in either order before the type.
     let mut ttl = default_ttl;
+    // RFC 1035 §5.1: An omitted class defaults to IN for this standalone record.
     let mut class = Class::IN;
     let (mut saw_class, mut saw_ttl) = (false, false);
     let rtype = loop {
@@ -275,14 +276,16 @@ fn rdata(
             out.put(&address.octets())?;
         }
         // RFC 3596 §2.2: an AAAA RDATA is one IPv6 address.
+        // RFC 3596 §2.4: Master-file AAAA data uses IPv6 address text.
         Type::AAAA => {
+            // RFC 2373 §2.2: Preferred, "::" compressed, and mixed IPv6 text parse via Ipv6Addr.
             let address = tokens
                 .field()?
                 .parse::<Ipv6Addr>()
                 .map_err(|_| RecordTextError::Invalid)?;
             out.put(&address.octets())?;
         }
-        // RFC 1035 §3.3 and RFC 6672 §2.1: these RDATA hold one domain name.
+        // RFC 1035 §§3.3.1, 3.3.11–3.3.12 and RFC 6672 §2.1: these RDATA hold one domain name.
         Type::NS | Type::CNAME | Type::PTR | Type::DNAME => out.name(tokens.field()?, origin)?,
         // RFC 1035 §3.3.9: MX has a 16-bit preference and an exchange name.
         Type::MX => {
@@ -296,18 +299,19 @@ fn rdata(
             out.put(&decimal::<u32>(tokens.field()?)?.to_be_bytes())?;
             for _ in 0..4 {
                 // RFC 2308 §4: SOA timers accept TTL unit suffixes.
+                // RFC 1035 §3.3.13: Encode each SOA timer as an unsigned 32-bit second count.
                 let timer = parse_ttl(tokens.field()?).ok_or(RecordTextError::Invalid)?;
                 out.put(&timer.to_be_bytes())?;
             }
         }
-        // RFC 2782: SRV has priority, weight, port and target.
+        // RFC 2782 §The format of the SRV RR: SRV has priority, weight, port, and target.
         Type::SRV => {
             for _ in 0..3 {
                 out.put(&decimal::<u16>(tokens.field()?)?.to_be_bytes())?;
             }
             out.name(tokens.field()?, origin)?;
         }
-        // RFC 1035 §3.3.14 and RFC 7208 §3.1: TXT and SPF hold character-strings of at most 255 octets.
+        // RFC 1035 §3.3.14 and RFC 7208 §14.1: TXT and SPF hold character-strings of <=255 octets.
         Type::TXT | Type::SPF => {
             let mut any = false;
             while let Some(token) = tokens.next()? {

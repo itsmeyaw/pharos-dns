@@ -62,6 +62,7 @@ pub struct Opt<'a> {
 impl<'a> Opt<'a> {
     /// Largest UDP payload advertised in Responses by Pharos.
     // RFC 3226 §3: DNSSEC-aware servers SHOULD advertise at least 4000 octets.
+    // RFC 4035 §3: Support DNSSEC messages up to 4000 octets.
     pub const RESPONSE_UDP_PAYLOAD_SIZE: u16 = 4096;
 
     /// CoreDNS's initial BADVERS OPT, advertising the server's supported payload size.
@@ -132,6 +133,7 @@ impl<'a> Opt<'a> {
         self.flags() & 0x3fff
     }
     // RFC 6891 §6.1.4: DO is the top bit of the 16-bit OPT flags.
+    // RFC 3225 §3: DO is the most significant bit of the OPT flags field.
     #[must_use]
     pub const fn dnssec_ok(self) -> bool {
         self.flags() & 0x8000 != 0
@@ -173,10 +175,11 @@ impl<'a> Opt<'a> {
         // RFC 7871 §7.2.2: retain Query ECS for a Response when the upstream omits it.
         let query_ecs = find_ecs_option(self.options.as_bytes());
         let mut source = existing.unwrap_or(self);
-        // RFC 6891 §6.2.3 and RFC 3226 §3: advertise the responder's own UDP payload capacity.
+        // RFC 6891 §6.2.4 and RFC 3226 §3: Advertise the responder's own UDP payload capacity.
         source.size = Self::RESPONSE_UDP_PAYLOAD_SIZE;
         // RFC 6891 §6.1.3: responses carry version 0, the highest EDNS version implemented here.
         // RFC 9824 §5.1: preserve CO; clear other reserved flags and copy DO from the Query.
+        // RFC 6840 §5.6: Copy the query's DO bit into the response.
         source.ttl = (u32::from((rcode.0 >> 4) as u8) << 24)
             | (source.ttl & 0x4000)
             | if self.dnssec_ok() { 0x8000 } else { 0 };
@@ -230,6 +233,7 @@ impl ResponseOpt<'_, '_> {
                 let len = usize::from(u16::from_be_bytes([rest[2], rest[3]])) + 4;
                 let (option, tail) = rest.split_at(len);
                 rest = tail;
+                // RFC 7871 §12.1: A server includes ECS in every response to an ECS query.
                 if code == 8 {
                     // RFC 7871 §7.2.2: echo ECS only when the Query supplied a valid option.
                     if self.query_ecs.is_none() {
@@ -238,6 +242,7 @@ impl ResponseOpt<'_, '_> {
                     found_ecs = true;
                     return Some(option);
                 }
+                // RFC 6891 §6.2.6: Preserve unrelated OPT options from an existing Response.
                 if self.copy_all
                     || self.supported.contains(&code)
                     || (self.registered && edns_option_registered(code))
@@ -315,6 +320,7 @@ impl fmt::Display for Opt<'_> {
                 EdnsOption::TcpKeepalive(_) => "KEEPALIVE",
                 EdnsOption::Unknown { .. } => "LOCAL OPT",
             };
+            // RFC 5001 §3.3: Display NSID as hex plus printable bytes, preserving the payload.
             write!(f, "\n; {label}: {option}")?;
             if let EdnsOption::Nsid(bytes) = option {
                 f.write_str("  ")?;

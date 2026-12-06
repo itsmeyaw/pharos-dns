@@ -68,6 +68,7 @@ pub fn parse_key_file(input: &str) -> Result<HashMap<String, String>, TsigKeyErr
         if key.is_empty() {
             return Err(TsigKeyError::MissingKeyName { line: index + 1 });
         }
+        // RFC 4343 §3: DNS key names compare case-insensitively using ASCII rules.
         let mut key = key.to_lowercase();
         // RFC 1035 §5.1: a final unescaped dot marks an absolute domain name.
         let absolute = key.strip_suffix('.').is_some_and(|prefix| {

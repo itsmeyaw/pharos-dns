@@ -37,6 +37,7 @@ impl From<NameError> for MessageError {
     }
 }
 
+// RFC 1035 §2.3.2: Decode multi-octet numeric fields in most-significant-octet-first order.
 fn read_u16(wire: &[u8], offset: usize) -> Result<u16, MessageError> {
     let bytes = wire
         .get(offset..offset + 2)
@@ -88,6 +89,7 @@ pub struct Record<'a> {
     pub name: NameRef<'a>,
     pub rtype: Type,
     pub class: Class,
+    // RFC 1034 §3.6: TTL is an unsigned 32-bit count of seconds.
     // RFC 8767 §4: TTL is a 32-bit unsigned integer number of seconds.
     pub ttl: u32,
     pub rdata: &'a [u8],
@@ -150,9 +152,11 @@ fn question_after_name<'a>(
     name: NameRef<'a>,
     offset: usize,
 ) -> Result<(Question<'a>, usize), MessageError> {
+    // RFC 1034 §3.7.1: QTYPE and QCLASS are 16-bit query fields.
     // RFC 1035 §4.1.2: read the fixed Question fields after its bounded QNAME.
     let result = Question {
         name,
+        // RFC 1035 §3.2.3: The Question type field carries QTYPE.
         qtype: Type(read_u16(wire, offset)?),
         // RFC 1035 §3.2.5: QCLASS includes every CLASS value and wildcard code 255.
         qclass: Class(read_u16(wire, offset + 2)?),
@@ -187,6 +191,7 @@ fn record_after_name<'a>(
     // RFC 8162 §2: the record class is read per record, so SMIMEA is class independent.
     let class = Class(read_u16(wire, offset + 2)?);
     // RFC 2181 §8: Treat TTL values with the high bit set as zero on receipt.
+    // RFC 2181 §7.2: Do not assume an SOA TTL arrives as zero.
     let raw_ttl = read_u32(wire, offset + 4)?;
     let ttl = if rtype == Type::OPT {
         raw_ttl
@@ -285,6 +290,7 @@ impl<'a> Message<'a> {
         self
     }
 
+    // RFC 1034 §3.7: A Message is a header plus Question, Answer, Authority, Additional.
     // RFC 1035 §4.1: Header is followed by Question, Answer, Authority, and Additional sections.
     /// Validates sections and names; malformed NOTIFY ancillary sections are ignored.
     /// Bytes after the declared sections are ignored, as in CoreDNS.
@@ -309,6 +315,7 @@ impl<'a> Message<'a> {
             read_u16(wire, 8)?,
             read_u16(wire, 10)?,
         ];
+        // RFC 1034 §3.7: OPCODE is a four-bit field that separates DNS message operations.
         let opcode = Opcode(((u16::from_be_bytes([wire[2], wire[3]]) >> 11) & 15) as u8);
         // RFC 1996 §3.9 applies to requests; NOTIFY Responses parse their sections normally.
         let notify = opcode == Opcode::NOTIFY && wire[2] & 0x80 == 0;
@@ -339,6 +346,7 @@ impl<'a> Message<'a> {
                         }
                         Err(error) => return Err(error),
                     };
+                    // RFC 6891 §6.1.1: TSIG must be the final Additional RR when present.
                     if section == 3 && rr.rtype == Type::TSIG && record_index + 1 != wire_count {
                         // RFC 8945 §5.2: retain placement status so Listener admission can FORMERR.
                         nonfinal_tsig = true;
@@ -364,10 +372,12 @@ impl<'a> Message<'a> {
                         has_tkey = true;
                     }
                     // RFC 1996 §3.9: Ignore OPT records in the ignored Authority section.
+                    // RFC 6891 §6.1.4: Ignore reserved OPT flag bits when validating received OPT.
                     if rr.rtype == Type::OPT && !(notify && section == 2) {
                         if section != 3
                             || has_opt
                             || rr.name.labels().next().is_some()
+                            // RFC 7871 §6: A malformed ECS option invalidates the OPT (FORMERR).
                             || EdnsOptions::parse(rr.rdata).is_err()
                         {
                             if notify && section == 3 {
@@ -418,6 +428,7 @@ impl<'a> Message<'a> {
         self.flags = flags;
         self
     }
+    // RFC 6840 §5.7: Set AD in a query to signal interest in the response AD bit.
     /// Returns a view with AD set. `as_wire` still returns the original bytes;
     /// a sender must apply `flags()` when transmitting the modified view.
     #[must_use]
@@ -612,15 +623,18 @@ impl<'a> Message<'a> {
     pub fn z(&self) -> bool {
         self.flags() & 0x0040 != 0
     }
+    // RFC 4033 §3: Expose the DNSSEC Authenticated Data (AD) bit.
     #[must_use]
     pub fn ad(&self) -> bool {
         self.flags() & 0x0020 != 0
     }
+    // RFC 4033 §3: Expose the DNSSEC Checking Disabled (CD) bit.
     #[must_use]
     pub fn cd(&self) -> bool {
         self.flags() & 0x0010 != 0
     }
     // RFC 8914 §6: EDE is diagnostic and never changes RCODE processing.
+    // RFC 6891 §6.1.3: OPT EXTENDED-RCODE supplies the upper eight RCODE bits.
     #[must_use]
     pub fn rcode(&self) -> Rcode {
         Rcode::from_parts(
@@ -628,6 +642,7 @@ impl<'a> Message<'a> {
             self.opt().map_or(0, |opt| opt.extended_rcode()),
         )
     }
+    // RFC 4035 §3: Parse EDNS OPT records for DNSSEC-aware queries.
     /// Returns the validated OPT from the Additional section, if present.
     #[must_use]
     pub fn opt(&self) -> Option<Opt<'a>> {
@@ -843,9 +858,11 @@ impl<'a> MessageMut<'a> {
         })
     }
     pub fn set_id(&mut self, id: u16) {
+        // RFC 1035 §4.1.1: The 16-bit ID identifies a DNS transaction.
         self.wire[0..2].copy_from_slice(&id.to_be_bytes());
     }
     pub fn set_flags(&mut self, flags: u16) {
+        // RFC 1035 §4.1.1: Header flags occupy a 16-bit field.
         self.wire[2..4].copy_from_slice(&flags.to_be_bytes());
     }
     // RFC 1035 §4.1.3: TTL is the resource record cache lifetime in seconds.

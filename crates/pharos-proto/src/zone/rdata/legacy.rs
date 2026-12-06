@@ -33,6 +33,7 @@ pub(super) fn parse(
     let result = (|| -> Result<bool, String> {
         match rtype {
             // RFC 1348 §NSAP-PTR RR and RFC 1035 §3.3: these RDATA consist of one domain name.
+            // RFC 1035 §3.3.8: MR RDATA names the mailbox's new location.
             Type::NSAP_PTR | Type::MR | Type::MB | Type::MG | Type::MF | Type::MD => {
                 at!(fields.len().min(1), count(fields, 1))?;
                 at!(0, name(&mut out, fields[0], origin, raw_non_ascii, 0))?;
@@ -44,24 +45,27 @@ pub(super) fn parse(
                     at!(i, name(&mut out, field, origin, raw_non_ascii, i))?;
                 }
             }
-            // RFC 1183 §§1,3.3, RFC 2230 §3.1 and RFC 6742 §3.4: a preference precedes a name.
+            // RFC 1183 §§1,3.3, RFC 2230 §3.1 and RFC 6742 §2.4.1: a preference precedes a name.
             // RFC 2230 §3.1: KX has a 16-bit preference and uncompressed exchanger name.
+            // RFC 6895 §3.1.4: AFSDB takes a 16-bit unsigned subtype followed by a host name.
             Type::RT | Type::AFSDB | Type::KX | Type::LP => {
                 at!(fields.len().min(2), count(fields, 2))?;
-                // RFC 6742 §2.4.2: LP preference is an unsigned decimal 16-bit integer.
+                // RFC 6742 §2.4.1.1: LP Preference is an unsigned 16-bit integer, network order.
                 num!(0, put16(&mut out, fields[0]))?;
-                // RFC 6742 §2.4.2: LP target is a domain name referencing L32 or L64 records.
+                // RFC 6742 §2.4.1.2: LP FQDN is written as an uncompressed name in RDATA.
                 at!(1, name(&mut out, fields[1], origin, raw_non_ascii, 1))?;
             }
-            // RFC 2163 §4.3: A PX MCGAM record carries a preference, RFC822 name, and X.400 name.
+            // RFC 2163 §4: PX contains a 16-bit preference followed by MAP822 and MAPX400 names.
             Type::PX => {
                 at!(fields.len().min(3), count(fields, 3))?;
                 num!(0, put16(&mut out, fields[0]))?;
                 // RFC 3597 §4: Names in PX RDATA are emitted without compression.
                 at!(1, name(&mut out, fields[1], origin, raw_non_ascii, 1))?;
+                // RFC 2163 §4.4: A trailing ".G." label marks gate data and remains in MAPX400.
                 at!(2, name(&mut out, fields[2], origin, raw_non_ascii, 2))?;
             }
             // RFC 1183 §§3.1-3.2: X25 and ISDN use character-strings.
+            // RFC 1183 §3.1: X25 master-file RDATA format is class-insensitive.
             Type::X25 => {
                 at!(fields.len().min(1), count(fields, 1))?;
                 let address = fields[0];
@@ -72,6 +76,7 @@ pub(super) fn parse(
                 }
                 at!(0, character_string(&mut out, address))?;
             }
+            // RFC 1183 §3.2: ISDN master-file RDATA format is class-insensitive.
             Type::ISDN => {
                 if !(1..=2).contains(&fields.len()) {
                     index = fields.len().min(2);
@@ -88,6 +93,7 @@ pub(super) fn parse(
                 }
                 index = 0;
                 length_bytes(&mut out, address)?;
+                // RFC 1183 §3.2: ISDN subaddresses contain hexadecimal digits.
                 if let Some((field, subaddress)) = chunks.get(1) {
                     index = *field;
                     if !subaddress.iter().all(u8::is_ascii_hexdigit) {
@@ -104,6 +110,7 @@ pub(super) fn parse(
                     .or_else(|| fields[0].strip_prefix("0X"))
                     .ok_or("NSAP address must start with 0x")?;
                 index = 0;
+                // RFC 1706 §4: "." separators in the NSAP hex string are not stored.
                 let digits: String = value.chars().filter(|&ch| ch != '.').collect();
                 if digits.is_empty()
                     || !digits.len().is_multiple_of(2)
@@ -112,6 +119,7 @@ pub(super) fn parse(
                     return Err("invalid NSAP address".into());
                 }
                 out.extend(hex(&digits)?);
+                // RFC 1706 §4: NSAP's final NSel octet is zero.
                 if out.last() != Some(&0) {
                     return Err("NSAP NSel octet must be zero".into());
                 }
@@ -136,10 +144,11 @@ pub(super) fn parse(
                     if !value.is_finite() || !range.contains(&value) {
                         return Err("GPOS coordinate out of range".into());
                     }
+                    // RFC 1712 §4: Each encoded string is at most 256 octets with its length.
                     character_string(&mut out, field)?;
                 }
             }
-            // RFC 7043 §§2.1-2.2: EUI addresses are fixed-size network-order octets.
+            // RFC 7043 §§3.1, 4.1: EUI addresses are fixed-size network-order octets.
             // RFC 7043 §§3.2, 4.2: EUI addresses use six or eight hyphen-separated hex octets.
             Type::EUI48 | Type::EUI64 => {
                 at!(fields.len().min(1), count(fields, 1))?;
@@ -151,14 +160,16 @@ pub(super) fn parse(
                 }
                 out.extend(hex(&parts.concat())?);
             }
-            // RFC 6742 §§3.1-3.3: ILNP records pair a preference with a fixed-size identifier.
+            // RFC 6742 §§2.1, 2.3: NID and L64 pair a 16-bit preference with a 64-bit ID/locator.
             // RFC 6742 §§2.1.1.1-2: NID has a network-order 16-bit preference and 64-bit NodeID.
+            // RFC 6742 §2.3.1: L64 RDATA is a 16-bit Preference, then a 64-bit Locator64.
             Type::NID | Type::L64 => {
                 at!(fields.len().min(2), count(fields, 2))?;
+                // RFC 6742 §§2.3.1.1, 2.3.2: L64 Preference is an unsigned 16-bit decimal.
                 num!(0, put16(&mut out, fields[0]))?;
                 index = 1;
                 let b = fields[1].as_bytes();
-                // RFC 6742 §2.1.1.2 and §2.3.2: four exact four-hex-digit groups use colons.
+                // RFC 6742 §§2.1.2, 2.3.2: NID and L64 use four groups of four hexadecimal digits.
                 if b.len() != 19 || b[4] != b':' || b[9] != b':' || b[14] != b':' {
                     return Err("invalid NID/L64 identifier".into());
                 }
@@ -179,8 +190,10 @@ pub(super) fn parse(
             // RFC 6742 §§2.2.1.1-2.2.1.2: L32 has a 16-bit preference and 32-bit locator.
             Type::L32 => {
                 at!(fields.len().min(2), count(fields, 2))?;
+                // RFC 6742 §2.2.2: L32 Preference is a 16-bit unsigned decimal integer.
                 num!(0, put16(&mut out, fields[0]))?;
                 index = 1;
+                // RFC 6742 §2.2.2/erratum 3413: Locator32 is dotted IPv4; no leading zeros.
                 let ip: std::net::IpAddr = fields[1].parse().map_err(|_| "invalid L32 address")?;
                 let ip = match ip {
                     std::net::IpAddr::V4(ip) => ip,
@@ -189,7 +202,7 @@ pub(super) fn parse(
                 // RFC 6742 §2.2.2: L32 locator presentation is an IPv4 dotted quad.
                 out.extend(ip.octets());
             }
-            // RFC 1035 §3.3: numeric fields are encoded in network byte order.
+            // RFC 1035 §2.3.2: Multi-octet numeric fields are sent most-significant octet first.
             Type::UID | Type::GID => {
                 at!(fields.len().min(1), count(fields, 1))?;
                 num!(0, put32(&mut out, fields[0]))?;
@@ -218,6 +231,7 @@ pub(super) fn parse(
             Type::DHCID | Type::OPENPGPKEY => out.extend(binary(fields, 0, true, 0, &mut index)?),
             // RFC 2535 §3.1: KEY and RKEY use DNSKEY's wire layout.
             // RFC 3007 §1.5: KEY signatory bits do not affect processing.
+            // RFC 2535 §7.1: KEY flags, protocol, algorithm are integers; key may be absent.
             Type::RKEY | Type::KEY => {
                 if fields.len() < 3 {
                     index = fields.len();
@@ -242,6 +256,7 @@ pub(super) fn parse(
                 out.extend(binary(fields, 3, false, out.len(), &mut index)?);
             }
             // RFC 2535 §4.1: SIG uses the same field layout as RRSIG.
+            // RFC 2535 §7.2: SIG signature is the last field, base64 in whitespace-split parts.
             Type::SIG => {
                 out = super::parse_rdata_located(
                     Type::RRSIG,
