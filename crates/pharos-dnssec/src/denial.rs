@@ -117,6 +117,7 @@ impl Nsec {
 fn zone_names(apex: &Name, names: &[ZoneName]) -> Result<BTreeMap<Name, Vec<Type>>, DenialError> {
     let mut owners = BTreeMap::<Name, Vec<Type>>::new();
     for entry in names {
+        // RFC 4035 §2.3: NSEC chains contain only owner names within the signed Zone.
         if !entry.name.is_subdomain_of(apex) {
             return Err(DenialError::OutOfZone);
         }
@@ -138,10 +139,12 @@ pub fn nsec_chain(apex: &Name, names: &[ZoneName]) -> Result<Vec<Nsec>, DenialEr
     if !owners.contains_key(apex) {
         return Err(DenialError::MissingApex);
     }
+    // RFC 4034 §6.1: Sort NSEC owner names in canonical DNS name order.
     let owners = owners.into_iter().collect::<Vec<_>>();
     let mut records = Vec::with_capacity(owners.len());
     // RFC 4034 §4.1.1: the last NSEC points back to the first canonical owner.
     for (i, (owner, types)) in owners.iter().enumerate() {
+        // RFC 4035 §2.3: Every NSEC type bitmap includes NSEC and its corresponding RRSIG.
         let mut types = types.clone();
         types.extend([Type::RRSIG, Type::NSEC]);
         records.push(Nsec {
@@ -161,6 +164,7 @@ pub enum BlackLieKind {
     Referral,
 }
 
+// RFC 9824 §7.2: online signing may synthesize an NSEC for a nonexistent name or ENT.
 /// Creates the CoreDNS-style synthetic NSEC; sign it and convert NXDOMAIN to NODATA.
 ///
 /// A caller must ensure the synthetic span does not cover existing names.
@@ -176,6 +180,7 @@ pub fn black_lie(
     }
     let at_apex = qname == apex;
     let zone_cut = !at_apex && (kind == BlackLieKind::Referral || qtype == Type::DS);
+    // RFC 4470 §3: The generated NSEC bitmap always sets RRSIG and NSEC.
     let mut types = if kind == BlackLieKind::NameError {
         // RFC 9824 §3.1: NXDOMAIN compact denial bitmap contains only RRSIG, NSEC, and NXNAME.
         vec![Type::RRSIG, Type::NSEC, Type::NXNAME]
@@ -200,7 +205,7 @@ pub fn black_lie(
     // RFC 9824 §3.1: A nonexistent-name bitmap stays compact.
     if at_apex && kind != BlackLieKind::NameError {
         types.extend([Type::NS, Type::SOA, Type::MX, Type::DNSKEY]);
-    // RFC 9824 §3.1: NXNAME compact-denial bitmaps never assert delegation NS data.
+    // RFC 9824 §3.4: An unsigned-referral NSEC bitmap includes NS and omits DS.
     } else if zone_cut && kind != BlackLieKind::NameError {
         types.push(Type::NS);
     }
@@ -214,12 +219,14 @@ pub fn black_lie(
     if kind == BlackLieKind::Referral && !at_apex {
         // Append a zero octet to the first label for a minimal Referral span.
         let len = usize::from(wire[0]);
+        // RFC 1035 §2.3.4: A DNS label is limited to 63 octets.
         if len == 63 {
             return Err(DenialError::NameTooLong);
         }
         wire[0] += 1;
         wire.insert(1 + len, 0);
     } else {
+        // RFC 9824 §3.1: Next Domain Name is QNAME with a leading label of one zero octet.
         // RFC 4470 §4: A leading zero-octet label increments a DNS name.
         wire.splice(0..0, [1, 0]);
     }
@@ -240,11 +247,13 @@ pub fn nsec3_hash(name: &Name, iterations: u16, salt: &[u8]) -> Result<[u8; 20],
         return Err(DenialError::SaltTooLong);
     }
     // RFC 5155 §5: hash the canonical name and salt, then hash each prior digest with salt.
+    // RFC 6781 §5.3.1: Hash the FQDN in uncompressed canonical wire form.
     let wire = name
         .as_wire()
         .iter()
         .map(u8::to_ascii_lowercase)
         .collect::<Vec<_>>();
+    // RFC 5155 §3.1.1: NSEC3 hash algorithm 1 selects SHA-1.
     let mut context = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
     context.update(&wire);
     // RFC 5155 §4.1.5: Append salt octets after the original owner name before hashing.
@@ -302,7 +311,7 @@ impl Nsec3 {
         Rdata::Nsec3 {
             // RFC 5155 §3.1.1: NSEC3 hash algorithm 1 selects SHA-1.
             hash_algorithm: 1,
-            // RFC 5155 §3.1.2: Constructed NSEC3 records leave all flags clear.
+            // RFC 5155 §12.2: The NSEC3 chain builder does not use Opt-Out.
             flags: 0,
             iterations: self.iterations,
             salt: &self.salt,
@@ -312,6 +321,7 @@ impl Nsec3 {
     }
 }
 
+// RFC 9276 §3.1: Recommended parameters are SHA-1, 0 iterations, empty salt (1 0 0 -).
 /// Builds a complete non-opt-out NSEC3 chain, including empty non-terminals.
 ///
 /// Include Apex NSEC3PARAM and all RRSIG types that exist at original owners;
@@ -326,6 +336,7 @@ pub fn nsec3_chain(
     if iterations != 0 {
         return Err(DenialError::NonzeroIterations);
     }
+    // RFC 5155 §3.1.4: NSEC3 salt length is limited to 255 octets.
     if salt.len() > 255 {
         return Err(DenialError::SaltTooLong);
     }
@@ -334,9 +345,11 @@ pub fn nsec3_chain(
         return Err(DenialError::NonemptySalt);
     }
     let mut owners = zone_names(apex, names)?;
+    // RFC 5155 §7.1: The zone apex has authoritative data and belongs in the NSEC3 chain.
     if !owners.contains_key(apex) {
         return Err(DenialError::MissingApex);
     }
+    // RFC 7129 §5.1: Empty non-terminals always get an NSEC3, even under insecure delegations.
     // RFC 5155 §7.1: every empty non-terminal has an NSEC3 record with an empty bitmap.
     for entry in names {
         let mut parent = entry.name.parent();
@@ -349,9 +362,11 @@ pub fn nsec3_chain(
         }
     }
     let mut records = Vec::with_capacity(owners.len());
+    // RFC 5155 §7.1: Create one NSEC3 RR for each authoritative original owner name.
     for (original, mut types) in owners {
         // RFC 5155 §7.1: NSEC3 itself is never asserted in the original owner's bitmap.
         types.retain(|t| *t != Type::NSEC3);
+        // RFC 6781 §5.3.3: Use one caller-supplied salt for every NSEC3 in the chain.
         // RFC 5155 §C.1: NSEC3 records in a complete set use the same salt and parameters.
         let hash = nsec3_hash(&original, iterations, salt)?;
         // RFC 5155 §7.1: Prepend the hash label to the zone name for the NSEC3 owner.
@@ -369,7 +384,7 @@ pub fn nsec3_chain(
             next_hash: hash,
             iterations,
             salt: salt.to_vec(),
-            // RFC 5155 §3.1.8: The bitmap lists RR types at the original owner name.
+            // RFC 5155 §7.1: The bitmap lists all RR types at the original owner but NSEC3-only.
             bitmap: type_bitmap(&types)?,
         });
     }

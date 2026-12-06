@@ -62,6 +62,7 @@ pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
     // RFC 4034 §6.2: only the listed legacy RDATA name types are case-folded.
     // RFC 6840 §5.1: NSEC next names retain case; RRSIG signer names do not.
     match *data {
+        // RFC 1035 §3.4.1: A RDATA is a 32-bit address; RFC 3596 §2.2: AAAA is 128 bits.
         Rdata::A(addr) => out.extend_from_slice(&addr.octets()),
         Rdata::Aaaa(addr) => out.extend_from_slice(&addr.octets()),
         // RFC 4034 §6.2: canonical DNAME targets are lowercased.
@@ -69,6 +70,7 @@ pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
         Rdata::Ns(name) | Rdata::Cname(name) | Rdata::Dname(name) | Rdata::Ptr(name) => {
             write_name(&mut out, name, true)
         }
+        // RFC 1035 §3.3.9: MX RDATA is preference followed by the exchange name.
         Rdata::Mx {
             preference,
             exchange,
@@ -76,6 +78,7 @@ pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
             out.extend_from_slice(&preference.to_be_bytes());
             write_name(&mut out, exchange, true);
         }
+        // RFC 1035 §3.3.13: SOA RDATA is two names followed by five unsigned 32-bit values.
         Rdata::Soa {
             mname,
             rname,
@@ -91,12 +94,15 @@ pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
                 out.extend_from_slice(&value.to_be_bytes());
             }
         }
+        // RFC 1035 §3.3.14: TXT RDATA contains one or more character-strings.
         Rdata::Txt(bytes) => out.extend_from_slice(bytes),
         // RFC 6840 §5.1: HINFO character strings contain no names and are not case-folded.
+        // RFC 1035 §3.3.2: HINFO RDATA contains CPU and OS character-strings.
         Rdata::Hinfo { cpu, os } => {
             string(&mut out, cpu)?;
             string(&mut out, os)?;
         }
+        // RFC 8659 §4.1: CAA RDATA contains flags, a length-prefixed tag, and value octets.
         Rdata::Caa { flags, tag, value } => {
             out.push(flags);
             string(&mut out, tag)?;
@@ -123,6 +129,7 @@ pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
             }
             write_name(&mut out, target, true);
         }
+        // RFC 3403 §4.1: NAPTR RDATA is order, preference, three strings, and replacement name.
         Rdata::Naptr {
             order,
             preference,
@@ -138,6 +145,7 @@ pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
             }
             write_name(&mut out, replacement, true);
         }
+        // RFC 9460 §2.2: SVCB and HTTPS RDATA hold priority, uncompressed target, SvcParams.
         Rdata::Svcb {
             priority,
             target,
@@ -149,9 +157,11 @@ pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
             params,
         } => {
             out.extend_from_slice(&priority.to_be_bytes());
+            // RFC 3597 §7: Do not downcase embedded names in RDATA of types defined after it.
             write_name(&mut out, target, false);
             out.extend_from_slice(params);
         }
+        // RFC 4034 §5.1: DS RDATA is key tag, algorithm, digest type, digest; RFC 7344 §3.1: CDS.
         Rdata::Ds {
             key_tag,
             algorithm,
@@ -168,6 +178,7 @@ pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
             out.extend_from_slice(&[algorithm, digest_type]);
             out.extend_from_slice(digest);
         }
+        // RFC 4034 §2.1: DNSKEY RDATA is flags, protocol, algorithm, key; RFC 7344 §3.2: CDNSKEY.
         Rdata::Dnskey {
             flags,
             protocol,
@@ -184,6 +195,7 @@ pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
             out.extend_from_slice(&[protocol, algorithm]);
             out.extend_from_slice(public_key);
         }
+        // RFC 4034 §3.1: RRSIG RDATA contains its fixed fields, signer name, and signature.
         Rdata::Rrsig {
             type_covered,
             algorithm,
@@ -208,10 +220,12 @@ pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
             );
             out.extend_from_slice(signature);
         }
+        // RFC 4034 §4.1: NSEC RDATA contains the next domain name and type bitmaps.
         Rdata::Nsec { next, bitmap } => {
             write_name(&mut out, next, false);
             out.extend_from_slice(bitmap);
         }
+        // RFC 5155 §3.2: NSEC3 RDATA contains hash parameters, next hash, and type bitmap.
         Rdata::Nsec3 {
             hash_algorithm,
             flags,
@@ -226,6 +240,7 @@ pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
             string(&mut out, next_owner)?;
             out.extend_from_slice(bitmap);
         }
+        // RFC 5155 §4.2: NSEC3PARAM RDATA contains hash algorithm, flags, iterations, and salt.
         Rdata::Nsec3param {
             hash_algorithm,
             flags,
@@ -246,6 +261,7 @@ pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
             out.extend_from_slice(&[usage, selector, matching_type]);
             out.extend_from_slice(certificate);
         }
+        // RFC 4255 §3.1: SSHFP RDATA contains algorithm, fingerprint type, and fingerprint octets.
         Rdata::Sshfp {
             algorithm,
             fingerprint_type,
@@ -254,6 +270,7 @@ pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
             out.extend_from_slice(&[algorithm, fingerprint_type]);
             out.extend_from_slice(fingerprint);
         }
+        // RFC 8976 §2.2: ZONEMD RDATA contains serial, scheme, hash algorithm, and digest.
         Rdata::Zonemd {
             serial,
             scheme,
@@ -273,6 +290,7 @@ pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
             error,
             other,
         } => {
+            // RFC 8945 §4.2: TSIG has an uncompressed algorithm name and 48-bit Time Signed.
             if time_signed > 0xffff_ffff_ffff {
                 return Err(CanonicalError::Rdata);
             }
@@ -295,10 +313,12 @@ pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
             out.extend_from_slice(other);
         }
         // shortcut: A6 and legacy name-bearing types need typed proto support before signing.
+        // RFC 3597 §7: Reject legacy name-bearing RDATA with uncanonicalizable embedded names.
         Rdata::Unknown(Type(38), _) => return Err(CanonicalError::Rdata),
         // RFC 3597 §7: Other RR types retain embedded-name case in canonical RDATA.
         Rdata::Unknown(_, bytes) => out.extend_from_slice(bytes),
     }
+    // RFC 1035 §4.1.3: RDLENGTH is an unsigned 16-bit octet count.
     if out.len() > usize::from(u16::MAX) {
         return Err(CanonicalError::Rdata);
     }
@@ -345,6 +365,7 @@ fn write_rr(out: &mut Vec<u8>, owner: &[u8], rtype: Type, class: Class, ttl: u32
     out.extend_from_slice(rdata);
 }
 
+// RFC 2535 §8.1: canonical RR form is uncompressed with the original TTL substituted.
 /// Returns one canonical RR using the supplied original TTL.
 pub fn canonical_rr(
     owner: NameRef<'_>,
@@ -355,8 +376,10 @@ pub fn canonical_rr(
     let rdata = canonical_rdata(data)?;
     let mut name = Vec::new();
     // RFC 3597 §7: Lowercase the canonical owner name for every RR type.
+    // RFC 8659 §6.4: DNSSEC signatures use a lowercased canonical owner name.
     write_name(&mut name, owner, true);
     let mut out = Vec::new();
+    // RFC 4034 §6.2: The canonical RR uses the original TTL from the zone or covering RRSIG.
     write_rr(&mut out, &name, data.rtype(), class, original_ttl, &rdata);
     Ok(out)
 }
@@ -390,6 +413,7 @@ pub fn signed_data(
     let mut owner = Vec::new();
     // RFC 4035 §5.3.2: a smaller Labels value reconstructs the wildcard owner.
     // RFC 4034 §6.2: Canonicalize wildcard owners in their original unexpanded form.
+    // RFC 2535 §8.1: wildcard owner names stay in master-file form with no substitution for *.
     if usize::from(labels) < count {
         owner.extend_from_slice(&[1, b'*']);
         for label in first.owner.labels().skip(count - usize::from(labels)) {
@@ -402,6 +426,7 @@ pub fn signed_data(
     }
     let mut rdatas = Vec::with_capacity(records.len());
     for record in records {
+        // RFC 4034 §3.1.8.1: Every signed RR must match the RRSIG owner, class, and Type Covered.
         if record.owner != first.owner
             || record.class != first.class
             || record.data.rtype() != type_covered
@@ -412,6 +437,7 @@ pub fn signed_data(
     }
     // RFC 3597 §7: Sort canonical RDATA octets and remove duplicate records.
     // RFC 4034 §6.3: order by canonical RDATA and discard duplicates.
+    // RFC 2535 §8.3: RRs of one owner and type sort by RDATA as unsigned octets.
     rdatas.sort_unstable();
     rdatas.dedup();
     let mut out = Vec::new();
@@ -427,6 +453,7 @@ pub fn signed_data(
         signer,
     );
     for rdata in &rdatas {
+        // RFC 4034 §6.2: Set each signed RR's TTL to the RRSIG Original TTL.
         write_rr(
             &mut out,
             &owner,

@@ -31,6 +31,7 @@ fn append_rr(
 ) {
     let labels = owner.label_count() as u8;
     let rtype = rdata.rtype();
+    // RFC 4034 §3.1: Populate RRSIG fields for each covered RRset and its signer.
     let sig = Rdata::Rrsig {
         type_covered: rtype,
         algorithm: 15,
@@ -42,6 +43,7 @@ fn append_rr(
         signer: name_ref(signer),
         signature: &[],
     };
+    // RFC 4034 §3.1.8.1: Sign the RRSIG prefix followed by the canonical covered RRset.
     let data = signed_data(
         &sig,
         &[CanonicalRecord {
@@ -51,7 +53,9 @@ fn append_rr(
         }],
     )
     .unwrap();
+    // RFC 4648 §3.2: Include required Base64 padding.
     let signature = STANDARD.encode(key.sign(&data).unwrap());
+    // RFC 4034 §3.2: Present RRSIG fields in DNS master-file format.
     zone.push_str(&format!("{owner} 300 IN {rtype} {presentation}\n{owner} 300 IN RRSIG {rtype} 15 {labels} 300 20330518033320 20200913122640 {tag} {signer} {signature}\n"));
 }
 
@@ -69,13 +73,18 @@ fn generated_zone_verifies_with_ldns_when_available() {
     let hostmaster: Name = "hostmaster.example.org.".parse().unwrap();
     let www: Name = "www.example.org.".parse().unwrap();
     let dnskey = Rdata::Dnskey {
+        // RFC 4034 §2.1.1: Set the Zone Key and Secure Entry Point flags with reserved bits clear.
         flags: 257,
+        // RFC 4034 §2.1.2: Set the DNSKEY Protocol field to 3.
         protocol: 3,
+        // RFC 9904 §3: Use an algorithm recommended for DNSSEC signing.
         algorithm: 15,
+        // RFC 8080 §3: Store Ed25519's 32-octet public key in DNSKEY RDATA.
         public_key: public.public_key().as_ref(),
     };
     let mut wire = vec![1, 1, 3, 15];
     wire.extend_from_slice(public.public_key().as_ref());
+    // RFC 4034 Appendix B: Calculate the key tag from wire-format DNSKEY RDATA.
     let tag = key_tag(&wire).unwrap();
     let mut zone = String::new();
     append_rr(
@@ -104,6 +113,7 @@ fn generated_zone_verifies_with_ldns_when_available() {
         Rdata::Ns(name_ref(&ns)),
         "ns.example.org.",
     );
+    // RFC 4035 §2.1: Publish the public DNSKEY for the zone-signing key at the apex.
     append_rr(
         &mut zone,
         &apex,
@@ -111,6 +121,7 @@ fn generated_zone_verifies_with_ldns_when_available() {
         &signer,
         tag,
         dnskey,
+        // RFC 4034 §2.2: Present DNSKEY fields as decimal values and the key as Base64.
         &format!("257 3 15 {}", STANDARD.encode(public.public_key().as_ref())),
     );
     append_rr(
@@ -131,6 +142,7 @@ fn generated_zone_verifies_with_ldns_when_available() {
         Rdata::A("192.0.2.2".parse().unwrap()),
         "192.0.2.2",
     );
+    // RFC 4035 §2.3: Supply every authoritative owner name to NSEC chain construction.
     let entries = [
         ZoneName {
             name: apex.clone(),
@@ -145,12 +157,15 @@ fn generated_zone_verifies_with_ldns_when_available() {
             types: vec![Type::A],
         },
     ];
+    // RFC 4034 §§4.1.1, 6.1: Use the NSEC chain in canonical order, last name wrapping to apex.
     for nsec in nsec_chain(&apex, &entries).unwrap() {
+        // RFC 4034 §4.1.2: Include the owner's existing types plus NSEC and RRSIG in the bitmap.
         let types = if nsec.owner == apex {
             "NS SOA RRSIG NSEC DNSKEY"
         } else {
             "A RRSIG NSEC"
         };
+        // RFC 4034 §4.2: Present the NSEC next name and type bitmap as zone-file data.
         append_rr(
             &mut zone,
             &nsec.owner,

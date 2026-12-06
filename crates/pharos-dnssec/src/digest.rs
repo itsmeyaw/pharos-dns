@@ -3,6 +3,7 @@ use pharos_proto::Name;
 
 /// The digest algorithm used in DS and CDS records.
 // RFC 9904 §4: SHA-1 MUST NOT be used for DNSSEC delegation.
+// RFC 9905 §5: SHA-1 MUST NOT be used for DNSSEC delegation, so DigestType omits it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DigestType {
     Sha256,
@@ -43,11 +44,14 @@ pub fn ds_digest(owner: &Name, rdata: &[u8], algorithm: DigestType) -> Vec<u8> {
     // RFC 4509 §3: DS digest calculation supports SHA-256.
     let algorithm = match algorithm {
         // RFC 4509 §2.1: SHA-256 DS digests use digest type 2 and all 32 digest octets.
+        // RFC 6234 §6.2: SHA-256 digest is computed by aws-lc-rs SHA256 (§4.1, §5.1, §6.1 inside).
         DigestType::Sha256 => &SHA256,
+        // RFC 6605 §2: SHA-384 produces the 48-octet digest required for DS digest type 4.
         DigestType::Sha384 => &SHA384,
     };
     let mut context = digest::Context::new(algorithm);
     // RFC 4509 §2.1: Hash the canonical DNSKEY owner name followed by DNSKEY RDATA.
+    // RFC 4034 §6.2: DNSSEC canonical owner names are uncompressed and lowercased.
     let canonical: Vec<u8> = owner.as_wire().iter().map(u8::to_ascii_lowercase).collect();
     context.update(&canonical);
     context.update(rdata);
@@ -60,6 +64,7 @@ pub fn ds_digest(owner: &Name, rdata: &[u8], algorithm: DigestType) -> Vec<u8> {
 pub fn cds_rdata(owner: &Name, dnskey: &[u8], algorithm: DigestType) -> Option<Vec<u8>> {
     // RFC 7344 §3.1: CDS has the same RDATA format and digest as DS.
     let tag = key_tag(dnskey)?;
+    // RFC 4509 §5: DS digest type 2 is SHA-256; the IANA value is hard-coded.
     let digest_type = match algorithm {
         // RFC 4509 §2.1: SHA-256 uses digest type 2.
         DigestType::Sha256 => 2,
@@ -68,7 +73,9 @@ pub fn cds_rdata(owner: &Name, dnskey: &[u8], algorithm: DigestType) -> Option<V
     };
     // RFC 4509 §2.1: Preserve the DNSKEY key tag and algorithm in DS RDATA.
     let mut result = tag.to_be_bytes().to_vec();
+    // RFC 4034 §5.1.2: The DS algorithm field copies the DNSKEY algorithm number.
     result.extend_from_slice(&[dnskey[3], digest_type]);
+    // RFC 4034 §5.1.3: The DS digest identifies the DNSKEY whose RDATA is hashed.
     result.extend_from_slice(&ds_digest(owner, dnskey, algorithm));
     Some(result)
 }

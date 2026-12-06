@@ -75,6 +75,7 @@ impl SigningKey {
         // RFC 9904 §3: Do not create signatures with the NOT RECOMMENDED algorithm 10.
         let encoding: &'static dyn signature::RsaEncoding = match algorithm {
             // RFC 9904 §3: Support algorithm 8, required for DNSSEC signing.
+            // RFC 5702 §5.1: Support RSA/SHA-256 signing for RRSIG records.
             8 => &signature::RSA_PKCS1_SHA256,
             _ => return Err(SignError::UnsupportedAlgorithm(algorithm)),
         };
@@ -93,12 +94,15 @@ impl SigningKey {
     pub fn from_pkcs8(algorithm: u8, der: &[u8]) -> Result<Self, SignError> {
         // RFC 5702 §3, RFC 6605 §4 and RFC 8080 §5: DNSSEC algorithm numbers.
         // RFC 6944 §2.3: RSAMD5 is not implemented for DNSSEC signing.
+        // RFC 4034 §8: RSA/MD5 is NOT RECOMMENDED for DNSSEC signing.
         match algorithm {
             8 => {
+                // RFC 5702 §2.1: aws-lc-rs rejects RSA keys under 2048 bits, above 512 minimum.
                 let key = RsaKeyPair::from_pkcs8(der).map_err(|_| SignError::InvalidKey)?;
                 Self::from_rsa(algorithm, key)
             }
             // RFC 9904 §3; RFC 6605 §4: ECDSA signatures use fixed-width r || s output.
+            // RFC 6944 §2.3: ECDSAP256SHA256 and ECDSAP384SHA384 are Recommended to Implement.
             13 | 14 => {
                 let encoding = match algorithm {
                     13 => &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
@@ -108,10 +112,13 @@ impl SigningKey {
                     .map(|key| Self(Key::Ecdsa(key)))
                     .map_err(|_| SignError::InvalidKey)
             }
+            // RFC 8032 §8.5: Ed25519 is recommended at 128-bit security; prehashed SHOULD NOT.
             // RFC 9904 §3: Support algorithm 15, recommended for DNSSEC signing.
+            // RFC 8080 §7: Ed25519 (algorithm 15) is registered for zone signing.
             15 => Ed25519KeyPair::from_pkcs8(der)
                 .map(|key| Self(Key::Ed25519(key)))
                 .map_err(|_| SignError::InvalidKey),
+            // RFC 8078 §6: DNSSEC algorithm 0 (DELETE) is not a signing algorithm; unsupported.
             _ => Err(SignError::UnsupportedAlgorithm(algorithm)),
         }
     }
@@ -138,6 +145,7 @@ impl SigningKey {
             Key::Rsa(key, encoding) => {
                 // RFC 8017 §4.1: RSA signatures use fixed-length integer-to-octet conversion.
                 // shortcut: aws-lc-rs allocates a temporary signature Vec; switch backend if RSA must not allocate.
+                // RFC 8017 §8.2.1: RSASSA-PKCS1-V1_5-SIGN outputs a signature of k modulus octets.
                 let len = key.public_modulus_len();
                 if output.len() < len {
                     return Err(SignError::SigningFailed);
@@ -151,6 +159,7 @@ impl SigningKey {
             Key::Ecdsa(key) => copy_signature(key.sign(&random, data), output),
             // RFC 8080 §4: The Ed25519 signature is encoded directly.
             // RFC 8032 §5.1.6: Sign the complete message with Ed25519.
+            // RFC 8032 §4: Ed25519 is PureEdDSA with PH(M) = M; Ed25519ph and Ed448 are not used.
             Key::Ed25519(key) => copy_signature(Ok(key.sign(data)), output),
         }
     }

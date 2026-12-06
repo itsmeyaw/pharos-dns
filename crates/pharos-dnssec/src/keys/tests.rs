@@ -1,5 +1,6 @@
 use super::rsa_public_der;
 
+// RFC 3110 §2: RSA DNSKEY exponents and moduli are limited to 4096 bits.
 #[test]
 fn rsa_dnskey_components_are_limited_to_4096_bits() {
     let mut valid = vec![1, 3];

@@ -67,6 +67,7 @@ fn invalid(message: &str) -> KeyError {
 fn refuse_signing_algorithm(algorithm: u8) -> Result<(), KeyError> {
     // RFC 9905 §2: RSASHA1 and RSASHA1-NSEC3-SHA1 MUST NOT be used to create RRSIG records.
     // RFC 9904 §3: Algorithms 5 and 7 are not recommended for signing, so refuse them.
+    // RFC 5702 §8.1: Prefer RSA/SHA-2 signatures over SHA-1 signatures.
     if matches!(algorithm, 5 | 7) {
         return Err(KeyError(format!(
             "DNSSEC algorithm {algorithm} (SHA-1) must not be used for signing (RFC 9905 §2); \
@@ -135,6 +136,7 @@ pub fn parse_key_pair(public: &str, private: &str) -> Result<KeyPair, KeyError> 
             .map_err(|_| invalid("invalid private-key base64"))
     };
     // RFC 5702 §5.1: Algorithm 8 supports RSA/SHA-256 DNSKEY signing keys.
+    // RFC 4034 §2.1.3: The DNSKEY algorithm selects the matching signing algorithm.
     let private = match algorithm {
         // RFC 8017 §3.2: Load n, e, d and CRT values p, q, dP, dQ, and qInv.
         8 => {
@@ -152,6 +154,7 @@ pub fn parse_key_pair(public: &str, private: &str) -> Result<KeyPair, KeyError> 
             ] {
                 body.extend(der_integer(&field(name)?)?);
             }
+            // RFC 6781 §3.4.2: RSA signing keys come from aws-lc-rs, which rejects <2048 bits.
             PrivateKey::Rsa(
                 signature::RsaKeyPair::from_der(&der(0x30, &body))
                     .map_err(|_| invalid("invalid RSA private key"))?,
@@ -176,7 +179,7 @@ pub fn parse_key_pair(public: &str, private: &str) -> Result<KeyPair, KeyError> 
             if seed.len() != 32 {
                 return Err(invalid("invalid Ed25519 seed length"));
             }
-            // RFC 8032 §5.1.5: Derive the Ed25519 public key from the 32-octet private seed.
+            // RFC 8032 §3.2: The EdDSA public key is ENC(A) with A = [s]B, computed by aws-lc-rs.
             PrivateKey::Ed25519(
                 signature::Ed25519KeyPair::from_seed_unchecked(&seed)
                     .map_err(|_| invalid("invalid Ed25519 private key"))?,
@@ -187,6 +190,7 @@ pub fn parse_key_pair(public: &str, private: &str) -> Result<KeyPair, KeyError> 
     validate_pair(public, private)
 }
 
+// RFC 7468 §14: A malformed or unexpected PEM text returns an error and never panics.
 /// Parses a DNSKEY record with an unencrypted PKCS#8 DER or PEM private key.
 pub fn parse_pkcs8(public: &str, private: &[u8]) -> Result<KeyPair, KeyError> {
     let public = parse_dnskey(public)?;
@@ -196,6 +200,7 @@ pub fn parse_pkcs8(public: &str, private: &[u8]) -> Result<KeyPair, KeyError> {
     // RFC 7468 §2: Allow text outside boundaries and ignore non-Base64 body characters.
     let text = std::str::from_utf8(private).ok();
     let pem = text.and_then(|text| {
+        // RFC 5958 §5: a PEM PrivateKeyInfo is Base64 DER between PRIVATE KEY boundary lines.
         text.find("-----BEGIN PRIVATE KEY-----")
             .map(|start| &text[start..])
     });
@@ -222,11 +227,14 @@ pub fn parse_pkcs8(public: &str, private: &[u8]) -> Result<KeyPair, KeyError> {
         private
     };
     // RFC 5958 §2: the algorithm identifier determines the private key representation.
+    // RFC 5958 §A: aws-lc-rs parses OneAsymmetricKey ASN.1 from PKCS#8; Pharos parses no ASN.1.
     let private = match public.algorithm {
+        // RFC 8017 §A.1: aws-lc-rs accepts PKCS#8 RSA only as rsaEncryption with NULL params.
         8 => PrivateKey::Rsa(
             signature::RsaKeyPair::from_pkcs8(private)
                 .map_err(|_| invalid("invalid RSA PKCS#8"))?,
         ),
+        // RFC 6605 §7: DNSSEC algorithms 13 and 14 identify ECDSA P-256/SHA-256 and P-384/SHA-384.
         13 | 14 => PrivateKey::Ecdsa(
             signature::EcdsaKeyPair::from_pkcs8(ecdsa_algorithm(public.algorithm)?, private)
                 .map_err(|_| invalid("invalid ECDSA PKCS#8"))?,
@@ -253,10 +261,12 @@ fn validate_pair(public: Dnskey, private: PrivateKey) -> Result<KeyPair, KeyErro
     let matches = match &private {
         // RFC 8017 §3.1: Compare the DNSKEY (n, e) with the private key's public components.
         PrivateKey::Rsa(key) => rsa_public_der(&public.public_key)? == key.public_key().as_ref(),
+        // RFC 6605 §4: Compare DNSKEY x and y bytes with the private point minus the 0x04 prefix.
         PrivateKey::Ecdsa(key) => {
             key.public_key().as_ref().strip_prefix(&[4]) == Some(public.public_key.as_slice())
         }
         // RFC 8032 §5.1.2: Compare the Ed25519 public key as its 32-octet point encoding.
+        // RFC 8080 §3: DNSKEY holds the 32-octet Ed25519 key; it must match the seed-derived key.
         PrivateKey::Ed25519(key) => key.public_key().as_ref() == public.public_key,
     };
     if !matches {
@@ -320,6 +330,7 @@ pub fn parse_dnskey(input: &str) -> Result<Dnskey, KeyError> {
         .parse()
         .map_err(|_| invalid("invalid DNSKEY flags"))?;
     // RFC 4034 §2.1.1: Reserved DNSKEY flag bits MUST be zero.
+    // RFC 6781 §4.1.2.1: Allow DNSKEYs with the REVOKE flag for RFC 5011 key rollovers.
     if flags & !0x0181 != 0 {
         return Err(invalid("reserved DNSKEY flag bits must be zero"));
     }
@@ -333,7 +344,7 @@ pub fn parse_dnskey(input: &str) -> Result<Dnskey, KeyError> {
     if protocol != 3 {
         return Err(invalid("DNSKEY protocol must be 3"));
     }
-    // RFC 4648 §§3.3,4 and RFC 4034 §2.1.4: Join tokens; reject invalid Base64 input.
+    // RFC 4034 §2.2: DNSKEY key text is Base64; RFC 4648 §§3.3,4: Reject non-alphabet characters.
     let public_key = STANDARD
         .decode(tokens[index + 4..].concat())
         .map_err(|_| invalid("invalid DNSKEY base64"))?;
@@ -381,6 +392,7 @@ fn rsa_public_der(public: &[u8]) -> Result<Vec<u8>, KeyError> {
         return Err(invalid("RSA DNSKEY exponent or modulus exceeds 4096 bits"));
     }
     // RFC 8017 §A.1.1: RSAPublicKey DER encodes modulus followed by publicExponent.
+    // RFC 8017 §4.2: OS2IP reads the DNSKEY modulus and exponent octets as big-endian integers.
     let mut body = der_integer(&public[end..])?;
     body.extend(der_integer(&public[start..end])?);
     Ok(der(0x30, &body))
