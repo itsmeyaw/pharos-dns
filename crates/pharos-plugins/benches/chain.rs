@@ -27,6 +27,7 @@ fn chain_benchmarks(c: &mut Criterion) {
     let blocks = parse("Corefile", ". {\n whoami\n}").unwrap();
     let configured = configure::<Chain>(&blocks, directives()).unwrap();
     let chain = &configured[0].config;
+    // RFC 1035 §§4.1.1–4.1.2: Build a valid A/IN DNS query.
     let wire = b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x03www\x07example\x03com\0\0\x01\0\x01";
     let query = Message::parse(wire).unwrap();
     let domain: Name = ".".parse().unwrap();
@@ -44,6 +45,7 @@ fn chain_benchmarks(c: &mut Criterion) {
             domain: &domain,
             metadata: Metadata::new(&mut slots),
             response: &mut response,
+            // RFC 1035 §4.2.1: Limit this non-EDNS UDP response to 512 octets.
             max_response_size: 512,
         };
         run(black_box(chain).serve(black_box(&mut context)))

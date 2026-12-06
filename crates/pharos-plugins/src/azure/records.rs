@@ -53,6 +53,7 @@ fn number<T: TryFrom<u64>>(object: &Map<String, Value>, key: &str) -> Result<T, 
 }
 
 /// miekg/dns `Fqdn`: a name without a trailing dot is absolute here, as every Azure name is.
+// RFC 1035 §3.1: Encode Azure domain names as absolute DNS wire names.
 fn name_wire(value: &str, root: &Name) -> Result<Vec<u8>, String> {
     Name::parse(value, root)
         .map(|name| name.as_wire().to_vec())
@@ -109,6 +110,7 @@ fn convert(
 ) -> Result<(), String> {
     let owner = Name::parse(fqdn, root).map_err(|error| format!("invalid fqdn: {error}"))?;
     let ttl: u32 = number(properties, "ttl")?;
+    // RFC 1035 §3.2.4: Store Azure DNS resource records in the Internet (IN) class.
     let mut push = |rtype: Type, rdata: Vec<u8>| {
         records.push(ZoneRecord {
             owner: owner.clone(),

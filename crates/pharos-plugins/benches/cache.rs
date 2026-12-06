@@ -31,6 +31,7 @@ fn cache_hit(c: &mut Criterion) {
     .unwrap();
     let (mut servers, _) = servers(configure::<Chain>(&blocks, directives()).unwrap()).unwrap();
     let (_, server) = servers.drain().next().unwrap();
+    // RFC 1035 §§4.1.1–4.1.2: Build a valid A/IN DNS query.
     let query = b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x03www\x07example\x03com\0\0\x01\0\x01";
     let peer = "127.0.0.1:1001".parse().unwrap();
     let mut response = Vec::with_capacity(65535);
@@ -60,6 +61,7 @@ fn cache_miss_churn(c: &mut Criterion) {
         let (mut servers, _) = servers(configure::<Chain>(&blocks, directives()).unwrap()).unwrap();
         let (_, server) = servers.drain().next().unwrap();
         let mut query =
+            // RFC 1035 §§4.1.1–4.1.2: Build a valid A/IN DNS query.
             *b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x0800000000\x07example\x03com\0\0\x01\0\x01";
         let peer = "127.0.0.1:1001".parse().unwrap();
         let mut response = Vec::with_capacity(65535);

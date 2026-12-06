@@ -127,16 +127,18 @@ fn write_rcode(query: &Message<'_>, response: &mut Vec<u8>, rcode: Rcode) {
     let flags = 0x8000
         | (query.flags() & 0x7800)
         | if query.opcode() == pharos_proto::Opcode::QUERY {
+            // RFC 4035 §3.2.2: Copy the query's CD bit into its corresponding response.
             query.flags() & 0x0110
         } else {
             0
         }
+        // RFC 1035 §4.1.1: Set the response RCODE in the low four header bits.
         | (rcode.0 & 15);
     response.clear();
     let mut builder =
         pharos_proto::MessageBuilder::new(response, usize::from(u16::MAX), query.id(), flags)
             .expect("valid maximum");
-    // RFC 1035 §4.1.1: a Response repeats the Question it answers.
+    // RFC 1035 §4.1.2: Encode the response's Question as QNAME, QTYPE, and QCLASS.
     if let Some(question) = query.questions().next() {
         let _ = builder.question(question.name, question.qtype, question.qclass);
     }
@@ -164,6 +166,7 @@ impl Plugin for Grpc {
             return Outcome::Unanswered(Rcode::FORMERR);
         }
         // CoreDNS v1.15.0 plugin/grpc/proxy.go query: the Upstream gets the Query as modified by earlier Plugins.
+        // RFC 5625 §4.3: Proxy requests regardless of QTYPE and QCLASS.
         let mut request = self.pool.take();
         let buffer = request.buffer();
         if cx.query.wire_changed() {
@@ -201,6 +204,7 @@ impl Plugin for Grpc {
                     continue;
                 }
             }
+            // RFC 5625 §4.2: Accept DNS names whether encoded directly or with label compression.
             let Ok(response) = Message::parse(cx.response.as_slice()) else {
                 cx.response.clear();
                 continue;
@@ -215,6 +219,7 @@ impl Plugin for Grpc {
                 && response.question_count() == 1
                 && response.questions().next().zip(asked).is_some_and(
                     |(got, (name, qtype, qclass))| {
+                        // RFC 4343 §3: Compare DNS names without regard to ASCII letter case.
                         got.name == name && got.qtype == qtype && got.qclass == qclass
                     },
                 );

@@ -224,6 +224,7 @@ impl Plugin for Cache {
         if let Some(metrics) = metrics {
             metrics.request();
         }
+        // RFC 1034 §4.3.2: Search cached data for matching QNAME and QTYPE before forwarding.
         let keys = cache_keys(&query, opt);
         let can_grow = cx.protocol == pharos_server::Protocol::Tcp;
         let positive_first = self.config.prefer_positive && !self.config.stale.is_zero();
@@ -383,6 +384,7 @@ impl Plugin for Cache {
 }
 
 impl Cache {
+    // RFC 5452 §4.2: Verify that a response question matches the outstanding query.
     fn matches_refresh(query: &Message<'_>, wire: &[u8]) -> bool {
         let Ok(response) = Message::parse(wire) else {
             return false;
@@ -665,6 +667,7 @@ impl Cache {
         };
         // RFC 2930 §3: TKEY transactions are transient and must not be cached.
         if has_client_subnet(response.opt())
+            // RFC 8945 §4.1: Do not cache a Response containing a TSIG RR.
             || has_record_type(&response, Type::TSIG)
             || has_record_type(&response, Type::TKEY)
         {
@@ -779,6 +782,7 @@ impl Cache {
         let matches = response.questions().next().is_some_and(|q| {
             q.name == question.name && q.qtype == question.qtype && q.qclass == question.qclass
         });
+        // RFC 1035 §7.4: Do not cache truncated responses that may contain incomplete RRsets.
         // RFC 2181 §9: Reject truncated responses that may contain incomplete RRsets.
         let eligible = !response.tc()
             && ttl > 0
@@ -823,6 +827,7 @@ impl Cache {
             let offset = offset as usize;
             cx.response[offset..offset + 4].copy_from_slice(&record_ttl.to_be_bytes());
         }
+        // RFC 6672 §3.4.1: Store cacheable answer and name-error responses before returning them.
         // RFC 1035 §7.4: retain complete responses for later matching queries.
         if cacheable && let Ok(response) = Message::parse(cx.response) {
             let response_key = if response_type == ResponseType::NxDomain {
@@ -852,10 +857,12 @@ impl Cache {
     }
 }
 
+// RFC 6891 §6.2.1: Do not cache OPT pseudo-RRs.
 fn strip_trailing_opt(wire: &mut Vec<u8>) {
     let Ok(message) = Message::parse(wire) else {
         return;
     };
+    // RFC 6891 §6.1.3: Preserve OPT when it carries an extended RCODE.
     if message.rcode().0 > 15 {
         return;
     }
@@ -893,6 +900,7 @@ fn has_explicit_wildcard(name: NameRef<'_>) -> bool {
     name.labels().any(|label| label == b"*")
 }
 
+// RFC 2308 §2.2: A NOERROR response without answers, SOA, or NS is a NODATA form.
 fn is_soa_less_nodata(message: &Message<'_>, has_soa: bool, has_ns: bool) -> bool {
     // RFC 2308 §5: Do not cache NODATA without an SOA in the authority section.
     message.rcode() == Rcode::NOERROR && message.answer_count() == 0 && !has_soa && !has_ns
@@ -1165,6 +1173,7 @@ fn response_records_relevant(
                         ..
                     })
                 ));
+        // RFC 5452 §6: Keep denial proof records within the question's authority zone.
         // RFC 2308 §5: Denial proof owners need only belong to the question's authority zone.
         let in_zone = denial_proof
             && denial_zones
@@ -1174,6 +1183,7 @@ fn response_records_relevant(
         if !in_domain {
             return false;
         }
+        // RFC 2181 §5.3.1: Do not cache Authority SIG records as queryable SIG data.
         let relevant_type = match record.rtype {
             Type::NS | Type::SOA | Type::DS | Type::NSEC | Type::NSEC3 => true,
             Type::RRSIG => matches!(
@@ -1213,6 +1223,7 @@ fn cached_maximum(maximum: u64) -> u32 {
 
 fn signature_ttl(expiration: u32, now: u32) -> u32 {
     // RFC 4034 §3.1.5: Compare RRSIG times with 32-bit serial arithmetic.
+    // RFC 1982 §3.2: Compute remaining RRSIG validity with 32-bit serial arithmetic.
     u32::try_from(expiration.wrapping_sub(now) as i32).unwrap_or(0)
 }
 
@@ -1228,6 +1239,7 @@ fn answers_question(message: &Message<'_>) -> bool {
     };
     let matches_class =
         |class| question.qclass == pharos_proto::Class::ANY || question.qclass == class;
+    // RFC 1035 §7.4: Cache response data for later matching queries.
     // RFC 8482 §5: cache ANY replies with an answer RR at QNAME using normal TTLs.
     if question.qtype == Type::ANY {
         return message
@@ -1277,7 +1289,7 @@ fn contains_ref(name: NameRef<'_>, domain: NameRef<'_>) -> bool {
             .labels()
             .skip(count - suffix)
             .zip(domain.labels())
-            // RFC 1035 §3.1: DNS labels are compared case-insensitively.
+            // RFC 1035 §2.3.3: Compare DNS labels without regard to ASCII case.
             .all(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
@@ -1296,6 +1308,7 @@ fn cache_keys(query: &Message<'_>, opt: Option<Opt<'_>>) -> CacheKeys {
     let mut nxdomain = KeyHash(0xcbf29ce484222325);
     exact.bytes(b"Q");
     nxdomain.bytes(b"N");
+    // RFC 8020 §2: Key NXDOMAIN by DO so NSEC/NSEC3 proofs return only to DO queries.
     let dnssec_ok = opt.is_some_and(|opt| opt.dnssec_ok());
     let dnssec_key = if dnssec_ok { b'1' } else { b'0' };
     let checking_disabled = if query.cd() { b'1' } else { b'0' };
@@ -1303,9 +1316,10 @@ fn cache_keys(query: &Message<'_>, opt: Option<Opt<'_>>) -> CacheKeys {
     nxdomain.bytes(&[dnssec_key, checking_disabled]);
     exact.bytes(&question.qtype.0.to_be_bytes());
     exact.bytes(&question.qclass.0.to_be_bytes());
+    // RFC 8020 §3.2: NXDOMAIN keys use QCLASS but not QTYPE, so any QTYPE reuses them.
     nxdomain.bytes(&question.qclass.0.to_be_bytes());
     for label in question.name.labels() {
-        // RFC 1035 §3.1: Hash wire labels case-insensitively without formatting or allocation.
+        // RFC 1035 §2.3.3: Hash DNS labels without regard to ASCII case.
         let length = [label.len() as u8];
         exact.bytes(&length);
         nxdomain.bytes(&length);

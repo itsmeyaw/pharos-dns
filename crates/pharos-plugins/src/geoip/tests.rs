@@ -21,6 +21,7 @@ fn asn() -> String {
 
 /// A Query with an optional EDNS Client Subnet option naming the full address.
 fn query(subnet: Option<IpAddr>) -> Vec<u8> {
+    // RFC 1035 §4.1.1: Header encodes ID, flags, and section counts in wire order.
     let mut wire = vec![0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     if let Some(address) = subnet {
         let (family, bytes) = match address {

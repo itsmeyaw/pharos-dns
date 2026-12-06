@@ -567,6 +567,7 @@ async fn forwards_query_and_restores_client_id() {
 
 #[tokio::test]
 async fn nsec3_response_clears_ad() {
+    // RFC 4035 §4.6: Ignore the AD bit unless the Response arrived over a secure channel.
     // RFC 5155 §9.2: An Opt-Out proof cannot establish authenticated denial.
     let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = upstream.local_addr().unwrap();

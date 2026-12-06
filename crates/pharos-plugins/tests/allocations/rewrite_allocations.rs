@@ -46,8 +46,11 @@ struct OtherCname<'a>(&'a Name);
 impl Next for OtherCname<'_> {
     async fn run(self, cx: &mut Context<'_, '_>) -> Outcome {
         let q = cx.query.questions().next().unwrap();
+        // RFC 1035 §4.1.1: Construct the response header with the request ID and response flags.
         let mut builder = MessageBuilder::new(cx.response, 512, cx.query.id(), 0x8180).unwrap();
+        // RFC 1035 §4.1.2: Echo QNAME, QTYPE, and QCLASS in the response Question.
         builder.question(q.name, q.qtype, q.qclass).unwrap();
+        // RFC 1035 §4.1.3: Encode a Resource Record in the Answer section.
         builder
             .record_with(
                 Section::Answer,
@@ -55,6 +58,7 @@ impl Next for OtherCname<'_> {
                 Type::CNAME,
                 Class::IN,
                 30,
+                // RFC 1035 §3.3.1: Encode CNAME RDATA as the canonical domain name.
                 |writer| writer.write_name(NameRef::parse(self.0.as_wire(), 0).unwrap()),
             )
             .unwrap();
@@ -66,17 +70,22 @@ impl Next for Answer {
     async fn run(self, cx: &mut Context<'_, '_>) -> Outcome {
         let query = cx.query;
         let q = query.questions().next().unwrap();
+        // RFC 1035 §4.1.1: Construct the response header with the request ID and response flags.
         let mut b = MessageBuilder::new(cx.response, 512, cx.query.id(), 0x8180).unwrap();
+        // RFC 1035 §4.1.2: Echo QNAME, QTYPE, and QCLASS in the response Question.
         b.question(q.name, q.qtype, q.qclass).unwrap();
+        // RFC 1035 §4.1.3: Encode an Answer Resource Record in wire format.
         b.record(
             Section::Answer,
             q.name,
+            // RFC 1035 §3.4.1: Encode IN A RDATA as a 32-bit IPv4 address.
             Type::A,
             Class::IN,
             5,
             &[127, 0, 0, 1],
         )
         .unwrap();
+        // RFC 6891 §6.1.2: Copy an OPT pseudo-RR into the Additional section.
         if let Some(opt) = query.opt() {
             b.record(
                 Section::Additional,

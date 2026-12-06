@@ -13,6 +13,7 @@ pub(super) struct Sdk(aws_sdk_route53::Client);
 // CoreDNS v1.15.0 plugin/route53/setup.go f: load the default AWS config, apply the Corefile options, and require a region.
 // Build this inside the runtime that keeps the client: its connections belong to that runtime.
 pub(super) async fn connect(config: &Config) -> Result<Sdk, String> {
+    // RFC 9110 §4.3.4: Keep certificate verification on the AWS SDK default HTTPS client.
     let mut loader = aws_config::defaults(BehaviorVersion::latest());
     // CoreDNS v1.15.0 plugin/route53/setup.go setup: aws_access_key is a static credentials provider with no session token.
     if let Some((id, secret)) = &config.access_key {

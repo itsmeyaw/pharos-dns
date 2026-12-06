@@ -159,7 +159,7 @@ impl Secondary {
     ) -> Outcome {
         let Some(question) = cx.query.questions().next() else {
             if cx.query.opcode() == Opcode::NOTIFY {
-                // RFC 1996 §3.2: Ignore malformed NOTIFY requests without a Question.
+                // RFC 1996 §3.7: A NOTIFY request has QDCOUNT greater than zero.
                 return Outcome::Drop;
             }
             return next.run(cx).await;
@@ -195,6 +195,7 @@ impl Secondary {
         if matches!(question.qtype, Type::AXFR | Type::IXFR) {
             return Outcome::Unanswered(Rcode::REFUSED);
         }
+        // RFC 6781 §4.4.1: Return SERVFAIL when the secondary's SOA expire timer lapses.
         if zone.expired.load(Ordering::Relaxed) {
             return Outcome::Unanswered(Rcode::SERVFAIL);
         }
@@ -210,6 +211,7 @@ fn log_unknown_notify(seen: u64) -> bool {
     seen.is_multiple_of(1024)
 }
 
+// RFC 1996 §3.8: Do not use NOTIFY Answer data to update the local Zone.
 fn handle_notify(zone: &SecondaryZone, cx: &mut Context<'_, '_>) -> Outcome {
     // RFC 1996 §3.10: Ignore NOTIFY from unconfigured Primary Servers.
     let Some(primary) = zone
@@ -256,13 +258,14 @@ fn handle_notify(zone: &SecondaryZone, cx: &mut Context<'_, '_>) -> Outcome {
             return Outcome::Error(pharos_server::Error::ResponseBufferTooSmall);
         }
     }
-    // RFC 1996 §4.7: Acknowledge valid NOTIFY with clean response flags and its Question.
+    // RFC 1996 §3.3: Acknowledge receipt with a QR-set NOTIFY Response.
     let result = (|| {
         let mut builder = MessageBuilder::new(cx.response, max, cx.query.id(), 0xa400)?;
         builder.question(question.name, question.qtype, question.qclass)?;
         let _ = builder.finish();
         Ok::<(), pharos_proto::BuildError>(())
     })();
+    // RFC 1996 §4.7: After valid NOTIFY, schedule or coalesce a refresh from its master.
     if result.is_ok() {
         let mut pending = zone.notify_source.lock().unwrap();
         if pending.is_none() {

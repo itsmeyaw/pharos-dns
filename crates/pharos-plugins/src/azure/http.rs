@@ -37,11 +37,14 @@ impl FromStr for Url {
         } else {
             return Err(());
         };
+        // RFC 3986 §3.2: The authority ends at the first "/", "?" or "#".
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let (authority, target) = rest.split_at(end);
+        // RFC 9110 §4.2.4: Reject userinfo in untrusted HTTP(S) URLs.
         if authority.is_empty() || authority.contains('@') || target.contains('#') {
             return Err(());
         }
+        // RFC 3986 §6.2.3: Use the scheme's default port when the URI omits its port.
         let default = if https { 443 } else { 80 };
         let (host, port) = match authority.strip_prefix('[') {
             Some(bracketed) => {
@@ -61,6 +64,7 @@ impl FromStr for Url {
         if host.is_empty() || port == 0 {
             return Err(());
         }
+        // RFC 9110 §4.2.3: An empty path is equivalent to "/", the normal form.
         let target = if target.starts_with('/') {
             target.to_owned()
         } else {
@@ -77,19 +81,22 @@ impl FromStr for Url {
 
 impl Url {
     /// RFC 6454 §4: two URLs share an origin when scheme, host and port agree; hosts compare without case (RFC 4343 §3).
+    // RFC 3986 §6.2.2.1: Host comparison ignores case.
     pub(super) fn same_origin(&self, other: &Self) -> bool {
         self.https == other.https
             && self.port == other.port
             && self.host.eq_ignore_ascii_case(&other.host)
     }
 
+    // RFC 3986 §3.2.3: The port is omitted when it equals the scheme default.
     fn authority(&self) -> String {
+        // RFC 5952 §6: Bracket IPv6 address literals in the URI authority and Host header.
         let host = if self.host.contains(':') {
             format!("[{}]", self.host)
         } else {
             self.host.clone()
         };
-        // RFC 9110 §7.2: the Host header omits the scheme's default port.
+        // RFC 9110 §4.2.3: Normalize HTTP(S) authorities by omitting their default port.
         if self.port == if self.https { 443 } else { 80 } {
             host
         } else {
@@ -107,10 +114,12 @@ impl Url {
 }
 
 /// Azure REST API / autorest `Encode`: percent-encode everything but RFC 3986 unreserved bytes; a space is `+` in a form and `%20` in a path.
+// RFC 3986 §2.1: Percent-encode component octets as %HH triplets.
 pub(super) fn percent_encode(value: &str, form: bool) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {
+            // RFC 3986 §2.3: Leave unreserved ASCII characters unescaped.
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(byte as char);
             }
@@ -161,14 +170,20 @@ impl Http {
 
     async fn exchange(&self, url: &Url, call: Call<'_>) -> io::Result<Response> {
         let tcp = TcpStream::connect((url.host.as_str(), url.port)).await?;
+        // RFC 9110 §10.1.3: The Azure client sends no Referer field.
         let mut request = Request::builder()
             .method(call.method)
+            // RFC 9112 §3.2.1: Send only path and query in origin-form to an origin server.
             .uri(&url.target)
+            // RFC 9112 §3.2: Generate Host from the HTTP/1.1 target authority.
             .header(header::HOST, url.authority())
+            // RFC 9110 §10.1.5: Identify the user agent with one product token and its version.
             .header(
                 header::USER_AGENT,
+                // RFC 9110 §10.1.5: Identify Pharos in each User-Agent field.
                 concat!("pharos/", env!("CARGO_PKG_VERSION")),
             )
+            // RFC 9110 §12.5.1: Accept asks for a JSON response.
             .header(header::ACCEPT, "application/json");
         for (name, value) in call.headers {
             request = request.header(*name, *value);
@@ -181,15 +196,19 @@ impl Http {
             None => Vec::new(),
         };
         let request = request
+            // RFC 9110 §8.6: hyper sets Content-Length from the Full body; none for bodiless GET.
             .body(Full::new(Bytes::from(body)))
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid request"))?;
+        // RFC 6750 §5.2: Verify HTTPS endpoint identity using system roots and the URL host.
         if url.https {
             let tls = self
                 .tls
                 .get_or_try_init(|| async { client_config(&ClientOptions::default()) })
                 .await?;
+            // RFC 9110 §4.3.4: Verify the certificate against the URL host as reference identity.
             let name = ServerName::try_from(url.host.clone()).map_err(io::Error::other)?;
             // Azure REST API: Resource Manager and Active Directory are reached over verified TLS.
+            // RFC 6750 §5.2: Use TLS to protect bearer-token exchanges with Resource Manager.
             let stream = TlsConnector::from(Arc::clone(tls))
                 .connect(name, tcp)
                 .await?;
@@ -204,6 +223,7 @@ async fn send<I>(io: I, request: Request<Full<Bytes>>) -> io::Result<Response>
 where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
+    // RFC 9112 §6.3: Let Hyper frame HTTP/1.1 response bodies before consuming data frames.
     let (mut sender, connection) = http1::handshake(io).await.map_err(io::Error::other)?;
     // The connection task ends when `sender` drops, including when this future is aborted.
     tokio::spawn(connection);
@@ -213,6 +233,7 @@ where
         .map_err(io::Error::other)?;
     let (parts, mut incoming) = response.into_parts();
     let mut body = Vec::new();
+    // RFC 9112 §7.1.2: hyper decodes chunked bodies; trailer frames fail into_data, dropped.
     while let Some(frame) = incoming.frame().await {
         if let Ok(data) = frame.map_err(io::Error::other)?.into_data() {
             if body.len() + data.len() > MAX_BODY {

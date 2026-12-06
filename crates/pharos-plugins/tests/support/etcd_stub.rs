@@ -139,6 +139,7 @@ impl EtcdStub {
                 keylog: None,
             })
             .unwrap()
+            // RFC 9113 §3.2: Negotiate HTTP/2 over TLS with ALPN.
             .with_alpn(grpc::ALPN)
             .acceptor()
         });
@@ -450,6 +451,7 @@ where
         let state = state.clone();
         async move { Ok::<_, Infallible>(handle(state, request).await) }
     });
+    // RFC 9113 §8.1: Let hyper decode HEADERS, DATA, and optional trailing HEADERS frames.
     let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
         .serve_connection(TokioIo::new(stream), service)
         .await;

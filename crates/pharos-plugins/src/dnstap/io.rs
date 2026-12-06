@@ -216,6 +216,7 @@ impl Writer {
                 let name = server_name(address)?;
                 let handshake = async {
                     let tcp = connect_tcp(address, config.write_buffer).await?;
+                    // RFC 9525 §§6.3–6.4: Check the collector DNS-ID or IP-ID against the name.
                     connector.connect(name, tcp).await
                 };
                 Box::new(within(limit, handshake).await?)
@@ -230,6 +231,7 @@ impl Writer {
             return Ok(connector.clone());
         }
         // CoreDNS v1.15.0 plugin/dnstap/io.go dial: `skipverify` sets `InsecureSkipVerify`; otherwise the system roots verify the collector.
+        // RFC 9525 §6.6: Keep identity verification on unless skipverify is configured.
         let skip = self.tap.0.config.skip_verify;
         let config = tokio::task::spawn_blocking(move || {
             if skip {
@@ -285,6 +287,7 @@ fn set_send_buffer(socket: &TcpSocket, mib: u32) {
     }
 }
 
+// RFC 9525 §6.1.1: Derive the TLS reference identity from the configured collector host.
 // Go crypto/tls Dial: the server name is the host of the address.
 fn server_name(address: &str) -> io::Result<ServerName<'static>> {
     let host = address.rsplit_once(':').map_or(address, |(host, _)| host);

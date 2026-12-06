@@ -138,6 +138,7 @@ fn two_a_response(query: &[u8], response: &mut [u8]) -> usize {
     response[3] = Rcode::NOERROR.0 as u8;
     response[6..8].copy_from_slice(&2_u16.to_be_bytes());
     response[10..12].fill(0);
+    // RFC 1035 §3.4.1: Encode each A RDATA as a four-octet IPv4 address.
     let records = [
         0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1, 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0,
         60, 0, 4, 192, 0, 2, 2,

@@ -72,9 +72,11 @@ impl Map {
                         // RFC 4291 §2.2: IPv6 uses conventional textual address forms.
                         address = std::str::from_utf8(&field)
                             .ok()
+                            // RFC 4007 §11.2: Zone identifiers are local and never sent on wire.
                             .and_then(|s| s.split('%').next())
                             .and_then(|s| s.parse::<IpAddr>().ok())
                             .map(|ip| match ip {
+                                // RFC 4291 §2.5.5.2: Use embedded IPv4 from IPv4-mapped IPv6.
                                 IpAddr::V6(ip) => {
                                     ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4)
                                 }

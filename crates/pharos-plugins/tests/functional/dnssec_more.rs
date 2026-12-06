@@ -29,7 +29,7 @@ fn plugin_without_key() -> Dnssec {
     chain[0].config.dnssec.take().unwrap()
 }
 
-// RFC 6891 §6.1.3: DO is carried in the OPT flags, not the DNS header.
+// RFC 6891 §6.1.4: The DO bit is carried in the OPT flags.
 fn query(name: &str, qtype: Type, id: u16, opt: Option<bool>) -> Vec<u8> {
     let name: Name = name.parse().unwrap();
     let mut wire = Vec::with_capacity(4096);
@@ -483,6 +483,7 @@ impl Next for Reply {
     }
 }
 
+// RFC 4035 §3.1.1: Answer-section RRSIGs have higher inclusion priority than other Answer RRsets.
 #[tokio::test]
 async fn answer_rrsig_precedes_later_answer_rrsets() {
     let dnssec = plugin("miek.nl", KEY);
@@ -507,6 +508,7 @@ async fn answer_rrsig_precedes_later_answer_rrsets() {
     assert!(signature < later_rrset);
 }
 
+// RFC 6672 §5.3.1: A DNAME-synthesized CNAME is unsigned, while a real CNAME RRset may be signed.
 #[tokio::test]
 async fn dname_suppresses_only_the_synthesized_cname_signature() {
     let dnssec = plugin("miek.nl", KEY);
@@ -538,6 +540,7 @@ async fn dname_suppresses_only_the_synthesized_cname_signature() {
     assert_eq!(signatures, ["a.target.miek.nl."]);
 }
 
+// RFC 4035 §3.1.1: Place Authority RRSIGs with their RRsets and prioritize their inclusion.
 #[tokio::test]
 async fn authority_rrsig_precedes_later_authority_rrsets() {
     let dnssec = plugin("miek.nl", KEY);
@@ -581,6 +584,7 @@ async fn signed_negative_without_soa_fails_closed() {
     assert_eq!(outcome, Outcome::Error(pharos_server::Error::Internal));
 }
 
+// RFC 9824 §3.5: An explicit QTYPE NXNAME query requires FORMERR.
 #[tokio::test]
 async fn nxname_formerr_applies_with_or_without_do_and_keys() {
     let keyed = plugin("miek.nl", KEY);
@@ -605,6 +609,7 @@ async fn nxname_formerr_applies_outside_configured_zones() {
     assert_eq!(Message::parse(&wire).unwrap().rcode(), Rcode::FORMERR);
 }
 
+// RFC 9619 §4: A QUERY with QDCOUNT greater than one requires FORMERR.
 #[tokio::test]
 async fn nxname_in_later_question_gets_formerr() {
     let dnssec = plugin("miek.nl", KEY);
@@ -642,6 +647,7 @@ async fn nxname_in_later_question_gets_formerr() {
     assert_eq!(message.questions().count(), 2);
 }
 
+// RFC 4035 §3.1.6: A security-aware authoritative server SHOULD clear CD in its response.
 #[tokio::test]
 async fn signed_responses_clear_cd() {
     let dnssec = plugin("miek.nl", KEY);
@@ -659,6 +665,7 @@ async fn signed_responses_clear_cd() {
 
 #[tokio::test]
 async fn additional_rrsig_overflow_does_not_set_tc() {
+    // RFC 4035 §3.1.1: Additional RRSIGs may be omitted without setting TC for their omission.
     let dnssec = plugin("miek.nl", KEY);
     let q = query("www.miek.nl.", Type::A, 1, Some(true));
     let (outcome, wire) = serve(&dnssec, &q, Reply::AdditionalLarge, Protocol::Udp, 512, 512).await;
@@ -672,6 +679,7 @@ async fn additional_rrsig_overflow_does_not_set_tc() {
     assert!(!msg.additionals().any(|rr| rr.rtype == Type::RRSIG));
 }
 
+// RFC 4035 §3.1.1: Additional RRSIGs may be omitted without setting TC solely for their omission.
 #[tokio::test]
 async fn existing_additional_signatures_are_omitted_as_a_group() {
     let dnssec = plugin("miek.nl", KEY);
@@ -715,6 +723,7 @@ async fn existing_additional_signatures_are_omitted_as_a_group() {
     assert!(!two.additionals().any(|rr| rr.rtype == Type::RRSIG));
 }
 
+// RFC 2181 §9: Omit an Additional RRset whole and leave TC clear when optional data does not fit.
 #[tokio::test]
 async fn additional_data_overflow_does_not_set_tc() {
     let dnssec = plugin("miek.nl", KEY);
@@ -736,6 +745,7 @@ async fn additional_data_overflow_does_not_set_tc() {
     assert_eq!(additional, 0);
 }
 
+// RFC 4035 §3.1.1: Additional RRSIGs may be omitted without setting TC solely for their omission.
 #[tokio::test]
 async fn additional_signature_rrset_is_omitted_whole_without_tc() {
     let q = query("www.miek.nl.", Type::A, 1, Some(true));
@@ -892,7 +902,7 @@ async fn keyless_response_preserves_unsigned_rrset_ttls() {
     assert!(msg.answers().all(|rr| rr.rtype != Type::RRSIG));
 }
 
-// RFC 4035 §3.1.4: Referral NS records are not signed, unlike DS records.
+// RFC 4035 §2.2: NS RRsets at delegation points and glue MUST NOT be signed.
 #[tokio::test]
 async fn referral_preserves_unsigned_ns_ttls() {
     let dnssec = plugin("miek.nl", KEY);
@@ -922,6 +932,7 @@ async fn referral_preserves_unsigned_ns_ttls() {
 
 // RFC 2181 §5.2: inconsistent TTLs in an RRset are reduced to the lowest value.
 // RFC 4034 §3.1.8: The signature covers the RRSIG prefix and canonical covered RRset.
+// RFC 4034 §3.1.4: RRSIG Original TTL records the covered RRset's authoritative TTL.
 #[tokio::test]
 async fn signed_rrsets_use_the_lowest_ttl_for_records_and_signatures() {
     use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
@@ -1088,6 +1099,7 @@ async fn existing_rrsig_ttls_are_grouped_by_covered_type() {
 }
 
 // RFC 2181 §5.2: DNSKEYs at the same Apex share their lowest TTL, even without DO.
+// RFC 4035 §3.1: Treat explicit DNSKEY queries as ordinary RRset queries when DO is clear.
 #[tokio::test]
 async fn apex_dnskeys_use_the_lowest_ttl_with_and_without_do() {
     let long_key = concat!(
@@ -1294,6 +1306,7 @@ async fn positive_txt_has_no_synthetic_nsec() {
 
 // CoreDNS v1.15.0 plugin/dnssec/dnssec_test.go TestZoneSigningDouble.
 // RFC 4034 §3.1.2: The RRSIG Algorithm field identifies the cryptographic algorithm.
+// RFC 4035 §2.2: Sign each authoritative RRset with each algorithm in the apex DNSKEY RRset.
 #[tokio::test]
 async fn two_non_split_keys_sign_each_rrset() {
     let dnssec = plugin("miek.nl", &format!("{KEY} {OTHER_KEY}"));
@@ -1323,6 +1336,7 @@ async fn two_non_split_keys_sign_each_rrset() {
 }
 
 // RFC 4343 §3 and RFC 2181 §5: owner names differing only in ASCII case form one RRset.
+// RFC 4343 §4.1: DNS output does not case-fold stored ASCII labels.
 #[tokio::test]
 async fn mixed_case_owners_form_one_signed_rrset() {
     use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
@@ -1363,6 +1377,7 @@ async fn mixed_case_owners_form_one_signed_rrset() {
 }
 
 // RFC 4035 §2.1: Select nested zones case-insensitively and never reuse parent keys for them.
+// RFC 4343 §3: Compare DNS ASCII labels without regard to case.
 #[tokio::test]
 async fn nested_zone_selection_is_case_insensitive() {
     let dnssec = plugin("miek.nl sub.miek.nl", KEY);
@@ -1416,6 +1431,7 @@ async fn cached_signature_reuses_data_but_not_query_id() {
 }
 
 // CoreDNS v1.15.0 plugin/dnssec/black_lies_test.go TestZoneSigningBlackLies.
+// RFC 9824 §3.1: Compact NSEC uses QNAME as owner and its successor as Next Domain Name.
 #[tokio::test]
 async fn nxdomain_synthesizes_expected_nsec_owner_and_next() {
     let dnssec = plugin("miek.nl", KEY);
@@ -1450,6 +1466,7 @@ async fn nxdomain_synthesizes_expected_nsec_owner_and_next() {
 }
 
 // RFC 1035 §4.1.1: TC marks a truncated but complete DNS Message.
+// RFC 2181 §5.1: Mark a response truncated when a required RRset cannot fit in full.
 #[tokio::test]
 async fn udp_truncation_remains_parseable_on_repeat() {
     let dnssec = plugin("miek.nl", KEY);

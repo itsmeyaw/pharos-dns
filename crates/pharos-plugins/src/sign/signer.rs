@@ -34,6 +34,7 @@ pub(super) fn sign(
     )
 }
 
+// RFC 4033 §8: A signed zone contains DNSKEY, NSEC, and covering RRSIG records.
 pub(super) fn sign_with_owner(
     apex: &Name,
     key_owner: &Name,
@@ -131,6 +132,7 @@ pub(super) fn sign_with_owner(
     // RFC 1982 §3.2; RFC 4033 §8.2: Half-range and equal serials are not newer.
     let delta = now.wrapping_sub(previous_serial);
     let serial = if delta == 0 || delta >= (1_u32 << 31) {
+        // RFC 1982 §3.1: Increment the SOA serial modulo 2^32.
         previous_serial.wrapping_add(1)
     } else {
         now
@@ -138,11 +140,13 @@ pub(super) fn sign_with_owner(
     soa.rdata[serial_offset..serial_offset + 4].copy_from_slice(&serial.to_be_bytes());
 
     let mut signers = Vec::with_capacity(keys.len());
+    // RFC 6840 §5.11: Publish every configured algorithm and use each to sign RRsets.
     for key in keys {
         // RFC 9905 §2: SHA-1 DNSSEC algorithms must not create signatures.
         if matches!(key.public.algorithm, 5 | 7) {
             return Err("SHA-1 DNSSEC signing algorithm is forbidden".into());
         }
+        // RFC 4034 §3.1.6: Encode configured DNSKEY flags, protocol, algorithm, and key.
         let mut dnskey = key.public.flags.to_be_bytes().to_vec();
         dnskey.extend_from_slice(&[key.public.protocol, key.public.algorithm]);
         dnskey.extend_from_slice(&key.public.public_key);
@@ -171,6 +175,7 @@ pub(super) fn sign_with_owner(
             });
         }
         let der = key.private.to_pkcs8_der().map_err(|e| e.to_string())?;
+        // RFC 4034 §5.1.2: RRSIG algorithm identifies the signing DNSKEY's algorithm.
         signers.push((
             key.public.algorithm,
             tag,
@@ -204,25 +209,27 @@ pub(super) fn sign_with_owner(
             rr.ttl = *ttl;
         }
     }
-    // RFC 4034 §4.1.1: NSEC links exclude glue and other non-authoritative names.
+    // RFC 4034 §4.1.2: Do not create NSEC RRs for glue-only names.
     let authoritative = |name: &Name| {
         !cuts
             .iter()
             .any(|cut| name != cut && name.is_subdomain_of(cut))
     };
     let mut owners = BTreeMap::<Name, Vec<Type>>::new();
+    // RFC 4034 §4: Include all authoritative owners, including CNAMEs, in the NSEC chain.
     for rr in &records {
-        // RFC 4035 §2.3: Create NSEC records at authoritative names and delegations.
+        // RFC 4035 §2.6: Put an NSEC RR at every parent-side zone cut.
         if authoritative(&rr.owner)
             && rr.rtype != Type::SOA
             && !(rr.owner == *apex && rr.rtype == Type::NS)
         {
-            // RFC 4034 §4.1.3: wildcard labels remain literal NSEC owner names.
+            // RFC 4592 §4.7: Keep wildcard owners literal in the NSEC chain.
             owners.entry(rr.owner.clone()).or_default().push(rr.rtype);
         }
     }
+    // RFC 4034 §3: Signed zones include RRSIG and NSEC records at every CNAME owner.
     let names: Vec<_> = owners.into_iter().collect();
-    // RFC 4034 §4.1: NSEC links authoritative names in canonical order and lists their types.
+    // RFC 4033 §3.2: Build NSEC links in canonical order and list types at each owner.
     for (index, (owner, types)) in names.iter().enumerate() {
         let mut types = types.clone();
         // RFC 4035 §2.3: each NSEC type bitmap includes NSEC and its corresponding RRSIG.
@@ -230,7 +237,7 @@ pub(super) fn sign_with_owner(
         if owner == apex {
             types.extend([Type::NS, Type::SOA]);
         } else if cuts.iter().any(|cut| cut == owner) {
-            // RFC 4034 §4.1.2: At a delegation, parent-side bitmap data is NS and DS only.
+            // RFC 4035 §2.3: Delegation NSEC bitmaps set NS/DS, NSEC/RRSIG; clear other types.
             types.retain(|rtype| matches!(*rtype, Type::NS | Type::DS));
             types.extend([Type::NSEC, Type::RRSIG]);
         }
@@ -249,8 +256,9 @@ pub(super) fn sign_with_owner(
     // RFC 4035 §2.4: sign each DS RRset in the parent zone.
     let mut rrsets = BTreeMap::<(Name, u16, u16), Vec<usize>>::new();
     for (index, rr) in records.iter().enumerate() {
+        // RFC 4035 §2.2: Glue address RRsets associated with delegations MUST NOT be signed.
         if (rr.rtype == Type::SOA || authoritative(&rr.owner))
-            // RFC 4034 §3: Do not sign RRSIG records as zone data.
+            // RFC 4035 §2.2: Never sign an RRSIG RR itself.
             && rr.rtype != Type::RRSIG
             // RFC 4035 §2.2: Do not sign NS RRsets at non-apex delegation points.
             && (rr.rtype != Type::NS || rr.owner == *apex)
@@ -263,12 +271,16 @@ pub(super) fn sign_with_owner(
     }
     let signer = NameRef::parse(apex.as_wire(), 0).map_err(|e| e.to_string())?;
     // RFC 1982 §3; RFC 4034 §3.1.5: signature times use unsigned 32-bit serial arithmetic.
+    // RFC 6781 §4.4.2.2: Start inception 3 hours plus jitter early for validator clock skew.
     let inception = now.wrapping_sub(3 * 60 * 60).wrapping_sub(inception_jitter);
+    // RFC 6781 §4.3.4: Jittered DS RRSIG validity spans 31–38 days, within weeks to months.
     let expiration = now
+        // RFC 1982 §3.1; RFC 4034 §3.1.5: Add bounded RRSIG expiration offset modulo 2^32.
         .wrapping_add(32 * 24 * 60 * 60)
         .wrapping_add(expiration_jitter);
     let mut signatures = Vec::new();
-    // RFC 4035 §2.2: Sign each authoritative RRset with its matching RRSIG fields and zone key.
+    // RFC 4034 §3: Every authoritative RRset in a signed zone has a covering RRSIG.
+    // RFC 4033 §3.2: Sign each NSEC RRset to authenticate denial proofs.
     for ((owner, rtype, _), indices) in rrsets {
         // RFC 2181 §5.2: Use the RRset's lowest TTL for both RRSIG TTL and Original TTL.
         let ttl = indices
@@ -299,8 +311,10 @@ pub(super) fn sign_with_owner(
             // RFC 4034 §3.1.1: Type Covered is the type of the RRset this RRSIG covers.
             let rrsig = Rdata::Rrsig {
                 type_covered: Type(rtype),
+                // RFC 4034 §3.1.2: Algorithm identifies the signing DNSKEY's algorithm.
                 algorithm: *algorithm,
                 labels: labels as u8,
+                // RFC 4034 §3.1.4: Original TTL is the covered RRset TTL in the zone.
                 original_ttl: ttl,
                 expiration,
                 inception,
@@ -313,6 +327,7 @@ pub(super) fn sign_with_owner(
             let signature = key.sign(&data).map_err(|e| e.to_string())?;
             let mut rdata = canonical_rdata(&rrsig).map_err(|e| e.to_string())?;
             rdata.extend_from_slice(&signature);
+            // RFC 4592 §4.8: Place each wildcard RRset's RRSIG at its wildcard owner.
             signatures.push(ZoneRecord {
                 owner: owner.clone(),
                 ttl,

@@ -116,7 +116,7 @@ impl Local {
         special_use: Option<crate::SpecialUse>,
     ) -> Option<Outcome> {
         let question = cx.query.questions().next()?;
-        // RFC 1035 §6.2: QCLASS=ANY matches the IN-class local data.
+        // RFC 1035 §3.2.5: QCLASS 255 requests matching records from any class.
         if question.qclass != Class::IN && question.qclass != Class::ANY {
             return None;
         }
@@ -124,6 +124,7 @@ impl Local {
         let mut last = None;
         let mut count = 0;
         let mut reverse_ptr = true;
+        // RFC 1034 §3.1: Compare DNS name labels without regard to ASCII case.
         for label in question.name.labels() {
             if count == 0 {
                 first = Some(label);
@@ -148,6 +149,7 @@ impl Local {
         let last = last?;
         let reverse_ptr = reverse_ptr && count == 6;
         // RFC 6761 §6.3: localhost and its subdomains resolve to loopback.
+        // RFC 4343 §3: DNS name lookup compares ASCII letters without regard to case.
         let special = count > 1
             && (last.eq_ignore_ascii_case(b"localhost")
                 || (self.prefix && first.eq_ignore_ascii_case(b"localhost")));
@@ -194,6 +196,7 @@ impl Local {
         }
         let apex = zone_start == Some(0);
         let localhost_apex = apex && first.eq_ignore_ascii_case(b"localhost");
+        // RFC 6761 §6.3: Give non-address localhost queries a negative response in the IN class.
         // RFC 1034 §4.3.2: select records matching the Question type.
         let answer_type = if special || localhost_apex {
             match question.qtype {

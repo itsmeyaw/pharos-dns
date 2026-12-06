@@ -6,6 +6,7 @@ use crate::zone::{
 use pharos_proto::{Class, Name, Rcode, Type, zone::ZoneRecord};
 use std::collections::BTreeMap;
 
+// RFC 2136 §§3.2.1–3.2.3, 3.4.1.2: Classify query metatypes for prerequisite and Update checks.
 fn query_metatype(kind: Type) -> bool {
     matches!(
         kind,
@@ -90,17 +91,18 @@ pub(super) fn build_zone(
     Zone::from_dynamic_records(origin, records)
 }
 
-// RFC 2136 §3.4.1: prescan the complete Update section before changing the Zone.
+// RFC 2136 §3.4.1.3: Apply the Update-section prescan before any Zone changes.
 pub(super) fn validate_updates(zone: &Zone, records: &[ExpandedRecord]) -> Rcode {
     for expanded in records {
         let record = &expanded.record;
-        // RFC 2136 §1.2: UPDATE owner names must be within the Zone named in the request.
+        // RFC 2136 §3.4.1: Reject Update owners outside the Zone selected by the request.
         if !record.owner.is_subdomain_of(zone.apex()) {
             return Rcode::NOTZONE;
         }
         if !known(record.rtype) {
             return Rcode::FORMERR;
         }
+        // RFC 2136 §3.4.1.2: Validate Update TYPE, TTL, and RDLENGTH against CLASS.
         match record.class {
             Class::IN => {
                 if query_metatype(record.rtype) {
@@ -125,7 +127,7 @@ pub(super) fn validate_updates(zone: &Zone, records: &[ExpandedRecord]) -> Rcode
                     }
                 }
             }
-            // RFC 2136 §3.4.1.2: ANY-class deletion requires empty received RDATA.
+            // RFC 2136 §§2.5.2–2.5.3, 3.4.1.2: ANY-class deletes need zero TTL and empty RDATA.
             Class::ANY => {
                 if record.ttl != 0
                     || expanded.rdata_len != 0
@@ -134,6 +136,7 @@ pub(super) fn validate_updates(zone: &Zone, records: &[ExpandedRecord]) -> Rcode
                     return Rcode::FORMERR;
                 }
             }
+            // RFC 2136 §2.5.4: Validate the CLASS NONE and zero-TTL form of exact deletions.
             Class::NONE => {
                 if record.ttl != 0 || query_metatype(record.rtype) {
                     return Rcode::FORMERR;
@@ -157,20 +160,22 @@ pub(super) fn validate_updates(zone: &Zone, records: &[ExpandedRecord]) -> Rcode
     Rcode::NOERROR
 }
 
-// RFC 2136 §3.2: evaluate all prerequisite forms against the transaction's current snapshot.
+// RFC 2136 §3.2.5: Check prerequisite fields, zone membership, class/type, and RRset groups.
 pub(super) fn prerequisites(zone: &Zone, records: &[ExpandedRecord]) -> Rcode {
     let mut values: BTreeMap<(Name, Type), Vec<&ExpandedRecord>> = BTreeMap::new();
     for expanded in records {
         let record = &expanded.record;
-        // RFC 2136 §3.2: reject malformed prerequisite fields before checking zone state.
+        // RFC 2136 §§2.4.1, 3.2: Prerequisite TTL must be zero.
         if record.ttl != 0 {
             return Rcode::FORMERR;
         }
+        // RFC 2136 §3.2: Return NOTZONE when a prerequisite name lies outside the Zone.
         if !record.owner.is_subdomain_of(zone.apex()) {
             return Rcode::NOTZONE;
         }
+        // RFC 2136 §3.2.4: Map prerequisite CLASS and TYPE metavalues to their existence tests.
         match record.class {
-            // RFC 2136 §§3.2.1–3.2.2: ANY and NONE prerequisites require empty RDATA.
+            // RFC 2136 §§2.4.1, 2.4.3–2.4.5, 3.2.1–3.2.2: Validate ANY/NONE TYPE, TTL, RDATA.
             Class::ANY | Class::NONE => {
                 if expanded.rdata_len != 0
                     || !known(record.rtype)
@@ -178,6 +183,7 @@ pub(super) fn prerequisites(zone: &Zone, records: &[ExpandedRecord]) -> Rcode {
                 {
                     return Rcode::FORMERR;
                 }
+                // RFC 2136 §§2.4, 2.4.1: Require an RR with this owner and type.
                 let exists = zone.records().iter().any(|rr| {
                     rr.owner == record.owner
                         && (record.rtype == Type::ANY || rr.rtype == record.rtype)
@@ -190,7 +196,7 @@ pub(super) fn prerequisites(zone: &Zone, records: &[ExpandedRecord]) -> Rcode {
                     _ => {}
                 }
             }
-            // RFC 2136 §3.2.3: Group ZCLASS prerequisites by owner and type for comparison.
+            // RFC 2136 §2.4.2: Group Zone-class prerequisites for whole-RRset comparison.
             Class::IN => {
                 if !known(record.rtype) || query_metatype(record.rtype) {
                     return Rcode::FORMERR;

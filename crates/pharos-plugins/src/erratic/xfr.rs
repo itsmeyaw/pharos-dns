@@ -18,6 +18,7 @@ pub(super) fn stream(context: &Context<'_, '_>, truncated: bool) -> Result<Strea
     len += 1;
     let id = context.query.id();
     let class = question.qclass;
+    // RFC 5936 §2.2.1: AXFR responses copy the ID, use QUERY, and set QR and AA.
     let mut flags = 0x8400 | (context.query.flags() & 0x7800);
     if context.query.opcode() == Opcode::QUERY {
         flags |= context.query.flags() & 0x0110;
@@ -59,6 +60,7 @@ pub(super) fn stream(context: &Context<'_, '_>, truncated: bool) -> Result<Strea
             return Err(Error::ResponseBufferTooSmall);
         }
         // RFC 5936 §2.2: an AXFR begins and ends with the Zone SOA.
+        // RFC 5936 §2.2.4: Keep AXFR records out of the Authority section.
         for index in 0..if truncated { 5 } else { 6 } {
             let written = match index {
                 0 | 5 => {
@@ -78,6 +80,7 @@ pub(super) fn stream(context: &Context<'_, '_>, truncated: bool) -> Result<Strea
                         writer.write_name(if index == 1 { b } else { a })
                     })
                 }
+                // RFC 3596 §2.1: AAAA stores one IPv6 address in the Internet class.
                 3 => builder.record(
                     Section::Answer,
                     a,

@@ -25,6 +25,7 @@ fn header_rules_do_not_allocate_per_query() {
     )
     .unwrap();
     let configured = configure::<Chain>(&blocks, directives()).unwrap();
+    // RFC 1035 §4.1.2: This query carries QNAME, QTYPE, and QCLASS.
     let wire = [0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1];
     let domain: Name = ".".parse().unwrap();
     let mut response = Vec::with_capacity(512);

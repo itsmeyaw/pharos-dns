@@ -29,6 +29,7 @@ pub(crate) fn setup(
     Ok(())
 }
 
+// RFC 1035 §3.1: configured zones are parsed as DNS domain names.
 fn parse_domains(cursor: &Cursor<'_>, names: &[String]) -> Result<Vec<Name>, Error> {
     names
         .iter()
@@ -153,7 +154,7 @@ fn tls_config(args: &[String], root: Option<&Path>) -> Result<Arc<ClientConfig>,
         Some(config) => config,
         None => client_config(&ClientOptions::default()).map_err(|error| error.to_string())?,
     };
-    // RFC 7301 §3.1: etcd's gRPC API runs on HTTP/2, so only `h2` is offered.
+    // RFC 9113 §3.2 and RFC 7301 §3.1: HTTP/2 over TLS uses ALPN identifier "h2", offered in ALPN.
     let mut config = (*config).clone();
     config.alpn_protocols = grpc::ALPN
         .iter()
@@ -166,6 +167,7 @@ fn tls_config(args: &[String], root: Option<&Path>) -> Result<Arc<ClientConfig>,
 /// `https://HOST[:PORT]` or a bare `HOST[:PORT]`; the port defaults to 443 as in grpc-go.
 fn endpoint(text: &str, tls_configured: bool) -> Result<Endpoint, String> {
     // etcd clientv3 endpoint.go translateEndpoint: url.Parse reads userinfo and clientv3 drops it, so it stays out of the text and every message.
+    // RFC 9110 §4.2.4: Drop userinfo so no endpoint text or request carries it.
     let text = without_userinfo(text);
     let text = text.as_str();
     // shortcut: unix sockets and other schemes are rejected at setup, where etcd clientv3 fails at dial; accept them when a deployment needs one.
@@ -181,6 +183,7 @@ fn endpoint(text: &str, tls_configured: bool) -> Result<Endpoint, String> {
         // etcd clientv3 endpoint.go schemeToCredsRequirement: without a scheme the `tls` option decides.
         None => (tls_configured, text),
     };
+    // RFC 3986 §3.2: an authority ends at the first /, ? or #.
     let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
     let invalid = || format!("invalid etcd endpoint '{text}'");
     let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
@@ -197,6 +200,7 @@ fn endpoint(text: &str, tls_configured: bool) -> Result<Endpoint, String> {
     if host.is_empty() {
         return Err(invalid());
     }
+    // RFC 9110 §4.2.2: an https URI without a port defaults to TCP port 443.
     let port = match port {
         Some(port) => port.parse().map_err(|_| invalid())?,
         None => 443,

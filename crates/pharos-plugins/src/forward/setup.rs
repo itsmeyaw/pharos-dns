@@ -271,6 +271,7 @@ pub(super) fn parse(cursor: &mut Cursor<'_>, root: Option<&Path>) -> Result<Conf
     }
     let mut entries = 0;
     for to in &args[1..] {
+        // RFC 8310 §5.1: tls:// selects DoT; unschemed Upstream selects cleartext DNS.
         let (scheme, address) = to.split_once("://").unwrap_or(("dns", to));
         if !matches!(scheme, "dns" | "tls" | "quic" | "https") {
             return Err(cursor.error(format!("{scheme} Upstreams are not supported")));
@@ -284,13 +285,14 @@ pub(super) fn parse(cursor: &mut Cursor<'_>, root: Option<&Path>) -> Result<Conf
             )));
         }
         // RFC 7858 §3.1: DoT uses TCP port 853; RFC 9250 §4.1.1: DoQ uses UDP port 853; RFC 8484 §3: DoH uses the https port 443; unless the Upstream names another.
+        // RFC 9103 §7.3: XoT upstream connections default to port 853.
         let default_port = match scheme {
             "tls" | "quic" => 853,
             "https" => 443,
             _ => 53,
         };
         let (unscoped, zone) = split_zone(address);
-        // CoreDNS v1.15.0 plugin/forward/setup.go: the zone of a `tls://`, `quic://` or `https://` Upstream is its TLS server name.
+        // RFC 8310 §7.1: Corefile Upstream supplies IP and TLS authentication name.
         let target = |address| {
             let server_name = zone.as_ref().map(|zone| zone.to_ascii_lowercase());
             if tls {

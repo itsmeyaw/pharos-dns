@@ -135,6 +135,7 @@ pub fn maybe_unescape(text: &str) -> Result<String, String> {
                 String::from_utf8_lossy(&bytes[first..last])
             ));
         };
+        // RFC 4592 §2.1.1: Route 53's \052 escape becomes the DNS asterisk label byte 0x2a.
         match u8::try_from(code) {
             // Route 53 lowercases names, so only a-z, 0-9, `-` and `.` are accepted besides the wildcard.
             Ok(byte @ (b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.')) => out.push(char::from(byte)),
@@ -154,6 +155,7 @@ pub fn maybe_unescape(text: &str) -> Result<String, String> {
 }
 
 // CoreDNS v1.15.0 plugin/route53/route53.go updateZoneFromRRS: dns.NewRR parses one record from the RFC 1035 line, relative names under the root.
+// RFC 1035 §5.1: Parse each Route 53 record as one master-file RR with root origin.
 fn parse_record(line: &str) -> Result<ZoneRecord, String> {
     let root: Name = ".".parse().map_err(|_| "invalid root name".to_owned())?;
     let mut records = ZoneParser::new(line.as_bytes(), root, "route53");

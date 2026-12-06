@@ -104,6 +104,7 @@ impl Rr {
         match &self.data {
             // RFC 1035 §3.4.1 and RFC 3596 §2.2: address records hold the address in network order.
             Data::A(ip) => builder.record(section, owner, Type::A, class, ttl, &ip.octets()),
+            // RFC 3596 §2.1: AAAA stores one IPv6 address in the Internet class.
             Data::Aaaa(ip) => builder.record(section, owner, Type::AAAA, class, ttl, &ip.octets()),
             // RFC 1035 §3.3.14: TXT RDATA is one or more character-strings.
             Data::Txt(text) => builder.record(section, owner, Type::TXT, class, ttl, text),
@@ -359,6 +360,7 @@ impl Lookup<'_, '_, '_> {
         }
     }
 
+    // RFC 1034 §4.3.2: chase an in-zone CNAME target and include the successful chain in Answer.
     /// The A, AAAA or TXT records at `q`, with the CNAMEs chased to them, and whether one is truncated.
     ///
     /// CoreDNS v1.15.0 plugin/backend_lookup.go `A`, `AAAA` and `TXT`, which differ in what they keep.
@@ -392,6 +394,7 @@ impl Lookup<'_, '_, '_> {
                     if previous.len() > MAX_CNAME_CHAIN_LENGTH || previous.contains(&target) {
                         continue;
                     }
+                    // RFC 1034 §4.3.2: Restart lookup at a CNAME target when QTYPE is not CNAME.
                     let cname = Rr::new(&q.owner, service.ttl, Data::Cname(target.clone()));
                     if target.is_subdomain_of(self.zone) {
                         // CoreDNS v1.15.0 plugin/backend_lookup.go: a target in the zone is looked up here.
@@ -477,6 +480,7 @@ impl Lookup<'_, '_, '_> {
         for service in services.iter() {
             let host_type = service.host_type();
             match host_type {
+                // RFC 2181 §10.3: NS targets must not be aliases and must have address records.
                 // CoreDNS v1.15.0 plugin/backend_lookup.go `NS`: a nameserver is an address, not a name.
                 HostType::Cname => return Err(Failure::Other),
                 HostType::A(_) | HostType::Aaaa(_) => {
@@ -484,6 +488,7 @@ impl Lookup<'_, '_, '_> {
                     else {
                         continue;
                     };
+                    // RFC 1035 §3.3.11: Add A addresses for NS targets in Additional.
                     extra.extend(address_rr(&ns, service.ttl, host_type));
                     if seen.insert(ns.clone()) {
                         records.push(Rr::new(&q.owner, service.ttl, Data::Ns(ns)));
@@ -585,6 +590,7 @@ impl Lookup<'_, '_, '_> {
         (records, extra)
     }
 
+    // RFC 1034 §4.3.2: Add available target addresses to the Additional section.
     /// The addresses of the target of an SRV or MX record, for the Additional section.
     async fn addresses(&self, target: &Name) -> Vec<Rr> {
         // CoreDNS v1.15.0 plugin/backend_lookup.go `SRV`: a target elsewhere is looked up through the Server.
@@ -672,6 +678,7 @@ fn target_name(host: &str, target_strip: i64) -> Option<Name> {
     host.parse().ok()
 }
 
+// RFC 2782 §The format of the SRV RR > Weight: Use Weight 100 when none is configured, as CoreDNS.
 /// CoreDNS v1.15.0 plugin/backend_lookup.go `SRV`: a service that sets no weight counts for 100.
 pub(super) fn srv_weight(service: &Service) -> i64 {
     if service.weight == 0 {
@@ -681,6 +688,7 @@ pub(super) fn srv_weight(service: &Service) -> i64 {
     }
 }
 
+// RFC 2782 §The "Weight" field: A lone target gets weight 100, though RFC 2782 recommends 0.
 /// CoreDNS v1.15.0 plugin/backend_lookup.go `SRV`: the weight of a service among those of its
 /// priority, which weigh `total` together; RFC 2782 wants a lone target at 0, CoreDNS keeps it at least 1.
 pub(super) fn srv_share(service: &Service, total: i64) -> u16 {

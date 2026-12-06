@@ -61,6 +61,7 @@ impl AuthorizedUser {
             |token| token.clone(),
         );
         // RFC 6749 §6: grant_type=refresh_token; cloud.google.com/go/auth uses StyleInParams for the client secret.
+        // RFC 6749 §2.3: Authenticate the client with body parameters, not a header.
         let request = Request::post_form(
             &self.token_uri,
             &[

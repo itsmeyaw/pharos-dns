@@ -117,10 +117,12 @@ impl DynUpdate {
 
     async fn update(&self, cx: &mut Context<'_, '_>) -> Outcome {
         // RFC 3007 §1.1: UPDATE prerequisites and changes apply to one configured Zone.
+        // RFC 2136 §2.3: Require exactly one Zone record with QTYPE SOA.
         let mut questions = cx.query.questions();
         let Some(question) = questions.next() else {
             return reply(cx, Rcode::FORMERR);
         };
+        // RFC 2136 §§2.3, 3.1.1: Require one IN-class Zone entry of type SOA; else FORMERR.
         if questions.next().is_some() || question.qtype != Type::SOA || question.qclass != Class::IN
         {
             return reply(cx, Rcode::FORMERR);
@@ -128,7 +130,9 @@ impl DynUpdate {
         if question.name != self.config.origin {
             return reply(cx, Rcode::NOTAUTH);
         }
+        // RFC 6742 §4: dynamic updates to ILNP records are secured by a validated TSIG key.
         // RFC 3007 §2: Only a validated TSIG from a configured key may update.
+        // RFC 2230 §4: Updates that may add KX, A or PTR records need authentication, here TSIG.
         let Some(key) = cx.metadata.validated_tsig().map(|name| name.to_name()) else {
             return reply(cx, Rcode::REFUSED);
         };
@@ -141,11 +145,13 @@ impl DynUpdate {
         {
             return reply(cx, Rcode::REFUSED);
         }
+        // RFC 2136 §2.4: Read prerequisite records from the UPDATE Answer section.
         let prereqs = cx
             .query
             .answers()
             .map(|record| expand_record(record, cx.query.as_wire(), false))
             .collect::<Result<Vec<_>, _>>();
+        // RFC 2136 §2.5: Read Authority records as the Zone's requested additions or deletions.
         let updates = cx
             .query
             .authorities()
@@ -178,7 +184,7 @@ impl DynUpdate {
                 let _ = changed;
                 code
             }
-            // RFC 1035 §4.1.1: SERVFAIL reports a server processing failure.
+            // RFC 2136 §3.4.2.1, RFC 1035 §4.1.1: SERVFAIL for system failures in an UPDATE.
             _ => Rcode::SERVFAIL,
         };
         reply(cx, code)
@@ -258,6 +264,7 @@ fn expand_record(
     update: bool,
 ) -> Result<ExpandedRecord, ()> {
     // RFC 2136 §3.4: UPDATE records are expanded before becoming Zone data.
+    // RFC 2136 §1.1.1: Preserve received RDLENGTH while expanding record RDATA.
     let rdata_len = record.rdata.len();
     // RFC 4398 §2: CERT RDATA must contain the complete five-octet header.
     let rdata = if record.rtype == Type::CERT
@@ -276,6 +283,7 @@ fn expand_record(
     )? {
         data
     } else {
+        // RFC 3597 §3: Preserve unrecognized RR RDATA as opaque bytes.
         let data = record.data().map_err(|_| ())?;
         let mut wire = Vec::with_capacity(512);
         let mut builder = MessageBuilder::new(&mut wire, 65535, 0, 0).map_err(|_| ())?;

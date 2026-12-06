@@ -2,6 +2,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+// RFC 3596 §2.5: IPv6 reverse names are beneath ip6.arpa.
 pub(super) fn is_reverse(labels: &[&[u8]]) -> bool {
     labels.len() > 2
         && labels[labels.len() - 1].eq_ignore_ascii_case(b"arpa")

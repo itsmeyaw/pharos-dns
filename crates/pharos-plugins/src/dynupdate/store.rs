@@ -90,7 +90,7 @@ impl Shared {
         }
         let mut db = self.db.lock().map_err(invalid)?;
         let zone = self.current.load_full();
-        // RFC 2136 §3.2: Check prerequisites against the transaction's current Zone snapshot.
+        // RFC 2136 §§2.4, 3.2: Evaluate prerequisites against the current Zone snapshot first.
         let code = super::update::prerequisites(&zone, prereqs);
         if code != Rcode::NOERROR {
             return Ok((code, false));
@@ -288,6 +288,7 @@ fn load(db: &Db, config: &Config) -> io::Result<Zone> {
         .get(ORIGIN_KEY)
         .ok_or_else(|| invalid("database has no origin"))?;
     let mut records = Vec::new();
+    // RFC 1034 §3.6: The order of RRs in a set is not significant and need not be preserved.
     for (key, _) in db.iter() {
         match key.split_first() {
             Some((&RECORD_PREFIX, record)) => records.extend_from_slice(record),

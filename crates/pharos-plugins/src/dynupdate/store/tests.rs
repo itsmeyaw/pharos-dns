@@ -1283,6 +1283,7 @@ fn initializes_missing_database_through_symlink() {
 }
 
 // RFC 2181 §5.2: an RRset is unordered, and the store hands records back in key order.
+// RFC 1034 §3.6: RR order is not significant and need not be preserved.
 fn record_set(records: &[pharos_proto::zone::ZoneRecord]) -> std::collections::BTreeSet<Vec<u8>> {
     records
         .iter()

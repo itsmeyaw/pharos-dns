@@ -99,6 +99,7 @@ fn check_forward(protocol: Protocol, failover: bool) {
         .build()
         .unwrap();
     runtime.block_on(async {
+        // RFC 1035 §4.1.2: The Question carries the root QNAME, QTYPE, and QCLASS.
         let query = [0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1];
         let peer = "127.0.0.1:1000".parse().unwrap();
         let mut response = Vec::with_capacity(65535);
@@ -172,6 +173,7 @@ fn two_a_response(query: &[u8], response: &mut [u8]) -> usize {
     response[3] = Rcode::NOERROR.0 as u8;
     response[6..8].copy_from_slice(&2_u16.to_be_bytes());
     response[10..12].fill(0);
+    // RFC 1035 §3.4.1: An IN A record encodes its IPv4 address in 32 bits.
     let records = [
         0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1, 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0,
         60, 0, 4, 192, 0, 2, 2,
@@ -204,10 +206,12 @@ fn check_refused_ecs_forward() {
             assert_eq!(ecs.map(|subnet| subnet.scope_prefix()), Some(0));
             response[..len].copy_from_slice(&query_wire[..len]);
             response[2] |= 0x80;
+            // RFC 1035 §4.1.1: RCODE 5 means the server refuses the request for policy reasons.
             response[3] = Rcode::REFUSED.0 as u8;
             upstream.send_to(&response[..len], peer).unwrap();
             let (len, peer) = upstream.recv_from(&mut query_wire).unwrap();
             let retry = Message::parse(&query_wire[..len]).unwrap();
+            // RFC 7871 §7.1.3: A forwarding resolver retries REFUSED without client ADDRESS data.
             assert!(retry.opt().unwrap().options().iter().all(|option| {
                 !matches!(option, EdnsOption::ClientSubnet(_))
                     && !matches!(option, EdnsOption::TcpKeepalive(_))

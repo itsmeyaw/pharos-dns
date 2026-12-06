@@ -55,6 +55,7 @@ pub(crate) fn setup(
                                 private.push(".private");
                                 let key = KeyPair::from_files(public, private)
                                     .map_err(|err| cursor.error(err.to_string()))?;
+                                // RFC 4034 §2.1.1: Sign only with Zone Key DNSKEYs.
                                 if key.public.flags & 257 != 257 {
                                     return Err(cursor.error("DNSKEY is not a KSK"));
                                 }
@@ -85,6 +86,7 @@ pub(crate) fn setup(
                 source: source.clone(),
                 directory: directory.clone(),
                 keys: Arc::clone(&keys),
+                // RFC 1982 §3.1: Bound signing-time jitter below the serial half-space.
                 inception_jitter: u32::from_ne_bytes(jitter[..4].try_into().unwrap()) % (18 * 3600),
                 expiration_jitter: u32::from_ne_bytes(jitter[4..].try_into().unwrap())
                     % (5 * 86400),

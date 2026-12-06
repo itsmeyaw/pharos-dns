@@ -76,6 +76,7 @@ pub(crate) fn setup(
             _ => return Err(cursor.error("unknown dnssec property")),
         }
     }
+    // RFC 4033 §3.1: Bind each signing key to the zone identified by its DNSKEY owner.
     for key in &keys {
         // RFC 4035 §2.1: A key that signs zone data MUST have the Zone Key bit set.
         if key.public.flags & 0x0100 == 0 {

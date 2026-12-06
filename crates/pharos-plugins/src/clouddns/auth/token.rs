@@ -28,6 +28,7 @@ impl Secret {
     }
 }
 
+// RFC 6749 §10.3: Keep access-token credentials confidential in storage, including Debug output.
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("<redacted>")

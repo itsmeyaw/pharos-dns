@@ -16,9 +16,11 @@ async fn readme_cidr_routes_ipv4_ipv6_and_fallback_responses() {
     let (servers, _) = servers(configure::<Chain>(&blocks, directives()).unwrap()).unwrap();
     let server = servers.values().next().unwrap();
     for (peer, qtype, expected) in [
+        // RFC 1035 §3.4.1: An A record carries a 32-bit Internet address.
         ("127.0.0.1:1234", 1u8, vec![1, 1, 1, 1]),
         ("192.168.1.2:1234", 1, vec![2, 2, 2, 2]),
         // RFC 3596 §2.2: AAAA RDATA is 16 address octets in network byte order.
+        // RFC 3596 §2.1: AAAA type 28 stores one Internet-class IPv6 address.
         (
             "[2001:db8::1]:1234",
             28,
@@ -53,6 +55,7 @@ async fn readme_cidr_routes_ipv4_ipv6_and_fallback_responses() {
     }
 }
 
+// RFC 1035 §4.1.2: Encode QNAME, QTYPE, and QCLASS in the Question section.
 const QUERY: &[u8] =
     b"\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
 

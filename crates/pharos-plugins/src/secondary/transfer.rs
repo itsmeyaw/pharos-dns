@@ -15,6 +15,7 @@ impl Transferer for Secondary {
             return Ok(None);
         };
         let snapshot = zone.current.load_full().ok_or(Error::InvalidQuery)?;
+        // RFC 1995 §4: Delegate IXFR response generation to the Zone snapshot.
         Ok(Some(snapshot.transfer(request)?))
     }
 }

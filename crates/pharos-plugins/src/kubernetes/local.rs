@@ -23,6 +23,7 @@ fn interface_ip(entry: nix::ifaddrs::InterfaceAddress) -> Option<IpAddr> {
 
 pub(super) fn select(hosts: &[String], interfaces: impl FnOnce() -> Vec<IpAddr>) -> Vec<IpAddr> {
     let normalize = |ip: IpAddr| {
+        // RFC 4291 §2.5.5.2: IPv4-mapped IPv6 addresses denote the embedded IPv4 address.
         let ip = match ip {
             IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
             ip => ip,

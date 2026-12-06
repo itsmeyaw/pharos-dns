@@ -23,10 +23,12 @@ pub(crate) struct Store {
 // RFC 7468 §2: PEM lines are 64 characters except the last.
 const PEM_LINE: usize = 64;
 
+// RFC 7468 §2: parsers skip text outside the encapsulation boundaries, read the base64 between.
 /// RFC 7468 §3: the PEM texts of `label` blocks in `pem`, decoded; malformed blocks are skipped.
 pub(crate) fn pem_blocks(pem: &str) -> Vec<(String, Vec<u8>)> {
     let mut blocks = Vec::new();
     let mut current: Option<(String, String)> = None;
+    // RFC 7468 §2: ignore data before the PEM encapsulation boundaries.
     for line in pem.lines().map(str::trim) {
         if let Some(label) = line
             .strip_prefix("-----BEGIN ")
@@ -35,6 +37,7 @@ pub(crate) fn pem_blocks(pem: &str) -> Vec<(String, Vec<u8>)> {
             current = Some((label.to_owned(), String::new()));
         } else if line.starts_with("-----END ") {
             if let Some((label, text)) = current.take()
+                // RFC 4648 §4: decode the PEM body with the standard Base64 alphabet.
                 && let Ok(der) = STANDARD.decode(text)
             {
                 blocks.push((label, der));
@@ -46,7 +49,9 @@ pub(crate) fn pem_blocks(pem: &str) -> Vec<(String, Vec<u8>)> {
     blocks
 }
 
+// RFC 7468 §3: emit the strict textual encoding around the Base64 data.
 pub(crate) fn pem_encode(label: &str, der: &[u8]) -> String {
+    // RFC 4648 §4: encode DER as standard padded Base64 for the PEM body.
     let text = STANDARD.encode(der);
     let mut pem = format!("-----BEGIN {label}-----\n");
     for chunk in text.as_bytes().chunks(PEM_LINE) {
@@ -85,9 +90,11 @@ fn write(path: &Path, contents: &[u8], private: bool) -> io::Result<()> {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
+    // RFC 7518 §8: protect private keys by creating private files with mode 0600.
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        // RFC 7515 §10.2: the account private key file is created with mode 0600.
         .mode(if private { 0o600 } else { 0o644 })
         .open(&temporary)?;
     file.write_all(contents)?;
@@ -146,8 +153,10 @@ impl Store {
     }
 
     pub(crate) fn save_account(&self, email: Option<&str>, pkcs8: &[u8]) -> io::Result<()> {
+        // RFC 7468 §10: encode PKCS #8 private-key information with the PRIVATE KEY label.
         write(
             &self.account_path(email),
+            // RFC 7468 §10: the PKCS #8 DER account key is encoded under the PRIVATE KEY label.
             pem_encode("PRIVATE KEY", pkcs8).as_bytes(),
             true,
         )
@@ -157,6 +166,7 @@ impl Store {
     pub(crate) fn certificate(&self, name: &str) -> Option<(PathBuf, PathBuf, der::Validity)> {
         let (certificate, key) = self.certificate_paths(name);
         let pem = read_capped(&certificate)?;
+        // RFC 7468 §5.1: only the exact "CERTIFICATE" label is a certificate.
         let (_, leaf) = pem_blocks(&pem)
             .into_iter()
             .find(|(label, _)| label == "CERTIFICATE")?;
@@ -176,6 +186,7 @@ impl Store {
             certificate.with_extension("pem.new"),
             key.with_extension("pem.new"),
         );
+        // RFC 7468 §10: the PKCS #8 DER certificate key is encoded under the PRIVATE KEY label.
         write(&staged.1, pem_encode("PRIVATE KEY", pkcs8).as_bytes(), true)?;
         write(&staged.0, chain.as_bytes(), false)?;
         Ok(Staged {

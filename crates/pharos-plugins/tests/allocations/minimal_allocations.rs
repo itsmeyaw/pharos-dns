@@ -49,5 +49,6 @@ fn minimal_chain_does_not_allocate_per_query() {
     let stats = region.change();
     assert_eq!(result, Poll::Ready(Outcome::Response));
     assert_eq!((stats.allocations, stats.reallocations), (0, 0));
+    // RFC 1035 §4.1.1: ARCOUNT specifies the number of records in the additional section.
     assert_eq!(Message::parse(cx.response).unwrap().additional_count(), 0);
 }

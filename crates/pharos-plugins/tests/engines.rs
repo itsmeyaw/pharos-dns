@@ -388,6 +388,7 @@ fn template_reads_borrowed_message_and_question_fields() {
     let metadata = Metadata::new(&mut slots);
     let mut data = Data::new("example.org.", &metadata);
     data.message = Some(&message);
+    // RFC 1035 §4.1.2: Each DNS question carries QNAME, QTYPE, and QCLASS.
     let template = Template::compile("{{ .Message.Id }}|{{ .Message.Opcode }}|{{ .Message.RecursionDesired }}|{{ .Question.Name }}|{{ .Question.Qtype }}|{{ .Question.Qclass }}|{{ if .Message.RecursionDesired }}yes{{ end }}|{{ .Question.Name | eq \"Example.Org.\" }}").unwrap();
     let mut output = String::new();
     template.render(&data, &mut output).unwrap();

@@ -135,7 +135,7 @@ impl Plugin for Etcd {
             return next.run(cx).await;
         };
         let mut key = scratch::lease();
-        // RFC 4343 §3.1: names are looked up in lowercase, which the presentation form of a lowercased name is.
+        // RFC 4343 §3: DNS query name comparisons are case-insensitive.
         let _ = write!(key, "{name}");
         key.make_ascii_lowercase();
         let lookup = backend::Lookup {
@@ -148,12 +148,15 @@ impl Plugin for Etcd {
             Ok(first) => first,
             // CoreDNS v1.15.0 plugin/etcd/handler.go: a name error falls through where configured.
             Err(Failure::NameError) if self.falls_through(name) => return next.run(cx).await,
+            // RFC 1035 §4.1.1: Return SERVFAIL when an etcd failure prevents processing the Query.
             // CoreDNS v1.15.0 plugin/backend_lookup.go BackendError: NXDOMAIN or SERVFAIL, each with the SOA.
             Err(failure) => {
+                // RFC 1035 §4.1.1: RCODE 2 is server failure, RCODE 3 is authoritative name error.
                 let rcode = match failure {
                     Failure::NameError => Rcode::NXDOMAIN,
                     Failure::Other => Rcode::SERVFAIL,
                 };
+                // RFC 2308 §2.1: NXDOMAIN for a nonexistent name, with the zone SOA in Authority.
                 return respond(cx, rcode, false, |builder| {
                     direct::soa(builder, zone, Section::Authority).map(drop)
                 });
@@ -162,7 +165,7 @@ impl Plugin for Etcd {
         if direct::handles(qtype, first.as_ref()) {
             return respond(cx, Rcode::NOERROR, false, |builder| {
                 let written = direct::answers(builder, name, zone, qtype, first.as_ref())?;
-                // RFC 2308 §3: a negative Response carries the zone SOA.
+                // RFC 2308 §2.2: NODATA is NOERROR with no Answer and the zone SOA in Authority.
                 if written == 0 {
                     direct::soa(builder, zone, Section::Authority)?;
                 }
@@ -206,6 +209,7 @@ impl Plugin for Etcd {
 }
 
 impl Etcd {
+    // RFC 1034 §4.3.2: choose the nearest configured ancestor zone for the Query name.
     /// CoreDNS v1.15.0 plugin/normalize.go Zones.Matches: the longest zone holding the name, with its key.
     fn zone_of(&self, name: NameRef<'_>) -> Option<(&Name, &str)> {
         let zones = &self.config.zones;
@@ -267,7 +271,9 @@ fn respond(
         flags |= 0x0200;
     }
     let result = (|| {
+        // RFC 1035 §4.1.1: copy the Query ID into the Response.
         let mut builder = MessageBuilder::new(cx.response, max, query.id(), flags)?;
+        // RFC 1035 §4.1.2: copy the Query's QNAME, QTYPE, and QCLASS into the Response.
         builder.question(question.name, question.qtype, question.qclass)?;
         fill(&mut builder)?;
         let _ = builder.finish();

@@ -116,6 +116,7 @@ fn parse_zones(cursor: &mut Cursor<'_>) -> Result<Vec<DnsName>, Error> {
             zone: zone.to_owned(),
             current: ZoneHolder::empty(),
         };
+        // RFC 4343 §3: Group hosted zones by case-insensitive DNS name comparison.
         match names.iter_mut().find(|name| name.apex == apex) {
             Some(name) => name.hosted.push(hosted),
             None => names.push(DnsName {

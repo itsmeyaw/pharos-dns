@@ -41,11 +41,13 @@ async fn visible(resolver: SocketAddr, record: &str, value: &str) -> io::Result<
         .parse()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid challenge name"))?;
     let mut id = [0; 2];
+    // RFC 5452 §9.2: use an unpredictable 16-bit Query ID.
     aws_lc_rs::rand::fill(&mut id).map_err(|_| io::Error::other("no random bytes"))?;
     let id = u16::from_be_bytes(id);
     // RFC 1035 §4.1.1: a standard Query with RD set asks the resolver to recurse.
     let mut wire = Vec::with_capacity(512);
     let mut builder = MessageBuilder::new(&mut wire, 512, id, 0x0100).map_err(io::Error::other)?;
+    // RFC 1035 §4.1.2: encode QNAME, QTYPE, and QCLASS in each DNS question.
     builder
         .question(
             NameRef::parse(name.as_wire(), 0).map_err(io::Error::other)?,
@@ -54,6 +56,7 @@ async fn visible(resolver: SocketAddr, record: &str, value: &str) -> io::Result<
         )
         .map_err(io::Error::other)?;
     let _ = builder.finish();
+    // RFC 5452 §9.2: bind port 0 so the OS picks an ephemeral UDP source port.
     let socket = UdpSocket::bind(if resolver.is_ipv4() {
         "0.0.0.0:0"
     } else {

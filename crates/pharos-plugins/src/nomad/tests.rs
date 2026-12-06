@@ -613,7 +613,7 @@ async fn a_failed_lookup_counts_as_failed() {
     );
 }
 
-// RFC 1035 §6.2: a Query outside the zone belongs to the next Plugin, whose Response goes out unchanged.
+// RFC 1034 §4.3.2: Hand off a QNAME outside this zone; its Response goes out unchanged.
 #[tokio::test]
 async fn a_query_that_is_not_ours_is_answered_by_the_next_plugin() {
     let (nomad, stub) = plugin().await;

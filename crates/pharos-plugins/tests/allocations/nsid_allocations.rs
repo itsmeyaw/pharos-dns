@@ -21,6 +21,7 @@ fn requested_nsid_does_not_allocate_per_query() {
     }
     let blocks = parse("Corefile", ". {\n nsid NSID\n whoami\n}").unwrap();
     let configured = configure::<Chain>(&blocks, directives()).unwrap();
+    // RFC 5001 §2.1: Request NSID with an empty option payload.
     let wire = [
         0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 41, 2, 0, 0, 0, 0, 0, 0, 4, 0, 3,
         0, 0,

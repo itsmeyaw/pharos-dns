@@ -167,11 +167,14 @@ impl State {
         getrandom::getrandom(&mut id).map_err(|_| io::Error::other("random ID unavailable"))?;
         let id = u16::from_ne_bytes(id);
         let mut wire = Vec::new();
+        // RFC 1035 §4.2.1: Keep the UDP probe within the 512-octet limit.
         let mut builder =
             MessageBuilder::new(&mut wire, 512, id, 0x0100).map_err(io::Error::other)?;
+        // RFC 1035 §4.1.2: Encode QNAME, QTYPE, and QCLASS in the probe Question.
         builder
             .question(
                 NameRef::parse(name.as_wire(), 0).map_err(io::Error::other)?,
+                // RFC 1035 §3.2.2: HINFO is RR type 13.
                 Type::HINFO,
                 Class::IN,
             )
@@ -183,6 +186,7 @@ impl State {
             "[::]:0"
         };
         let socket = UdpSocket::bind(bind).await?;
+        // RFC 5452 §9.1: Connect the UDP socket so replies must come from the probed server.
         socket.connect(address).await?;
         socket.send(&wire).await?;
         let len = tokio::time::timeout(Duration::from_secs(2), socket.recv(response)).await??;
@@ -210,6 +214,7 @@ impl State {
 impl Plugin for Loop {
     async fn serve<N: Next + Send>(&self, cx: &mut Context<'_, '_>, next: N) -> Outcome {
         let state = &self.state;
+        // RFC 2308 §7: Detect forwarding loops with the startup probe.
         if self.is_probe(&cx.query) && state.seen.fetch_add(1, Ordering::Relaxed) >= 2 {
             let address = *state.address.lock().unwrap();
             pharos_server::logging::log(

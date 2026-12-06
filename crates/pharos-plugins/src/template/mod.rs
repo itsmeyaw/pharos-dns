@@ -364,6 +364,7 @@ impl Template {
                 continue;
             }
             // RFC 1035 §4.1.2: QTYPE identifies the resource-record type requested by the query.
+            // RFC 8482 §4.1: An ANY response may contain a subset of available RRsets.
             if rule.qtype != Type::ANY
                 && question.qtype != Type::ANY
                 && rule.qtype != question.qtype
@@ -430,6 +431,7 @@ impl Template {
                     if Type::from_mnemonic(qtype.as_str()).is_none() {
                         qtype.len = 0;
                     }
+                    // RFC 4007 §11.2: Omit the IP zone ID; it must not go on the wire.
                     let _ = write!(remote, "{}", cx.client.ip());
                     let mut data = gotemplate::Data::new(name, &cx.metadata);
                     data.zone = zone;
@@ -685,6 +687,7 @@ impl Plugin for Template {
         }
         let mut lookups = Vec::new();
         for (index, (section, rr)) in hit.records.iter().enumerate() {
+            // RFC 1034 §§3.6.2, 4.3.2: Follow CNAMEs except for CNAME and ANY queries.
             if *section == Section::Answer
                 && rr.rtype == Type::CNAME
                 && question.qtype != Type::CNAME
@@ -694,6 +697,7 @@ impl Plugin for Template {
             {
                 // RFC 1034 §§3.4.1, 3.6.2: ANY includes CNAME and does not restart target lookup.
                 // shortcut: Each other QTYPE copies the target Name and holds a result Vec per answer CNAME; Self Lookup buffers and future are pooled, see #86.
+                // RFC 1034 §3.6.2: For other QTYPEs, restart lookup at the canonical name.
                 if let Ok(response) = cx.self_lookup(&target.to_name(), question.qtype).await {
                     lookups.push((index, response));
                 }
@@ -734,6 +738,7 @@ impl Plugin for Template {
             };
             // RFC 1035 §4.1.1: Set the selected response code and AA.
             // RFC 1035 §6.2: QCLASS=ANY cannot be authoritative for selected-class data.
+            // RFC 6604 §2.2: This response builder leaves AD clear.
             let flags = 0x8000
                 | if question.qclass == Class::ANY {
                     0
@@ -814,13 +819,16 @@ impl Plugin for Template {
                 } else {
                     reason.as_str()
                 };
+                // RFC 8914 §2: OPTION-LENGTH includes INFO-CODE and EXTRA-TEXT octets.
                 let option_len = u16::try_from(reason.len().saturating_add(2))
                     .map_err(|_| Error::ResponseBufferTooSmall)?;
                 // RFC 8914 §2: OPTION-CODE 15 carries INFO-CODE and EXTRA-TEXT.
                 let mut ede = Vec::with_capacity(6 + reason.len());
                 ede.extend_from_slice(&15u16.to_be_bytes());
                 ede.extend_from_slice(&option_len.to_be_bytes());
+                // RFC 8914 §2: INFO-CODE is a 16-bit network-byte-order registry index.
                 ede.extend_from_slice(&code.to_be_bytes());
+                // RFC 8914 §2: EXTRA-TEXT is encoded as UTF-8.
                 ede.extend_from_slice(reason.as_bytes());
                 // RFC 8914 §4: Extended DNS Errors are carried as EDNS option 15.
                 let root = NameRef::parse(&[0], 0).map_err(|_| Error::InvalidQuery)?;

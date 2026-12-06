@@ -24,6 +24,7 @@ use stats_alloc::{INSTRUMENTED_SYSTEM, StatsAlloc};
 static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 const WARM: usize = 10;
 const MEASURED: usize = 40;
+// RFC 1035 §4.1.2: This query carries QNAME, QTYPE, and QCLASS.
 const QUERY: [u8; 17] = [0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1];
 
 fn framed(message: &[u8]) -> Vec<u8> {
@@ -33,6 +34,7 @@ fn framed(message: &[u8]) -> Vec<u8> {
     wire
 }
 
+// RFC 9113 §4.1: A frame header carries a 24-bit length, type, flags, and stream identifier.
 fn frame_header(out: &mut Vec<u8>, length: usize, kind: u8, flags: u8, stream: u32) {
     out.extend_from_slice(&(length as u32).to_be_bytes()[1..]);
     out.extend_from_slice(&[kind, flags]);

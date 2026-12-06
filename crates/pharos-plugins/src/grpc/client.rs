@@ -228,6 +228,7 @@ impl Client {
             let (mut sender, reused) = self.connection().await?;
             match round_trip(&mut sender, self.request(message, deadline), out).await {
                 // grpc-go retries a call transparently when the transport closed before the server saw it.
+                // RFC 9110 §9.2.2: Retry only if reused connection fails before sending.
                 Err(Failure::Stale) if reused && !std::mem::replace(&mut retried, true) => {}
                 result => return result.map_err(io::Error::from),
             }
@@ -240,9 +241,11 @@ impl Client {
             .saturating_duration_since(Instant::now())
             .as_millis()
             .clamp(1, 99_999_999);
+        // RFC 9113 §8.3.1: Use the target URI authority for the HTTP/2 :authority field.
         Request::post(self.uri.clone())
             .header(CONTENT_TYPE, HeaderValue::from_static(grpc::CONTENT_TYPE))
-            // PROTOCOL-HTTP2 "Request-Headers": `te: trailers` is required.
+            // RFC 9110 §10.1.4: TE: trailers keeps trailer fields; HTTP/2 forbids Connection: TE.
+            // RFC 9113 §8.2.2: HTTP/2 requests use only the TE value "trailers".
             .header("te", HeaderValue::from_static("trailers"))
             .header(
                 HeaderName::from_static("grpc-timeout"),
@@ -254,6 +257,7 @@ impl Client {
             .expect("constant header names and numeric values")
     }
 
+    // RFC 9113 §6.8: GOAWAY closes connection; next call dials a new one.
     fn cached(&self) -> Option<Sender> {
         lock(&self.sender)
             .as_ref()
@@ -307,14 +311,16 @@ impl Client {
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        // RFC 9113 §3.3: Cleartext gRPC uses HTTP/2 prior knowledge; send preface without TLS.
         let Some(tls) = &self.tls else {
             return handshake(stream).await;
         };
-        // RFC 8446 §4.4.3: the server proves its certificate for the name the Corefile gives, else its address.
+        // RFC 6125 §6.4: Match DNS server name to certificate DNS identity.
+        // RFC 9846 §4.5.2: tokio-rustls verifies CertificateVerify during handshake.
         let stream = TlsConnector::from(tls.config.clone())
             .connect(tls.server_name.clone(), stream)
             .await?;
-        // RFC 7301 §3.1: gRPC runs on HTTP/2 only; grpc-go refuses a connection that did not negotiate `h2`.
+        // RFC 9113 §3.2: Require "h2" to be the negotiated protocol over TLS.
         if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -329,9 +335,11 @@ async fn handshake<T>(stream: T) -> io::Result<Sender>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    // RFC 9113 §3.3: Use Hyper's client handshake for cleartext HTTP/2 prior knowledge.
     let (sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
         .await
         .map_err(io::Error::other)?;
+    // RFC 9113 §5.2.2: Poll connection so frames, including WINDOW_UPDATE, arrive promptly.
     tokio::spawn(connection);
     Ok(sender)
 }
@@ -388,6 +396,7 @@ async fn read_reply(
                 }
                 out.extend_from_slice(&data);
             }
+            // RFC 9110 §6.5: Keep trailer fields apart from the header fields.
             Err(frame) => trailers = frame.into_trailers().ok(),
         }
     }

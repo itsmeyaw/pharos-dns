@@ -186,6 +186,7 @@ async fn query_chain(chain: &Chain, name: &str, kind: Type) -> (Outcome, Vec<u8>
     (outcome, response)
 }
 
+// RFC 1035 §3.3.12: PTR RDATA is a domain name pointer.
 fn record(rr: Record<'_>) -> String {
     assert_eq!(rr.class, Class::IN);
     assert_eq!(rr.ttl, 5);
@@ -220,6 +221,7 @@ fn check(
     id: &str,
 ) {
     let msg = Message::parse(wire).unwrap();
+    // RFC 1035 §4.1.1: Assert TC is clear for this complete Response.
     assert!(!msg.tc(), "{id}");
     let mut actual = [
         msg.answers().map(record).collect::<Vec<_>>(),
@@ -233,6 +235,7 @@ fn check(
     for list in &mut expected {
         list.sort();
     }
+    // RFC 2308 §2.1: NXDOMAIN indicates that the queried domain does not exist.
     assert_eq!(msg.rcode(), code, "{id}: sections {actual:?}");
     assert_eq!(actual, expected, "{id}");
 }
@@ -275,6 +278,7 @@ async fn kubernetes_only_special_miss_returns_nxdomain() {
         .unwrap()
         .remove(0)
         .config;
+    // RFC 6761 §§6.2, 6.4: Authoritative servers should return negative for .test, .invalid.
     for name in ["missing.test.", "missing.invalid."] {
         let (outcome, wire) = query_chain(&chain, name, Type::A).await;
         assert_eq!(outcome, Outcome::Response, "{name}");
@@ -304,6 +308,7 @@ async fn coredns_ns_addrs_and_namespace_filters() {
     let dns6 = format!("dns6-service.kube-system.svc.{zone}");
     for options in ["", "namespaces other", "namespace_labels dns=yes"] {
         let chain = chain(&endpoint, zone, options).await;
+        // RFC 1035 §3.3.11, RFC 3596 §3: NS processing adds A and AAAA records for its target.
         let (outcome, wire) = query(&chain, zone, Type::NS).await;
         assert_eq!(outcome, Outcome::Response);
         let ordered: Vec<_> = Message::parse(&wire)
@@ -345,6 +350,7 @@ async fn coredns_ns_addrs_and_namespace_filters() {
 
 // A local address in two slices of one Service (dual-stack, or a mirrored
 // slice) must not duplicate glue; CoreDNS's plugin.NS appends it per slice.
+// RFC 2181 §5: Servers should suppress records with identical owner, class, type, and data.
 #[tokio::test]
 async fn apex_ns_glue_is_not_duplicated() {
     let local = local_ip();
@@ -389,6 +395,7 @@ async fn coredns_reverse_rows() {
             None,
         ),
         (
+            // Kubernetes DNS spec 1.1.0 §2.3.3: A ClusterIP reverse PTR names its Service.
             "100.1.168.192.in-addr.arpa.",
             Type::PTR,
             Rcode::NOERROR,
@@ -396,6 +403,7 @@ async fn coredns_reverse_rows() {
             None,
         ),
         (
+            // RFC 3596 §2.5: IPv6 reverse names encode address nibbles in reverse order.
             "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.d.c.b.a.4.3.2.1.ip6.arpa.",
             Type::PTR,
             Rcode::NOERROR,

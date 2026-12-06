@@ -45,6 +45,7 @@ pub(super) fn parse(
                         from.push(normalize_address(address).ok_or_else(|| cursor.arg_err())?);
                     }
                 }
+                // RFC 9432 §6: Configure each consumer manually with its catalog option.
                 "catalog" => {
                     // RFC 9432 §7: Require an admissible suffix scope for catalog members.
                     if args.is_empty() {
@@ -129,6 +130,7 @@ fn normalize_address(value: &str) -> Option<String> {
             std::net::IpAddr::V6(_) => format!("[{value}]:53"),
         });
     }
+    // RFC 4007 §11.2: Preserve the scoped IPv6 zone identifier in the Primary endpoint.
     if let Some((host, _)) = value.rsplit_once('%')
         && host.parse::<std::net::Ipv6Addr>().is_ok()
     {

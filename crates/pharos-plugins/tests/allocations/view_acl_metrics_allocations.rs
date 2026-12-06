@@ -18,6 +18,7 @@ async fn routed_acl_metrics_do_not_allocate() {
     let (servers, _) = servers(configure::<Chain>(&blocks, directives()).unwrap()).unwrap();
     let server = servers.values().next().unwrap();
     // RFC 4034 §5: DS is queried at the delegation owner name.
+    // RFC 1035 §4.1.2: A DNS question carries QNAME, QTYPE, and QCLASS.
     let wire = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x07example\x03org\0\0\x2b\0\x01";
     let peer = "127.0.0.1:1234".parse().unwrap();
     let mut response = Vec::with_capacity(512);

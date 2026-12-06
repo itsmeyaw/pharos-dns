@@ -148,6 +148,7 @@ impl Doq {
         self.stopped.load(Ordering::Acquire)
     }
 
+    // RFC 9250 §5.5.1: Reuse one QUIC connection for multiple Queries.
     /// Claim the current connection unless it ended, idled out or aged out.
     fn reuse(&self, settings: Settings) -> Option<Lease> {
         let mut current = self.current.lock().unwrap();

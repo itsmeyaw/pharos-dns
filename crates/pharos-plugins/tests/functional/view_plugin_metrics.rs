@@ -12,6 +12,7 @@ use pharos_server::{Handler, Protocol};
 
 fn query(name: &str, kind: Type) -> Vec<u8> {
     // RFC 1035 §4.1.2: Encode QNAME, QTYPE, and QCLASS in the Question section.
+    // RFC 1035 §4.1.1: Encode the DNS message ID, flags, and four section counts.
     let mut wire = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
     wire.extend_from_slice(name.parse::<Name>().unwrap().as_wire());
     wire.extend_from_slice(&kind.0.to_be_bytes());
@@ -76,6 +77,7 @@ async fn cache_uses_its_static_view() {
 
 #[tokio::test]
 async fn ds_acl_inherits_child_view_but_cache_keeps_parent_view() {
+    // RFC 4034 §5: DS RRsets are authoritative data on the parent side of a delegation.
     let output = metrics("example.org:53 {\n view child {\n  expr true\n }\n whoami\n}\norg:53 {\n cache\n acl {\n  filter\n }\n}", "example.org.", Type::DS).await;
     assert!(output.contains("pharos_acl_filtered_requests_total{server=\"dns://:53\",view=\"child\",zone=\"org.\"} 1"), "{output}");
     let cache = metrics("example.org:53 {\n view child {\n  expr true\n }\n whoami\n}\norg:53 {\n cache\n whoami\n}", "example.org.", Type::DS).await;
@@ -110,6 +112,7 @@ async fn acl_view_labels_cover_allowed_blocked_and_dropped() {
     }
 }
 
+// RFC 4035 §3.1.4.1: Process a DS query at a zone cut using the parent-side zone.
 #[tokio::test]
 async fn ds_rejected_child_does_not_inherit_and_named_parent_overrides() {
     for (child_match, parent_view, expected) in [

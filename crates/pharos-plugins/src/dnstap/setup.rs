@@ -63,6 +63,7 @@ pub(super) fn parse(cursor: &mut Cursor<'_>) -> Result<Vec<Config>, Error> {
                 .unwrap_or_default(),
             version: DEFAULT_VERSION.as_bytes().to_vec(),
             extra: String::new(),
+            // RFC 9525 §6.6: Verify certificate identity by default; skipverify must be explicit.
             skip_verify: false,
             tls: None,
         };

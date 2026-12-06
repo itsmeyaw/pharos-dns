@@ -36,6 +36,7 @@ impl Dns64 {
         };
         while cursor.next() {
             let args = cursor.remaining_args();
+            // RFC 6052 §3.4: Stateful use may configure a Network-Specific Prefix.
             if let [prefix] = args.as_slice() {
                 // RFC 6147 §5.2: use the configured Pref64 instead of the Well-Known Prefix.
                 (result.prefix, result.prefix_len) = parse_prefix(cursor, prefix)?;
@@ -152,6 +153,7 @@ fn filter_excluded_aaaa(cx: &mut Context<'_, '_>, original_wire: &[u8]) -> Resul
     Ok(())
 }
 
+// RFC 6147 §5: DNS64 appears as a plain DNS server and alters Answer-section data for synthesis.
 impl Plugin for Dns64 {
     async fn serve<N: Next + Send>(&self, cx: &mut Context<'_, '_>, next: N) -> Outcome {
         let query = cx.query;
@@ -263,6 +265,7 @@ impl Plugin for Dns64 {
             }
             // RFC 6147 §5.4: Assemble the response for the original question.
             // RFC 1035 §4.1.1: construct a Response for the original Question.
+            // RFC 6604 §2.2: This response builder leaves AD clear.
             let flags = 0x8000
                 | (cx.query.flags() & 0x7800)
                 | if cx.query.opcode() == Opcode::QUERY {
@@ -283,7 +286,7 @@ impl Plugin for Dns64 {
             for wire in lookup_chain.iter().chain(std::iter::once(&lookup)) {
                 let message = Message::parse(wire).map_err(|_| ServerError::InvalidQuery)?;
                 for rr in message.answers() {
-                    // RFC 6147 §5.3.2: Synthesize AAAA records from Answer-section A records.
+                    // RFC 6147 §5.1.7: Synthesize AAAA records from Answer-section A records.
                     if rr.rtype == Type::A {
                         let ipv4: [u8; 4] =
                             rr.rdata.try_into().map_err(|_| ServerError::InvalidQuery)?;
@@ -294,7 +297,9 @@ impl Plugin for Dns64 {
                         {
                             continue;
                         }
+                        // RFC 6052 §3.3: Build IPv4-converted addresses from the prefix.
                         // RFC 6147 §5.2: Embed IPv4 in the prefix, skipping byte 8.
+                        // RFC 6052 §2.3: Embed IPv4 after the prefix, skipping the u octet.
                         let mut ipv6 = self.prefix;
                         let mut index = usize::from(self.prefix_len / 8);
                         // RFC 6052 §2.2: byte 8 is reserved unless the prefix is /96.
@@ -318,6 +323,7 @@ impl Plugin for Dns64 {
                             )
                             .map_err(ServerError::Build)?;
                     } else {
+                        // RFC 6147 §5.3.3: Re-encode non-A Answer records, no AAAA synthesis.
                         let data = rr.data().map_err(|_| ServerError::InvalidQuery)?;
                         builder
                             .record_with(
@@ -332,10 +338,12 @@ impl Plugin for Dns64 {
                     }
                 }
             }
+            // RFC 6147 §5.4: Copy Authority and Additional from the final A lookup response.
             for (section, records) in [
                 (Section::Authority, response.authorities()),
                 (Section::Additional, response.additionals()),
             ] {
+                // RFC 6147 §5.3.2: Do not synthesize records in the Additional section.
                 for rr in records {
                     // RFC 9460 §4.2.1: DNS64 leaves SvcParam IP hints unchanged.
                     let data = rr.data().map_err(|_| ServerError::InvalidQuery)?;

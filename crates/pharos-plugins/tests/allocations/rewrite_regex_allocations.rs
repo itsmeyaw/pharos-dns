@@ -25,6 +25,7 @@ impl Next for Answer {
         builder.question(q.name, q.qtype, q.qclass).unwrap();
         builder
             // RFC 1035 §4.1.3: Resource records encode owner, type, class, TTL, and RDATA.
+            // RFC 1035 §3.4.1: Encode A RDATA as a 32-bit Internet address.
             .record(
                 Section::Answer,
                 q.name,

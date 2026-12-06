@@ -392,6 +392,7 @@ impl Rewrite {
                             return Err(cursor.error("invalid EDNS variable"));
                         }
                         EdnsValue::Variable(variable.to_owned())
+                    // RFC 6891 §6.1.2: Treat configured EDNS option data as an opaque bit field.
                     } else if let Some(hex) = data.strip_prefix("0x") {
                         if hex.len() % 2 != 0 {
                             return Err(cursor.error("invalid hex data"));
@@ -413,12 +414,13 @@ impl Rewrite {
                         EdnsValue::Local(data.as_bytes().to_vec())
                     };
                     (code, data)
+                // RFC 5001 §2.3: NSID uses option code 3 and carries an opaque byte string.
                 } else if typ.eq_ignore_ascii_case("nsid") {
                     if !rest.is_empty() {
                         return Err(cursor.arg_err());
                     }
                     (3, EdnsValue::Nsid)
-                // RFC 7871 §2: ECS is added only when an operator configures a subnet rewrite.
+                // RFC 7871 §7.1: Add ECS upstream only when subnet rewrite is configured.
                 } else if typ.eq_ignore_ascii_case("subnet") {
                     let (v4, v6) = match (action, rest) {
                         (EdnsAction::Unset, []) => (0, 0),
@@ -846,6 +848,7 @@ fn parse_edns_number(value: &str) -> Option<u16> {
     (last_digit && any_digit).then_some(number)
 }
 
+// RFC 6895 §2.3: RCODE names and numbers share one DNS error-code space.
 fn rcode(value: &str) -> Option<u16> {
     if value.bytes().all(|byte| byte.is_ascii_digit())
         && let Ok(value) = value.parse::<u16>()
@@ -880,6 +883,7 @@ fn rcode(value: &str) -> Option<u16> {
         .or_else(|| value.eq_ignore_ascii_case("BADCOOKIE").then_some(23))
 }
 
+// RFC 8767 §4: Parse TTL rewrite bounds as unsigned 32-bit seconds.
 fn ttl_range(value: &str) -> Option<(u32, u32)> {
     let number = |value: &str| {
         value
@@ -921,6 +925,7 @@ impl std::fmt::Write for NameText {
     }
 }
 
+// RFC 1034 §3.6.2: Map a CNAME target to its rewritten canonical name.
 fn cname_replacement(
     matcher: &Matcher,
     replacement: &str,
@@ -953,6 +958,7 @@ fn cname_replacement(
         text.write_str(&result).ok()?;
         let text = std::str::from_utf8(&text.bytes[..text.len]).ok()?;
         let mut wire = [0; 255];
+        // RFC 1035 §3.3.1: Parse CNAME replacement targets as absolute domain names.
         let wire = Name::parse_absolute_into(text, &mut wire).ok()?;
         return Some((source, NameRef::parse(wire, 0).ok()?.to_name()));
     }
@@ -1131,6 +1137,7 @@ fn apply_answer<'a>(
     let mut intermediate = [0; 255];
     let text =
         std::str::from_utf8(&text.bytes[..text.len]).map_err(|_| ServerError::InvalidQuery)?;
+    // RFC 1035 §2.3.4: DNS labels are limited to 63 octets and names to 255 octets.
     let wire = Name::parse_absolute_into(text, &mut intermediate)
         .map_err(|_| ServerError::InvalidQuery)?;
     let current = NameRef::parse(wire, 0).expect("validated name");
@@ -1183,7 +1190,9 @@ fn apply_rule(
     name.bytes[..name.len].make_ascii_lowercase();
     let name =
         std::str::from_utf8(&name.bytes[..name.len]).map_err(|_| ServerError::InvalidQuery)?;
+    // RFC 1035 §4.1.2: Rewrite QNAME, QTYPE, and QCLASS as Question-section fields.
     match &rule.action {
+        // RFC 1035 §3.2.3: Rewrite the Query QTYPE, which identifies the requested RR type.
         Action::Type(from, to) => {
             if from.0 == 0 || to.0 == 0 || question.qtype != *from {
                 return Ok(false);
@@ -1191,6 +1200,7 @@ fn apply_rule(
             *query = query.with_question_type(*to);
             Ok(true)
         }
+        // RFC 1035 §3.2.5: Rewrite the Query QCLASS, which includes every CLASS value and ANY.
         Action::Class(from, to) => {
             if from.0 == 0 || to.0 == 0 || question.qclass != *from {
                 return Ok(false);
@@ -1279,6 +1289,7 @@ fn apply_rule(
             let mut wire = [0; 255];
             let text = std::str::from_utf8(&text.bytes[..text.len])
                 .map_err(|_| ServerError::InvalidQuery)?;
+            // RFC 1035 §2.3.4: DNS labels are limited to 63 octets and names to 255 octets.
             let wire = Name::parse_absolute_into(text, &mut wire)
                 .map_err(|_| ServerError::InvalidQuery)?;
             *query = query.with_question_name(NameRef::parse(wire, 0).expect("validated name"));
@@ -1448,11 +1459,13 @@ fn subnet_data(
     };
     // RFC 7871 §§7.1.1, 11.1: Cap configured and outgoing source prefixes.
     let cap = if family == 1 { 24 } else { 56 };
+    // RFC 7871 §7.1.3: Cap outgoing ECS SOURCE PREFIX-LENGTH at incoming value.
     let prefix = configured_prefix
         .min(cap)
         .min(source_limit.unwrap_or(u8::MAX));
     output[..2].copy_from_slice(&family.to_be_bytes());
     output[2] = prefix;
+    // RFC 7871 §6: ECS Query SCOPE PREFIX-LENGTH is zero.
     output[3] = 0;
     let len = usize::from(prefix.div_ceil(8));
     output[4..4 + len].copy_from_slice(&address[..len]);
@@ -1537,6 +1550,7 @@ impl<'a> EdnsState<'a> {
         Self::from_bytes(bytes, tags, original)
     }
 
+    // RFC 6891 §6.1.2: Each EDNS option is encoded with a code, length, and option data.
     fn from_bytes(bytes: &'a mut [u8], tags: &'a mut [u8], original: &[u8]) -> Self {
         bytes[..original.len()].copy_from_slice(original);
         let mut count = 0;
@@ -1671,6 +1685,7 @@ impl<'a> EdnsState<'a> {
             self.count += 1;
         }
         self.bytes.copy_within(old_end..self.len, new_end);
+        // RFC 6891 §6.1.2: Encode options as 16-bit code, length, and opaque data.
         self.bytes[start..start + 2].copy_from_slice(&code.to_be_bytes());
         self.bytes[start + 2..start + 4].copy_from_slice(&data_len.to_be_bytes());
         self.bytes[start + 4..new_end].copy_from_slice(data);
@@ -1708,6 +1723,7 @@ fn apply_edns(
         }
         EdnsValue::Subnet(v4, v6) => {
             let mut subnet = [0; 20];
+            // RFC 7871 §7.5: Input SOURCE PREFIX-LENGTH 0 leaves no client address in output.
             let source_limit = query.opt().and_then(|opt| {
                 opt.options().iter().find_map(|option| match option {
                     pharos_proto::EdnsOption::ClientSubnet(subnet) => Some(subnet.source_prefix()),
@@ -1770,6 +1786,7 @@ fn edns_query(query: Message<'_>, options: &[u8], output: &mut [u8]) -> Result<u
             .record(
                 Section::Additional,
                 root,
+                // RFC 6891 §6.1.3: Use version 0, the lowest EDNS version implemented here.
                 Type::OPT,
                 Class(4096),
                 0,
@@ -1984,7 +2001,7 @@ fn revert_edns_response<'q>(
             }
         }
     }
-    // RFC 6891 §6.1.2: the listener can add the original OPT when no options changed.
+    // RFC 6891 §6.1.1: Restore the original OPT when response options are unchanged.
     if response_opt.is_none()
         && original.opt().is_some_and(|opt| {
             registered_options_match(opt.options().as_bytes(), &options.bytes[..options.len])

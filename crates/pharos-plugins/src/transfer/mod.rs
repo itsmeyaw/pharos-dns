@@ -60,6 +60,7 @@ impl Transfer {
             .zones
             .iter()
             .flat_map(|rule| {
+                // RFC 1034 §3.1: match NOTIFY rules by DNS-label subdomain relationship.
                 rule.domains.iter().filter_map(move |domain| {
                     zone.is_subdomain_of(domain)
                         .then_some((domain.label_count(), rule))
@@ -99,6 +100,7 @@ impl Transfer {
                     .ok_or_else(|| {
                         std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid destination")
                     })?;
+                // RFC 1996 §4.5: generate a new NOTIFY query ID.
                 let mut random = [0; 2];
                 getrandom::getrandom(&mut random)
                     .map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -219,14 +221,17 @@ impl Transfer {
             return Some(Outcome::Unanswered(Rcode::REFUSED));
         }
         // CoreDNS longestMatch keeps the first of equally long Zones; max_by_key would keep the last.
+        // RFC 1034 §3.1: match DNS domains by case-insensitive label suffix.
         let rule = self
             .zones
             .iter()
+            // RFC 1034 §3.1: match transfer zones by DNS-label suffix, not raw text suffix.
             .flat_map(|zone| {
                 zone.domains.iter().filter_map(move |domain| {
                     let base = NameRef::parse(domain.as_wire(), 0).ok()?;
                     let count = question.name.labels().count();
                     let base_count = base.labels().count();
+                    // RFC 4343 §3: compare DNS label ASCII letters case-insensitively.
                     (count >= base_count
                         && question
                             .name
@@ -249,7 +254,7 @@ impl Transfer {
             .iter()
             .any(|destination| match destination {
                 Destination::All => true,
-                // RFC 5952 §4: Accept all legitimate IPv6 text representations.
+                // RFC 5952 §8: compare client addresses in binary form, not as text, for ACLs.
                 Destination::Address { host, .. } => host.to_canonical() == ip,
                 Destination::Network { address, prefix } => in_network(ip, *address, *prefix),
             });
@@ -260,6 +265,7 @@ impl Transfer {
         // RFC 1995 §3: an IXFR Query carries the current SOA in Authority.
         let serial = if question.qtype == Type::IXFR {
             let mut authority = cx.query.authorities();
+            // RFC 1035 §3.3.13: read the SOA SERIAL as an unsigned 32-bit zone version.
             let serial = authority
                 .next()
                 .and_then(|record| match record.data().ok()? {
@@ -284,6 +290,7 @@ impl Transfer {
             serial,
             id: cx.query.id(),
             flags: cx.query.flags(),
+            // RFC 1995 §2: preserve the requested UDP or TCP transport for IXFR.
             protocol: cx.protocol,
             qtype: question.qtype,
             qclass: question.qclass,
@@ -302,6 +309,7 @@ fn destination(value: &str) -> Option<Destination> {
         return Some(Destination::All);
     }
     // RFC 5936 §5: A configured network prefix authorizes clients in that range.
+    // RFC 5952 §7: use IPv6 address text rules for a configured address prefix.
     if let Some((address, prefix)) = value.rsplit_once('/') {
         let address = address.parse::<IpAddr>().ok()?;
         let prefix = prefix.parse::<u8>().ok()?;

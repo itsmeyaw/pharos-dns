@@ -37,6 +37,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_IDLE: usize = 8;
 
 const TOKEN_HEADER: HeaderName = HeaderName::from_static("x-nomad-token");
+// RFC 9110 §10.1.5: identify the user agent with one product token and its version.
 const USER_AGENT: HeaderValue =
     HeaderValue::from_static(concat!("pharos/", env!("CARGO_PKG_VERSION")));
 
@@ -169,8 +170,10 @@ impl Endpoint {
         } else {
             return Err("an address starts with http://, https:// or unix://".to_owned());
         };
+        // RFC 3986 §3.2: the authority ends at the first "/", "?" or "#".
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let (authority, tail) = rest.split_at(end);
+        // RFC 9110 §4.2.4: Reject userinfo in the address.
         if authority.contains('@') {
             return Err("credentials in an address are not supported".to_owned());
         }
@@ -178,6 +181,7 @@ impl Endpoint {
         if !(tail.is_empty() || tail == "/") {
             return Err("an address has no path, query or fragment".to_owned());
         }
+        // RFC 9110 §4.2.2: Use TCP port 443 when an HTTPS URI omits its port.
         let default = if tls { 443 } else { 80 };
         // RFC 3986 §3.2.2 and §3.2.3: an IP literal is bracketed, the port is decimal.
         let (host, port) = match authority.strip_prefix('[') {
@@ -201,6 +205,7 @@ impl Endpoint {
                 .filter(|port| *port != 0)
                 .ok_or("invalid port")?
         };
+        // RFC 9110 §4.2.1: Reject HTTP URIs with an empty host.
         if host.is_empty() {
             return Err("an address needs a host".to_owned());
         }
@@ -391,6 +396,7 @@ impl Client {
     // Hashicorp nomad api v1.10.5 api/services.go Get: `/v1/service/` + `url.PathEscape(name)`; params are `url.Values.Encode`d, so sorted by key.
     fn target(&self, target: &mut String, service: &[u8], namespace: &[u8], filter: &str) {
         target.clear();
+        // RFC 9112 §3.2.1: The request-target is the absolute path and query of the lookup.
         target.push_str("/v1/service/");
         escape::path_segment(target, service);
         if !filter.is_empty() {
@@ -415,6 +421,7 @@ impl Client {
     ) -> Result<(), Error> {
         self.fetch(endpoint, target, body).await?;
         registrations.clear();
+        // RFC 8259 §9: Parse the Nomad reply as a JSON text.
         registration::decode_into(body, registrations).map_err(|error| Error::Decode {
             line: error.line(),
             column: error.column(),
@@ -471,7 +478,7 @@ impl Client {
         target: &str,
         body: &mut Vec<u8>,
     ) -> Result<u16, Error> {
-        // RFC 9110 §9.2.2: GET is idempotent, so a request that failed on a connection the peer closed while it was parked may be retried once on a fresh one.
+        // RFC 9112 §9.3.1: Retry once on a fresh connection if the peer closed the idle one.
         if let Some(sender) = endpoint.take_idle().await {
             match self.send(endpoint, sender, target, body).await {
                 Err(Error::Http(_) | Error::Io(_)) => {}
@@ -491,11 +498,14 @@ impl Client {
                 if !*tls {
                     return handshake(tcp).await;
                 }
+                // RFC 9110 §4.3.5: IP-literal host is an IP-ID; NOMAD_TLS_SERVER_NAME is a DNS-ID.
                 let name = match &self.tls_server_name {
                     Some(name) => name.clone(),
+                    // RFC 9525 §6.2: The server name or endpoint host is the TLS reference ID.
                     None => ServerName::try_from(host.clone()).map_err(io::Error::other)?,
                 };
                 let config = self.tls.clone().expect("checked in Client::new");
+                // RFC 9525 §6.6: Reject TLS when no trusted certificate identity matches.
                 handshake(TlsConnector::from(config).connect(name, tcp).await?).await
             }
         }
@@ -508,7 +518,9 @@ impl Client {
         target: &str,
         body: &mut Vec<u8>,
     ) -> Result<u16, Error> {
+        // RFC 9110 §10.1.3: The Nomad client sends no Referer field.
         let mut request = Request::get(target)
+            // RFC 9110 §7.2: An HTTP/1.1 request carries Host naming its endpoint authority.
             .header(header::HOST, endpoint.host.clone())
             .header(header::USER_AGENT, USER_AGENT)
             .body(Empty::new())
@@ -523,6 +535,7 @@ impl Client {
         let response = sender.send_request(request).await.map_err(Error::Http)?;
         let (parts, mut incoming) = response.into_parts();
         body.clear();
+        // RFC 9112 §7.1.2: hyper decodes chunked replies; trailer frames fail into_data, dropped.
         while let Some(frame) = incoming.frame().await {
             if let Ok(data) = frame.map_err(Error::Http)?.into_data() {
                 // Bound the reply against a hostile or broken endpoint.
@@ -541,6 +554,7 @@ async fn handshake<I>(io: I) -> Result<SendRequest<Empty<Bytes>>, Error>
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    // RFC 9112 §6.3: Let Hyper parse HTTP/1.1 framing and reject incomplete response bodies.
     let (sender, connection) = http1::handshake(TokioIo::new(io))
         .await
         .map_err(Error::Http)?;

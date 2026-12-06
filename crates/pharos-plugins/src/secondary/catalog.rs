@@ -22,6 +22,7 @@ pub(super) struct State {
     dynamic: HashMap<Name, (Name, Vec<u8>)>,
 }
 
+// RFC 4343 §3: DNS owner labels compare with ASCII case folding.
 fn labels(name: &Name) -> Vec<Vec<u8>> {
     NameRef::parse(name.as_wire(), 0)
         .unwrap()
@@ -40,6 +41,7 @@ fn target(record: &ZoneRecord) -> Result<Name, &'static str> {
         .map_err(|_| "invalid catalog target")
 }
 
+// RFC 1035 §3.3.14: Decode the character strings in TXT RDATA.
 fn text(data: &[u8]) -> Result<Vec<u8>, &'static str> {
     let mut result = Vec::new();
     let mut left = data;
@@ -77,6 +79,7 @@ pub(super) fn parse(origin: &Name, records: &[ZoneRecord]) -> Result<Catalog, &'
         }
         let prefix = &owner[..owner.len() - origin_labels.len()];
         // RFC 9432 §3: Ignore catalog records with no supported processing rule.
+        // RFC 9432 §4.2.1: Collect every version.$CATZ TXT RR to enforce exactly one.
         if record.rtype == Type::TXT && prefix.len() == 1 && prefix[0] == b"version" {
             version.push(text(&record.rdata)?);
         // RFC 9432 §4.3.2: Store group values opaque; this consumer recognizes none.
@@ -146,6 +149,7 @@ pub(super) fn apply(shared: &Arc<Shared>, source: &SecondaryZone, catalog: Catal
     let mut zones = (**shared.zones.load()).clone();
     let mut admitted = HashSet::new();
     for member in &catalog.members {
+        // RFC 9432 §7: Restrict member zones to the configured admissible suffixes.
         if source.config.catalog.as_ref().is_some_and(|allowed| {
             !allowed
                 .iter()
@@ -172,10 +176,11 @@ pub(super) fn apply(shared: &Arc<Shared>, source: &SecondaryZone, catalog: Catal
                 );
                 continue;
             };
+            // RFC 9432 §5.2: Ignore a member only if this catalog owns its name and label.
             if owner == origin && id == &member.id {
                 continue;
             }
-            // RFC 9432 §5.5: Move a member only when the old catalog sets coo.
+            // RFC 9432 §4.3.1: Migrate only if old catalog's current coo points here.
             if owner != origin {
                 let source_member = state.catalogs.get(owner).and_then(|catalog| {
                     catalog.members.iter().find(|item| item.zone == member.zone)

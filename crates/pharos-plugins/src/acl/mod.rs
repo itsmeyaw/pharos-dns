@@ -103,9 +103,11 @@ impl Acl {
                             }
                             // RFC 4632 §3.1: Parse CIDR; default to full address width.
                             let (ip, prefix) = token
+                                // RFC 4007 §11.7: Split off the prefix length before the zone ID.
                                 .split_once('/')
                                 .map_or((token.as_str(), None), |(ip, prefix)| (ip, Some(prefix)));
                             // RFC 4007 §11: Parse a numeric zone ID for scoped IPv6 prefixes.
+                            // RFC 9844 §5: Accept the complete RFC 4007 form with a %zone suffix.
                             let (ip, scope) = if let Some((ip, scope)) = ip.rsplit_once('%') {
                                 let scope = scope
                                     .parse::<u32>()
@@ -120,6 +122,7 @@ impl Acl {
                             let ip: IpAddr = ip
                                 .parse()
                                 .map_err(|_| cursor.error("invalid acl network"))?;
+                            // RFC 4007 §11.1: Reject a zone on an address that needs none.
                             if scope.is_some() && !requires_scope(ip) {
                                 return Err(cursor.error("scope requires link-local IPv6 network"));
                             }
@@ -258,6 +261,7 @@ impl Plugin for Acl {
                         && (policy.networks.is_empty()
                             || policy.networks.iter().any(|&(network, prefix, scope)| {
                                 // RFC 4007 §§11–12: Allow must not match scoped clients without a zone.
+                                // RFC 5952 §8: Compare client addresses as binary, not text.
                                 network_matches(
                                     network,
                                     prefix,
@@ -355,7 +359,9 @@ fn requires_scope(ip: IpAddr) -> bool {
     let IpAddr::V6(ip) = ip else {
         return false;
     };
+    // RFC 4291 §2.4: FE80::/10 identifies Link-Local unicast, and FF00::/8 identifies multicast.
     let octets = ip.octets();
+    // RFC 4291 §2.5.6: FE80::/10 identifies link-local unicast addresses.
     (octets[0] == 0xfe && matches!(octets[1] & 0xc0, 0x80 | 0xc0))
         || (octets[0] == 0xff && matches!(octets[1] & 0x0f, 1 | 2))
 }

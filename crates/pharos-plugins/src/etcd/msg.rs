@@ -49,6 +49,7 @@ impl fmt::Display for DecodeError {
 impl std::error::Error for DecodeError {}
 
 impl Service {
+    // RFC 8259 §8.1: Parse etcd Service JSON as UTF-8 text.
     /// Decode the JSON `value` stored under `key`, like Go's `json.Unmarshal` into a `Service`.
     ///
     /// # Errors
@@ -56,6 +57,7 @@ impl Service {
     /// Returns a [`DecodeError`] when `value` is not valid JSON, is neither an object nor
     /// `null`, or holds a field of the wrong type.
     pub fn from_json(key: &str, value: &[u8]) -> Result<Self, DecodeError> {
+        // RFC 8259 §9: Decode the JSON service value from the input bytes.
         let decoded = serde_json::from_slice::<Self>(value).map_err(|error| DecodeError {
             key: key.to_owned(),
             reason: error.to_string(),
@@ -70,6 +72,7 @@ impl Service {
     #[must_use]
     pub fn host_type(&self) -> HostType {
         // Go net.ParseIP: no zone, no leading zeros; an IPv4-mapped IPv6 address is an IPv4 one.
+        // RFC 4291 §2.5.5.2: an IPv4-mapped IPv6 address is treated as its embedded IPv4 address.
         match self.host.parse::<IpAddr>() {
             Ok(IpAddr::V4(ip)) => HostType::A(ip),
             Ok(IpAddr::V6(ip)) => ip.to_ipv4_mapped().map_or(HostType::Aaaa(ip), HostType::A),
@@ -444,6 +447,7 @@ fn escaped(bytes: &[u8], index: usize) -> bool {
         .is_multiple_of(2)
 }
 
+// RFC 1035 §3.3 and §3.3.14: TXT RDATA uses one or more character-strings of at most 255 octets.
 /// Split `text` into TXT character-strings. CoreDNS v1.15.0 plugin/etcd/msg/service.go split255.
 ///
 /// Chunks are 255 bytes, cut without regard to UTF-8; as in CoreDNS, text of exactly 255 bytes

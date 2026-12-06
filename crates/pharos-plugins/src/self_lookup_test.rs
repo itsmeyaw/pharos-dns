@@ -82,6 +82,7 @@ impl TestPlugin {
 }
 
 async fn request(address: std::net::SocketAddr) -> Vec<u8> {
+    // RFC 1035 §4.1.1: The DNS header carries ID, flags, and section counts.
     let query = b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x01a\x07example\0\0\x01\0\x01";
     // RFC 7766 §5: General-purpose DNS implementations must support TCP transport.
     let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -136,6 +137,7 @@ async fn stale_refresh_self_lookup_caches_chased_cname() {
     assert_eq!(message.rcode(), Rcode::NOERROR);
     assert_eq!(message.answer_count(), 2);
     // RFC 1035 §3.2.1: TTL limits how long a record may be cached before refresh.
+    // RFC 8767 §4: AA-set authoritative NoError/NXDOMAIN replies refresh cached data.
     assert_eq!(
         message.answers().next().unwrap().ttl,
         1,

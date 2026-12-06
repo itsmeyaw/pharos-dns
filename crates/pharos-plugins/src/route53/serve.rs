@@ -74,15 +74,17 @@ fn classify(
     };
     // RFC 1035 §4.1.1: the header holds the AA flag, the RCODE and the ANCOUNT.
     let flags = u16::from_be_bytes([flags_high, flags_low]);
+    // RFC 2308 §2.2: NODATA has NOERROR and no relevant Answer records.
     if u16::from_be_bytes([answers_high, answers_low]) > 0 {
         return Verdict::Answer;
     }
+    // RFC 2308 §2.1: RCODE 3 identifies a name error, even if Authority has records.
     match flags & 0x000f {
         3 => Verdict::NameError,
         2 => Verdict::ServerFailure,
         // RFC 2181 §6.1: a referral at a Zone Cut is not authoritative; QCLASS * never is, so it cannot tell.
         0 if flags & 0x0400 == 0 && qclass != Class::ANY => Verdict::Delegation,
-        // RFC 8020 §2: an empty non-terminal is NOERROR with no answer; CoreDNS reports it as Success, not NoData.
+        // RFC 8020 §3.1: Empty non-terminals return NODATA; CoreDNS tries the next hosted zone.
         0 if check_empty && zone.exists(name) && !zone.exact(name) => Verdict::EmptySuccess,
         _ => Verdict::NoData,
     }
@@ -103,6 +105,7 @@ impl Stanza {
         }
         let name = &wire[..len + 1];
         // CoreDNS v1.15.0 plugin/route53/route53.go ServeDNS: plugin.Zones.Matches takes the longest ZONE, the first on a tie.
+        // RFC 1034 §4.3.2: Select the longest configured zone ancestor for QNAME.
         let mut group: Option<&Group> = None;
         for candidate in self.groups.iter() {
             if contains(name, &candidate.apex)

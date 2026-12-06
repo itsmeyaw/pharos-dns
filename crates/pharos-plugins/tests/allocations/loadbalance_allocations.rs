@@ -78,6 +78,7 @@ async fn routed_shuffled_hosts_hit() {
     let after = GLOBAL.stats();
     assert_eq!(after.allocations - before.allocations, 0);
     assert_eq!(after.reallocations - before.reallocations, 0);
+    // RFC 1035 §4.1.3: Answer, authority, and additional sections hold counted RRs.
     assert!(Message::parse(&response).is_ok());
     lifecycle.run(Phase::Shutdown).await.unwrap();
     std::fs::remove_file(path).unwrap();

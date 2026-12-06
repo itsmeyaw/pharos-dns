@@ -119,7 +119,7 @@ pub(super) struct Connection {
 
 impl Connection {
     pub(super) fn new(host: &str, port: u16, security: Security) -> Self {
-        // RFC 3986 §3.2.2: an IPv6 address in a URI authority is in brackets.
+        // RFC 5952 §6: Bracket IPv6 literals combined with a port (RFC 3986 §3.2.2 authority).
         let authority = if host.contains(':') {
             format!("[{host}]:{port}")
         } else {
@@ -181,6 +181,7 @@ impl Connection {
         let sender = self
             .connect()
             .await
+            // RFC 5952 §6: Use one host:port style for this internal error context.
             .map_err(|error| Error::Unavailable(format!("{}:{}: {error}", self.host, self.port)))?;
         *lock(&self.sender) = Some(sender.clone());
         Ok((sender, false))
@@ -191,14 +192,17 @@ impl Connection {
         // grpc-go sets TCP_NODELAY on every connection.
         tcp.set_nodelay(true)?;
         match &self.security {
+            // RFC 9113 §3.3: a plaintext etcd endpoint speaks HTTP/2, so send the preface.
             Security::Plain => handshake(tcp).await,
             Security::Broken(reason) => Err(io::Error::other(reason.clone())),
             Security::Tls { config, name } => {
+                // RFC 5280 §6.1: Validate the server certificate path against the trust anchors.
                 // RFC 8446 §4.4.3: the server proves its certificate for the host the endpoint names.
+                // RFC 9525 §6.4: Match an IP endpoint against the certificate's IP subjectAltName.
                 let stream = TlsConnector::from(config.clone())
                     .connect(name.clone(), tcp)
                     .await?;
-                // RFC 7301 §3.1: gRPC runs on HTTP/2 only; grpc-go refuses a connection that did not negotiate `h2`.
+                // RFC 9113 §§3.1–3.2, RFC 7301 §3.1: Require the ALPN protocol to be h2.
                 if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -227,7 +231,9 @@ impl Connection {
             .clamp(1, 99_999_999);
         let mut request = Request::post(uri)
             .header(CONTENT_TYPE, HeaderValue::from_static(grpc::CONTENT_TYPE))
+            // RFC 9110 §10.1.4: TE "trailers" tells the server this client accepts trailer fields.
             // PROTOCOL-HTTP2 "Request-Headers": `te: trailers` is required.
+            // RFC 9113 §8.2.2: the HTTP/2 TE field may contain only "trailers".
             .header("te", HeaderValue::from_static("trailers"))
             .header(
                 HeaderName::from_static("grpc-timeout"),
@@ -294,6 +300,7 @@ async fn handshake<T>(stream: T) -> io::Result<Sender>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    // RFC 9113 §§3.3–3.4: use HTTP/2 prior knowledge over cleartext TCP and send the preface.
     let (sender, connection) = http2::Builder::new(TokioExecutor::new())
         .timer(TokioTimer::new())
         .keep_alive_interval(KEEP_ALIVE_INTERVAL)
@@ -302,6 +309,7 @@ where
         .handshake(TokioIo::new(stream))
         .await
         .map_err(io::Error::other)?;
+    // RFC 9113 §5.2.2: the spawned task polls the connection, so frames are read as they arrive.
     tokio::spawn(connection);
     Ok(sender)
 }

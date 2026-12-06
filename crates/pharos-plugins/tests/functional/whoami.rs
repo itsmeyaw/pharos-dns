@@ -67,6 +67,7 @@ fn corefile_whoami_answers_in_additional_for_both_families_and_protocols() {
         let reply = Message::parse(&response).unwrap();
         // RFC 1035 §4.1.1: Copy the query identifier into the response.
         assert_eq!(reply.id(), 0x1234);
+        // RFC 4035 §3.2.2: Copy the query's CD bit into the corresponding response.
         assert!(reply.qr() && reply.aa() && reply.rd() && reply.cd());
         assert_eq!(
             (
@@ -80,20 +81,25 @@ fn corefile_whoami_answers_in_additional_for_both_families_and_protocols() {
         // RFC 1035 §4.1.3: Read the response's Additional resource records.
         let mut extra = reply.additionals();
         let ip = extra.next().unwrap();
+        // RFC 4343 §4.1: Output preserves ASCII label case when compression does not change it.
         assert_eq!(ip.name.to_string(), name);
+        // RFC 1035 §3.2.4: IN is the Internet class.
         assert_eq!((ip.class, ip.ttl), (Class::IN, 0));
         let socket: std::net::SocketAddr = address.parse().unwrap();
+        // RFC 1035 §3.2.2: Type A denotes a host address.
         match socket.ip() {
+            // RFC 1035 §3.4.1: An A record carries a 32-bit Internet address.
             std::net::IpAddr::V4(ipv4) => {
                 assert_eq!(ip.rtype, Type::A);
                 assert_eq!(ip.rdata, ipv4.octets());
             }
+            // RFC 3596 §2.1: AAAA type 28 stores one Internet-class IPv6 address.
             std::net::IpAddr::V6(ipv6) => {
                 assert_eq!(ip.rtype, Type::AAAA);
                 assert_eq!(ip.rdata, ipv6.octets());
             }
         }
-        // RFC 2782 §2: The SRV owner carries _Service._Proto before the zone.
+        // RFC 2782 §The format of the SRV RR: SRV owner carries _Service._Proto before the zone.
         let srv = extra.next().unwrap();
         let prefix = if protocol == Protocol::Udp {
             "_whoami._udp."
@@ -108,6 +114,7 @@ fn corefile_whoami_answers_in_additional_for_both_families_and_protocols() {
                 format!("{prefix}{name}")
             }
         );
+        // RFC 2782 §2: SRV uses class IN and RDATA priority, weight, port, and target.
         assert_eq!((srv.rtype, srv.class, srv.ttl), (Type::SRV, Class::IN, 0));
         assert_eq!(
             srv.rdata,
@@ -132,6 +139,7 @@ async fn zero_question_query_runs_through_whoami_chain() {
     let blocks = parse("Corefile", ".:53 {\n whoami\n}").unwrap();
     let (servers, _) = servers(configure::<Chain>(&blocks, directives()).unwrap()).unwrap();
     let server = servers.values().next().unwrap();
+    // RFC 1035 §4.1.1: QDCOUNT records the number of Question entries.
     let query = [0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let mut response = Vec::with_capacity(512);
     assert_eq!(
@@ -200,6 +208,7 @@ async fn non_in_whoami_query_passes_through_shared_listener() {
     let blocks = configure::<Chain>(&parse("Corefile", text).unwrap(), directives()).unwrap();
     let (mut listeners, _) = servers(blocks).unwrap();
     let (_, server) = listeners.drain().next().unwrap();
+    // RFC 1035 §3.2.4: CH is the CHAOS class.
     let query = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x03www\x05other\0\0\x01\0\x03";
     let mut response = Vec::with_capacity(65535);
     assert_eq!(
@@ -214,6 +223,7 @@ async fn non_in_whoami_query_passes_through_shared_listener() {
         Action::Respond
     );
     let reply = Message::parse(&response).unwrap();
+    // RFC 1035 §4.1.1: RCODE 5 means the server refused the operation for policy reasons.
     assert_eq!(reply.rcode(), pharos_proto::Rcode::REFUSED);
     let question = reply.questions().next().unwrap();
     assert_eq!(question.name.to_string(), "www.other.");
@@ -251,6 +261,7 @@ fn insufficient_preallocated_buffer_is_an_error() {
 fn tcp_response_allocates_only_when_the_plugin_runs() {
     let blocks = parse("Corefile", ". {\n whoami\n}").unwrap();
     let configured = configure::<Chain>(&blocks, directives()).unwrap();
+    // RFC 1035 §4.1.2: Encode QNAME, QTYPE, and QCLASS in the Question section.
     let wire = [0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1];
     let mut response = Vec::new();
     let mut slots = [];

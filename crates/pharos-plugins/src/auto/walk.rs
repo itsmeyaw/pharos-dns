@@ -129,6 +129,7 @@ impl Entry {
         match Zone::load_reader_with_serial(self.apex.clone(), &path, BufReader::new(file), serial)
         {
             Ok(zone) => {
+                // RFC 1035 §6.1.2: Publish a complete Zone snapshot in one atomic replacement.
                 self.current.store(Some(Arc::new(zone)));
                 true
             }

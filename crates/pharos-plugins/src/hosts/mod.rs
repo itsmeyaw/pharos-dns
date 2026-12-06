@@ -301,6 +301,7 @@ impl pharos_server::Plugin for Hosts {
         let inline4 = self.inline_entries.lookup_key(key, true);
         let inline6 = self.inline_entries.lookup_key(key, false);
         // RFC 1034 §4.3.2: Copy resource records matching QTYPE into the answer section.
+        // RFC 3596 §2.3: An AAAA query returns all associated AAAA records.
         let ips = if question.qtype == Type::A {
             (v4, inline4)
         } else if question.qtype == Type::AAAA {
@@ -309,6 +310,7 @@ impl pharos_server::Plugin for Hosts {
             (&[][..], &[][..])
         };
         // RFC 1034 §4.3.2: distinguish missing owners from existing NODATA owners.
+        // RFC 2308 §2.2: NODATA has NOERROR and no relevant answers.
         let missing = ips.0.is_empty()
             && ips.1.is_empty()
             && v4.is_empty()
@@ -359,6 +361,7 @@ impl pharos_server::Plugin for Hosts {
                 .map_err(pharos_server::Error::Build)?;
             builder
                 // RFC 1035 §4.1.2: The response repeats the query name, type, and class.
+                // RFC 4343 §4: Preserve QNAME case when echoing the query name.
                 .question(question.name, question.qtype, question.qclass)
                 .map_err(pharos_server::Error::Build)?;
             // RFC 3596 §2: each IPv6 address is represented by a separate AAAA record.
@@ -370,6 +373,7 @@ impl pharos_server::Plugin for Hosts {
                         question.name,
                         question.qtype,
                         Class::IN,
+                        // RFC 2181 §8: TTL values are unsigned and no greater than 2^31 - 1.
                         self.ttl,
                         &ip.octets(),
                     ),
@@ -386,6 +390,7 @@ impl pharos_server::Plugin for Hosts {
                 .map_err(pharos_server::Error::Build)?;
             }
             // RFC 1035 §3.3.12: PTR RDATA is a domain name.
+            // RFC 2181 §5.1: Return all records in the matching RRset.
             for name in names1
                 .into_iter()
                 .flatten()
@@ -404,6 +409,7 @@ impl pharos_server::Plugin for Hosts {
             }
             if let Some(owner) = soa_owner {
                 // RFC 2308 §3: authoritative NXDOMAIN and NODATA need SOA for negative caching.
+                // RFC 1035 §3.3.13: SOA RDATA holds MNAME, RNAME, serial, timers, and MINIMUM.
                 let mut rdata = [0u8; 255 + 20 + 20];
                 let mut len = owner.as_wire().len();
                 rdata[..len].copy_from_slice(owner.as_wire());
@@ -458,7 +464,8 @@ fn reverse_address(name: NameRef<'_>) -> Option<std::net::IpAddr> {
         labels[count] = label;
         count += 1;
     }
-    // RFC 1035 §3.5: IPv4 reverse names use reversed decimal octets without leading zeros.
+    // RFC 1034 §3.3: Map host addresses to names through IN-ADDR.ARPA reverse names.
+    // RFC 4343 §3: Reverse DNS name comparisons fold ASCII case only.
     if count == 6
         && labels[4].eq_ignore_ascii_case(b"in-addr")
         && labels[5].eq_ignore_ascii_case(b"arpa")

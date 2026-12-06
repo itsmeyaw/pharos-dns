@@ -85,6 +85,7 @@ fn frame(message: &[u8]) -> Vec<u8> {
     wire
 }
 
+// RFC 9113 §8.1: HTTP/2 response trailers use a trailing HEADERS frame that ends the stream.
 fn respond(reply: Reply) -> Response<BoxBody<Bytes, Infallible>> {
     let builder = Response::builder().header("content-type", "application/grpc");
     let body = match reply {
@@ -202,6 +203,7 @@ async fn start(script: impl Fn(&[u8]) -> Reply + Send + Sync + 'static, tls: boo
     stub
 }
 
+// RFC 9113 §3.3: a cleartext HTTP/2 connection uses prior knowledge and the connection preface.
 async fn stub(script: impl Fn(&[u8]) -> Reply + Send + Sync + 'static) -> Stub {
     start(script, false).await
 }
@@ -261,6 +263,7 @@ fn grpc_block(to: &str, options: &str) -> String {
 }
 
 // CoreDNS v1.15.0 plugin/grpc/grpc_test.go TestGRPC: "single_proxy_ok".
+// RFC 1035 §4.1.1: a DNS response carries the query ID, QR bit, and response code.
 #[tokio::test]
 async fn a_reply_is_the_answer() {
     let upstream = stub(echo).await;
@@ -277,6 +280,7 @@ async fn a_reply_is_the_answer() {
 }
 
 // CoreDNS v1.15.0 pb/dns.proto: `coredns.dns.DnsService/Query` carries the Query as `application/grpc`.
+// RFC 9113 §§8.2.2, 8.3.1, RFC 9110 §10.1.4: HTTP/2 requests carry the path and TE: trailers.
 #[tokio::test]
 async fn the_call_names_the_service_method_and_a_deadline() {
     let upstream = stub(echo).await;
@@ -468,6 +472,7 @@ async fn except_and_from_select_the_queries() {
 }
 
 // CoreDNS v1.15.0 plugin/grpc/grpc.go ServeDNS: a reply for another Question is FORMERR.
+// RFC 5452 §9.1: reject an upstream response whose DNS question mismatches the query.
 #[tokio::test]
 async fn a_reply_for_another_question_is_formerr() {
     for change in [
@@ -590,6 +595,7 @@ async fn shutdown_closes_the_connection() {
     assert_eq!(rcode(&ask(&server, "www.example.org.").await), 2);
 }
 
+// RFC 9113 §3.2, RFC 8310 §8.1, RFC 5280 §6.1, RFC 9525 §6: negotiate h2, verify certificate.
 #[tokio::test]
 async fn tls_verifies_the_upstream_with_the_configured_name_and_roots() {
     let upstream = start(echo, true).await;

@@ -1197,6 +1197,7 @@ impl QueryField {
         Ok(match self {
             Self::Id => Value::Int(i64::from(message.id())),
             Self::Opcode => Value::Int(i64::from(message.opcode().0)),
+            // RFC 6891 §6.1.3: Combine OPT extended RCODE with header's low four bits.
             Self::Rcode => Value::Int(i64::from(message.rcode().0)),
             Self::Flag(mask) => Value::Bool(message.flags() & mask != 0),
             Self::QuestionType => Value::Int(i64::from(

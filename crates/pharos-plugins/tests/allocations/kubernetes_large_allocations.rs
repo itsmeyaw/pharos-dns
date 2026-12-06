@@ -24,6 +24,7 @@ async fn large_endpoints_preserve_records_and_do_not_allocate_after_warmup() {
         .unwrap()
         .filter_map(|entry| entry.address?.as_sockaddr_in().map(|ip| ip.ip()))
         .find(|ip| !ip.is_loopback());
+    // KEP-752 §Proposal > EndpointSlice API: EndpointSlices carry addresses and hostnames.
     let endpoints = (0..5000)
         .map(|i| {
             format!(
@@ -188,6 +189,7 @@ async fn large_endpoints_preserve_records_and_do_not_allocate_after_warmup() {
                     );
                 }
             }
+            // Kubernetes DNS spec 1.1.0 §2.4.2: Ready endpoints and named ports yield SRV records.
             2 => {
                 assert_eq!(message.answer_count(), 100);
                 assert_eq!(message.additional_count(), 100);

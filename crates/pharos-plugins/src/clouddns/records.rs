@@ -84,15 +84,18 @@ fn convert(apex: &Name, root: &Name, rrset: &Rrset) -> Result<Vec<ZoneRecord>, S
             return Err("invalid character".to_owned());
         }
         // CoreDNS v1.15.0 plugin/clouddns/clouddns.go updateZoneFromRRS: CNAME and PTR values are made absolute.
+        // RFC 1035 §§3.3.1, 3.3.12: CNAME and PTR RDATA each encode one domain name.
         let value = if matches!(rrset.rtype.as_str(), "CNAME" | "PTR") {
             fqdn(value)
         } else {
             value.clone()
         };
+        // RFC 1035 §§3.2.1, 5.1: Build one master-file RR entry for each Cloud DNS value.
         let _ = writeln!(text, "{owner} {} IN {} {value}", rrset.ttl, rrset.rtype);
     }
     // miekg/dns NewRR parses relative names against the root, so rdata names stay as written, not under the apex.
     let mut converted = Vec::with_capacity(rrset.rrdatas.len());
+    // RFC 1035 §5.1; RFC 3596 §2.4: Parse RR data as master-file text, including IPv6 AAAA.
     for record in ZoneParser::new(text.as_bytes(), root.clone(), "clouddns") {
         // The parser's message can quote the record data, which the log must not carry.
         let record = record.map_err(|_| "invalid record data".to_owned())?;

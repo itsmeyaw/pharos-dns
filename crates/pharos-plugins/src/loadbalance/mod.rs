@@ -155,6 +155,7 @@ struct Subnet {
 
 impl Subnet {
     // RFC 4632 §3.1: Parse prefixes and reject counts above the address width.
+    // RFC 4291 §2.3: IPv6 prefix lengths count the leading address bits.
     fn parse(value: &str) -> Option<Self> {
         let (address, prefix) = value.split_once('/')?;
         let mut address: IpAddr = address.parse().ok()?;
@@ -178,6 +179,7 @@ impl Subnet {
     // RFC 1035 §3.4.1: A RDATA is a 32-bit Internet address.
     // RFC 3596 §2.2: AAAA RDATA is a 128-bit address in network byte order.
     fn contains(&self, rr: &pharos_proto::Record<'_>) -> bool {
+        // RFC 4291 §2.5.5.2: Match IPv4-mapped AAAA addresses by their embedded IPv4 address.
         let address = match (rr.rtype, rr.rdata) {
             (Type::A, [a, b, c, d]) => IpAddr::V4(std::net::Ipv4Addr::new(*a, *b, *c, *d)),
             (Type::AAAA, bytes) if bytes.len() == 16 => IpAddr::V6(std::net::Ipv6Addr::from(
@@ -326,6 +328,7 @@ fn shuffle(wire: &mut [u8], weights: Option<&weighted::Weights>, prefer: &[Subne
         };
         // RFC 8945 §4.3.2: a TSIG MAC covers the DNS message in wire format.
         if message.rcode() != Rcode::NOERROR
+            // RFC 1995 §4: Preserve IXFR difference ordering; leave transfer responses untouched.
             // RFC 5936 §2.2: Preserve transfer ordering by skipping AXFR responses.
             || message
                 .questions()

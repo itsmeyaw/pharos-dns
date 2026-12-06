@@ -54,6 +54,7 @@ impl Plugin for Any {
                 }
             }
             // RFC 8482 §4: Copy the query ID, opcode, RD, and CD and echo the question.
+            // RFC 8482 §7: Start the minimal ANY response with TC clear.
             let mut flags = 0x8000 | (cx.query.flags() & 0x7800);
             if cx.query.opcode() == Opcode::QUERY {
                 // RFC 4035 §3.2.2: Copy the query's Checking Disabled bit into the response.

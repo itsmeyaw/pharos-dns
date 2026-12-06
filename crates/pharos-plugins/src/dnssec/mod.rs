@@ -50,6 +50,7 @@ impl Plugin for Dnssec {
         // RFC 4033 §9: DO queries in configured zones receive DNSSEC records.
         let do_bit = class_matches && cx.query.opt().is_some_and(|opt| opt.dnssec_ok());
         // RFC 1035 §3.2.5: IN and ANY queries may use configured IN DNSKEYs.
+        // RFC 4035 §3: With DO clear, an explicitly queried DNSKEY is returned as ordinary data.
         let intercepted = matching.is_some_and(|(question, zone)| {
             class_matches && question.qtype == Type::DNSKEY && question.name == *zone
         });
@@ -62,6 +63,7 @@ impl Plugin for Dnssec {
             next.run(cx).await
         };
         // RFC 4035 §3.1: DO responses from signed zones include required DNSSEC records.
+        // RFC 9824 §5: Queries without DO get no compact denial, so NXDOMAIN is preserved.
         if do_bit && outcome == Outcome::Response {
             return match self.sign_response(cx) {
                 Ok(()) => Outcome::Response,
@@ -139,6 +141,7 @@ impl Dnssec {
         }
         Ok(max_size)
     }
+    // RFC 4033 §3.1: Publish each zone's public keys in its DNSKEY response.
     fn dnskey(&self, cx: &mut Context<'_, '_>) -> Result<(), Error> {
         let question = cx.query.questions().next().ok_or(Error::InvalidQuery)?;
         let max_size =
@@ -158,6 +161,7 @@ impl Dnssec {
             .iter()
             .zip(&self.public)
             .filter(|(key, _)| question.name == key.public.owner);
+        // RFC 4034 §2: DNSKEY has no special TTL, so apply ordinary RRset TTL handling.
         let ttl = keys
             .clone()
             .map(|(key, _)| key.public.ttl.unwrap_or(3600))

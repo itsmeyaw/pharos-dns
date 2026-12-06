@@ -185,8 +185,9 @@ fn trusted_roots(path: &Path) -> Result<(), String> {
 fn normalize_domain(domain: &str) -> Result<String, String> {
     let invalid = || format!("invalid ACME domain {domain:?}");
     let name = domain.trim_end_matches('.').to_ascii_lowercase();
+    // RFC 8555 §7.1.3: a DNS identifier may use only a leading "*." wildcard prefix.
     let host = name.strip_prefix("*.").unwrap_or(&name);
-    // RFC 8555 §7.1.3: an identifier is a fully qualified domain name; IP identifiers are not supported.
+    // RFC 8555 §7.1.4: the only identifier type is a fully qualified DNS name, not an IP address.
     if host.is_empty() || host.contains('*') || host.parse::<IpAddr>().is_ok() {
         return Err(invalid());
     }

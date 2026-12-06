@@ -23,6 +23,7 @@ async fn file_queries_do_not_allocate_body() {
     let blocks = parse("Corefile", &text).unwrap();
     let (mut servers, _) = servers(configure::<Chain>(&blocks, directives()).unwrap()).unwrap();
     let (_, server) = servers.drain().next().unwrap();
+    // RFC 1035 §4.1.2: A Question carries QNAME, QTYPE, and QCLASS.
     let queries = [
         "www.example.org.",
         "alias.example.org.",
@@ -108,6 +109,7 @@ async fn svcb_target_processing_does_not_allocate_after_warmup() {
         Action::Respond
     );
     let message = Message::parse(&response).unwrap();
+    // RFC 9460 §4.1: SVCB replies SHOULD include in-zone TargetName records in Additional.
     assert!(message.additionals().any(|rr| rr.rtype == Type::SVCB));
     assert!(message.additionals().any(|rr| rr.rtype == Type::A));
 
@@ -133,6 +135,7 @@ async fn dname_self_lookup_allocates_and_resolves_target() {
     dname_self_lookup().await;
 }
 
+// RFC 6672 §3.2: Substitute the DNAME owner suffix and continue resolution at the resulting name.
 async fn dname_self_lookup() {
     let original = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -189,6 +192,7 @@ async fn in_zone_cname_ns_and_apex_soa_self_lookups_allocate() {
     in_zone_cname_self_lookups().await;
 }
 
+// RFC 1034 §3.6.2: A non-CNAME query follows the CNAME alias to its canonical target.
 async fn in_zone_cname_self_lookups() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -200,6 +204,7 @@ async fn in_zone_cname_self_lookups() {
     let (_, server) = servers.drain().next().unwrap();
     let client = "127.0.0.1:1001".parse().unwrap();
     let mut response = Vec::with_capacity(65535);
+    // RFC 1034 §4.3.2: Add the matching CNAME to Answer, then restart lookup at its target.
     for (name, kind) in [
         ("alias-ns.example.org.", Type::NS),
         ("alias-soa.example.org.", Type::SOA),

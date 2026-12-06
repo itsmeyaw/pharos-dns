@@ -153,6 +153,7 @@ impl Client {
                 let security = match (endpoint.tls, &fallback) {
                     (false, _) | (true, None) => Security::Plain,
                     (true, Some(Err(reason))) => Security::Broken(reason.clone()),
+                    // RFC 9113 §9.2, RFC 9525 §6.1.1, §6.3: Pass the endpoint host to TLS as SNI.
                     (true, Some(Ok(tls))) => match ServerName::try_from(endpoint.host.clone()) {
                         Ok(name) => Security::Tls {
                             config: tls.clone(),
@@ -366,8 +367,10 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// The configuration of an endpoint that needs TLS when the Directive has no `tls`: the system roots, ALPN `h2`.
 fn system_roots() -> Result<Arc<ClientConfig>, String> {
+    // RFC 9113 §9.2: Use TLS 1.2 or newer for HTTP/2 over TLS.
     let config = client_config(&ClientOptions::default()).map_err(|error| error.to_string())?;
     let mut config = (*config).clone();
+    // RFC 9113 §3.1 and RFC 7301 §3.1: Advertise h2 through ALPN for HTTP/2 over TLS.
     config.alpn_protocols = grpc::ALPN
         .iter()
         .map(|protocol| protocol.to_vec())

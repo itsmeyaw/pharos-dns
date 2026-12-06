@@ -96,6 +96,7 @@ fn is_final(outcome: &Outcome, response: &[u8]) -> bool {
 
 impl Instance {
     // CoreDNS v1.15.0 plugin/clouddns/clouddns.go ServeDNS: the longest configured name containing QNAME.
+    // RFC 1034 §4.3.2: Search for the closest authoritative zone ancestor of QNAME.
     fn matching(&self, name: &[u8]) -> Option<&DnsName> {
         self.names
             .iter()
@@ -145,10 +146,11 @@ impl Plugin for CloudDns {
         let Some(question) = cx.query.questions().next() else {
             return next.run(cx).await;
         };
-        // RFC 1035 §3.7.1: the Zones answer class IN only.
+        // RFC 1035 §3.2.5: Pass other QCLASS values on; accept ANY for this IN-only provider.
         if question.qclass != Class::IN && question.qclass != Class::ANY {
             return next.run(cx).await;
         }
+        // RFC 1035 §4.1.2: Encode QNAME as length-prefixed labels terminated by the root label.
         let mut wire = [0u8; 255];
         let mut len = 0;
         for label in question.name.labels() {

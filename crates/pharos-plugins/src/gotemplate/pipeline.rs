@@ -50,6 +50,7 @@ pub(super) struct QuestionSlice<'a> {
 }
 
 impl<'a> QuestionSlice<'a> {
+    // RFC 1035 §4.1.2: Preserve all QDCOUNT entries in the question section.
     pub(super) fn new(message: &'a pharos_proto::Message<'a>) -> Self {
         Self {
             message,

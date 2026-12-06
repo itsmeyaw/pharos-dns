@@ -92,6 +92,7 @@ fn add_secret(
     let name: Name = absolute
         .parse()
         .map_err(|_| cursor.error("invalid key name"))?;
+    // RFC 1034 §3.1: normalize key names for case-insensitive comparison.
     let name: Name = name.canonical().parse().expect("canonical name");
     if plugin.secrets.iter().any(|existing| existing.name == name) {
         return Err(cursor.error("key redefined"));

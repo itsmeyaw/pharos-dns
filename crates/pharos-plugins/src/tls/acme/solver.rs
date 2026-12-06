@@ -178,6 +178,7 @@ fn respond(
     question: &pharos_proto::Question<'_>,
     values: &[Box<str>],
 ) -> Result<(), Error> {
+    // RFC 6891 §6.2.3: treat requestor UDP payload sizes below 512 octets as 512.
     let max = max_response_size.max(512);
     if response.capacity() < max {
         if protocol == Protocol::Tcp {
@@ -192,6 +193,7 @@ fn respond(
         flags |= query_flags & 0x0110;
     }
     let mut builder = MessageBuilder::new(response, max, id, flags).map_err(Error::Build)?;
+    // RFC 1035 §4.1.2: encode QNAME, QTYPE, and QCLASS in each DNS question.
     builder
         .question(question.name, question.qtype, question.qclass)
         .map_err(Error::Build)?;
@@ -203,6 +205,7 @@ fn respond(
         rdata[0] = len;
         rdata[1..=value.len()].copy_from_slice(value.as_bytes());
         // CoreDNS v1.15.0 plugin/tls/acme.go: the challenge RR has TTL 0 so resolvers do not cache it.
+        // RFC 1035 §3.2.1: a zero TTL means use only for this transaction, do not cache.
         if !builder
             .record(
                 Section::Answer,

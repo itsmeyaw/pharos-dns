@@ -26,11 +26,14 @@ pub(super) struct CacheEntry {
 }
 
 impl CacheEntry {
+    // RFC 1982 §3.2: Compare 32-bit signature timestamps using serial arithmetic.
     fn valid(&self, now: u64, max_size: usize) -> bool {
         // RFC 4034 §3.1.5: compare signature times using 32-bit serial arithmetic.
+        // RFC 1982 §3.1: Add RRSIG time offsets modulo 2^32.
         let horizon = (now as u32).wrapping_add(2 * 86400);
         self.max_size == max_size
             && self.expires >= now
+            // RFC 1982 §3.2: Compare RRSIG inception to the horizon with serial arithmetic.
             && horizon.wrapping_sub(self.inception) <= i32::MAX as u32
     }
 }
@@ -149,6 +152,7 @@ fn same_rrset(left: &Record<'_>, right: &Record<'_>) -> bool {
     left.name == right.name && left.rtype == right.rtype && left.class == right.class
 }
 
+// RFC 2181 §5.3.1: Group signatures with the RRset they cover.
 fn same_covered_signatures(left: &Record<'_>, right: &Record<'_>) -> bool {
     // RFC 4035 §3.1.1: Keep each set of signatures for a covered RRset together.
     left.name == right.name
@@ -181,6 +185,7 @@ fn strict_subdomain(name: NameRef<'_>, parent: NameRef<'_>) -> bool {
 }
 
 impl Dnssec {
+    // RFC 4033 §3.1: Sign RRsets in configured zones for origin authentication and integrity.
     pub(super) fn sign_response(&self, cx: &mut Context<'_, '_>) -> Result<(), Error> {
         let max_size =
             Self::ensure_response_capacity(cx.response, cx.protocol, cx.max_response_size)?;
@@ -225,6 +230,7 @@ impl Dnssec {
         let question = message.questions().next().ok_or(Error::InvalidQuery)?;
         let zone = self.zone_for(question.name).ok_or(Error::InvalidQuery)?;
         // RFC 4035 §3.1.3.1: Exact-name NODATA uses its authoritative NSEC proof.
+        // RFC 4470 §3: An existing exact-owner NSEC replaces a synthetic one (RFC 4035 §3.1.3.1).
         let existing_nsec = kind == ResponseType::NoData
             && message
                 .authorities()
@@ -278,6 +284,7 @@ impl Dnssec {
         };
         // RFC 4035 §3.1.3: Keep denial proofs in Authority; preserve the documented RCODE change.
         // RFC 6604 §2.2: Preserve AD from the response without asserting authenticity.
+        // RFC 9824 §3.1: Compact denial returns NOERROR for a nonexistent name.
         let flags = if denial {
             message.flags() & !0xf
         } else {
@@ -305,6 +312,7 @@ impl Dnssec {
             .find(|rr| rr.rtype == Type::DNAME)
             .map(|rr| rr.name);
         // RFC 6672 §5.3.1: A DNAME-synthesized CNAME is never signed.
+        // RFC 4035 §3: Do not sign CNAME records synthesized from DNAME RRs.
         let signs_section = |section, rtype, owner| {
             (!referral || (section == Section::Authority && rtype == Type::DS))
                 && (!denial || section == Section::Authority)
@@ -321,6 +329,7 @@ impl Dnssec {
         ] {
             let records: Vec<_> = records.collect();
             // RFC 4035 §3.1.3: Put denial proofs and their signatures in Authority, not Answer.
+            // RFC 9824 §3.1: Place the synthetic NSEC owned by the QNAME in Authority and sign it.
             if section == Section::Authority
                 && let Some(lie) = &lie
             {
@@ -332,6 +341,7 @@ impl Dnssec {
                     })
                     .map_err(Error::Build)?;
                 required_tc |= !added;
+                // RFC 4470 §3: Sign each generated NSEC with every DNSKEY algorithm.
                 let (signed, omitted) =
                     self.sign_set(&mut builder, section, &[rr], zone, now, rr.ttl)?;
                 required_tc |= omitted;
@@ -521,6 +531,7 @@ impl Dnssec {
                             |writer| data.write(writer),
                         )
                         .map_err(Error::Build)?;
+                    // RFC 2181 §5.1: Set TC when a required RRset cannot fit in full.
                     if !added {
                         required_tc = true;
                     }
@@ -600,6 +611,7 @@ impl Dnssec {
         // RFC 9904 §3: Store role bits for supported DNSSEC signing algorithms.
         for key in self.keys.iter().filter(|key| key.public.owner == *zone) {
             if let Some(roles) = roles_by_algorithm.get_mut(usize::from(key.public.algorithm)) {
+                // RFC 4034 §2.1.1: SEP is a hint to signing software about intended key use.
                 *roles |= match key.public.flags & 257 {
                     257 => 1,
                     256 => 2,
@@ -617,13 +629,16 @@ impl Dnssec {
                 })
             })
             .collect::<Result<_, Error>>()?;
+        // RFC 6781 §4.1.4.3: Same-algorithm KSK signs only apex DNSKEY; ZSK signs the rest.
         let keys = self
             .keys
             .iter()
             .zip(&self.public)
             .zip(&self.signers)
+            // RFC 6781 §4.1.4: Keep at least one eligible signer per algorithm on every RRset.
             .filter(|((key, _), _)| {
                 // RFC 4035 §2.1: A zone's private key must not sign another zone's data.
+                // RFC 8080 §8: A zone's private key signs only data for that zone.
                 if key.public.owner != *zone {
                     return false;
                 }
@@ -632,23 +647,29 @@ impl Dnssec {
                     .copied()
                     .unwrap_or_default();
                 // RFC 6781 §3.1: In split-key signing, KSKs sign only the apex DNSKEY RRset.
+                // RFC 4034 §2.1.1: The SEP bit hints at the intended key use.
                 roles != 3 || (key.public.flags & 257 == if apex_dnskey { 257 } else { 256 })
             });
         let mut signed = false;
         let mut signature_omitted = false;
         // RFC 3110 §2; RFC 5702 §2.2: 4096-bit RSA signatures fit 512 octets.
         let mut signature_bytes = [0u8; 512];
+        // RFC 4470 §3: Sign generated NSEC RRsets with every DNSKEY algorithm in the zone.
         for ((key, public), prepared_signer) in keys {
+            // RFC 9824 §3.3: Wildcard answers sign under QNAME; Labels is the QNAME label count.
             // RFC 4034 §3.1.3: a leading wildcard label is not counted in Labels.
+            // RFC 9824 §3.3: Expanded wildcard answers use the QNAME label count in RRSIG.
             let labels = first.name.labels().count()
                 - usize::from(first.name.labels().next() == Some(b"*".as_slice()));
             // RFC 4034 §3.1.8.1: The signature covers the RRSIG prefix and canonical RRset.
             let mut sig = Rdata::Rrsig {
                 type_covered: first.rtype,
                 algorithm: key.public.algorithm,
+                // RFC 9824 §3.3: Wildcard-match signatures use the expanded QNAME label count.
                 labels: labels as u8,
                 // RFC 4034 §3.1.4: Original TTL is the covered RRset's TTL.
                 original_ttl: ttl,
+                // RFC 4034 §3.1.5: Set signature bounds in the 32-bit serial time space.
                 expiration: now.wrapping_add(8 * 86400) as u32,
                 inception: now.saturating_sub(3 * 3600) as u32,
                 // RFC 4034 §3.1.6: The Key Tag identifies the validating DNSKEY.

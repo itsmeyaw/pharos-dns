@@ -9,7 +9,7 @@ use hyper_util::rt::TokioIo;
 use pharos_server::tls::{ClientConfig, ServerName, TlsConnector};
 use tokio::{net::TcpStream, time::timeout};
 
-// RFC 8555 §6.1: responses are small JSON documents or certificate chains; bound them against a hostile CA.
+// RFC 8555 §§7.1, 9.1: Bound JSON and PEM-chain responses against hostile input.
 const MAX_BODY: usize = 1 << 20;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -36,11 +36,14 @@ impl FromStr for Url {
         } else {
             return Err(());
         };
+        // RFC 3986 §3.2: Authority ends at the first "/", "?" or "#".
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let (authority, target) = rest.split_at(end);
+        // RFC 3986 §7.5: Reject URLs containing userinfo.
         if authority.is_empty() || authority.contains('@') || target.contains('#') {
             return Err(());
         }
+        // RFC 9110 §§4.2.1–4.2.2: Absent port means 80 for HTTP and 443 for HTTPS.
         let default = if https { 443 } else { 80 };
         let (host, port) = match authority.strip_prefix('[') {
             Some(bracketed) => {
@@ -60,6 +63,7 @@ impl FromStr for Url {
         if host.is_empty() || port == 0 {
             return Err(());
         }
+        // RFC 3986 §3.3: A path after authority is empty or starts with "/".
         let target = if target.starts_with('/') {
             target.to_owned()
         } else {
@@ -75,7 +79,9 @@ impl FromStr for Url {
 }
 
 impl Url {
+    // RFC 9110 §4.2.3: Omit the scheme's default port when normalizing HTTP(S) URIs.
     fn authority(&self) -> String {
+        // RFC 5952 §6: Bracket IPv6 literals in URI authority and Host header.
         let host = if self.host.contains(':') {
             format!("[{}]", self.host)
         } else {
@@ -137,17 +143,22 @@ impl Http {
         content_type: Option<&str>,
         body: Vec<u8>,
     ) -> io::Result<Response> {
+        // RFC 9110 §7.3.3: Connect to the origin and use a target matching the URI.
         let tcp = TcpStream::connect((url.host.as_str(), url.port)).await?;
+        // RFC 9110 §10.1.3: The ACME client sends no Referer field.
         let mut request = Request::builder()
             .method(method)
             .uri(&url.target)
+            // RFC 9110 §7.2: HTTP/1.1 requests carry Host matching the target URI authority.
             .header(header::HOST, url.authority())
             // RFC 8555 §6.1: clients SHOULD send a User-Agent identifying the implementation.
             .header(
+                // RFC 9110 §10.1.5: Identify the user agent with one product token and version.
                 header::USER_AGENT,
                 concat!("pharos/", env!("CARGO_PKG_VERSION")),
             )
             .header(
+                // RFC 9110 §5.6.1.1: The Accept list has no empty elements.
                 header::ACCEPT,
                 "application/json, application/pem-certificate-chain",
             );
@@ -155,11 +166,14 @@ impl Http {
             request = request.header(header::CONTENT_TYPE, content_type);
         }
         let request = request
+            // RFC 9110 §8.6: Hyper sets Content-Length to body size; bodiless GETs omit it.
             .body(Full::new(Bytes::from(body)))
             .map_err(io::Error::other)?;
         let response = if url.https {
+            // RFC 9110 §4.3.4: Verify HTTPS identity against trust anchors and URL host.
             let name = ServerName::try_from(url.host.clone()).map_err(io::Error::other)?;
             // RFC 8555 §6.1: ACME clients verify the server's certificate.
+            // RFC 9112 §9.7: Send HTTP only after TLS handshake completes.
             let stream = TlsConnector::from(Arc::clone(&self.tls))
                 .connect(name, tcp)
                 .await?;
@@ -175,14 +189,17 @@ async fn send<I>(io: I, request: Request<Full<Bytes>>) -> io::Result<Response>
 where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
+    // RFC 9112 §2.1: Hyper frames ACME traffic as HTTP/1.1 messages.
     let (mut sender, connection) = http1::handshake(io).await.map_err(io::Error::other)?;
     tokio::spawn(connection);
     let response = sender
+        // RFC 9110 §6: Keep the method so Hyper applies response content semantics.
         .send_request(request)
         .await
         .map_err(io::Error::other)?;
     let (parts, mut incoming) = response.into_parts();
     let mut body = Vec::new();
+    // RFC 9110 §6.1: An incompletely framed body is an error, not a complete message.
     while let Some(frame) = incoming.frame().await {
         if let Ok(data) = frame.map_err(io::Error::other)?.into_data() {
             if body.len() + data.len() > MAX_BODY {

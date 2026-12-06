@@ -92,6 +92,7 @@ impl Plugin for Tsig {
             let zone = NameRef::parse(zone.as_wire(), 0).expect("valid Domain");
             let count = question.name.labels().count();
             let suffix = zone.labels().count();
+            // RFC 4343 §3: compare DNS label ASCII letters case-insensitively.
             count >= suffix
                 && question
                     .name
@@ -107,9 +108,11 @@ impl Plugin for Tsig {
             }
             return next.run(cx).await;
         }
+        // RFC 8945 §5.3: only TSIG-bearing Queries request a signed Response.
         if tsig_seen {
             return self.signed(cx, next).await;
         }
+        // RFC 5936 §5: reject unsigned AXFRs when TSIG access control is configured.
         if self.all_types
             || self.types.contains(&question.qtype)
             || self.all_opcodes
@@ -149,6 +152,7 @@ impl Tsig {
     // RFC 5936 §5: TSIG can authenticate AXFR clients for transfer access control.
     async fn signed<N: Next + Send>(&self, cx: &mut Context<'_, '_>, next: N) -> Outcome {
         let wire = cx.query.as_wire();
+        // RFC 8945 §5.2: parse the TSIG RR before processing; malformed TSIG requires FORMERR.
         let Ok(record) = TsigRecord::parse(wire) else {
             return Outcome::Unanswered(Rcode::FORMERR);
         };
@@ -185,6 +189,7 @@ impl Tsig {
             .iter()
             .position(|name| record.algorithm == NameRef::parse(name, 0).expect("valid algorithm"));
         let Some(key) = algorithm.map(|i| &keys[i]) else {
+            // RFC 8945 §5.2.1: log TSIG errors for unsupported algorithms.
             pharos_server::logging::log_debug(
                 "tsig",
                 format_args!(
@@ -221,6 +226,7 @@ impl Tsig {
         let index = algorithm.expect("checked above");
         let size =
             secret.name.as_wire().len() + 26 + names[index].len() + [20, 28, 32, 48, 64][index];
+        // RFC 8945 §5.3: use the validated key and algorithm to sign the response.
         cx.metadata
             .set_tsig_signing(pharos_server::TsigSigning::Signed {
                 key: Arc::clone(key),
@@ -228,7 +234,7 @@ impl Tsig {
                 fudge: record.fudge,
                 reserved: size,
             });
-        // RFC 8945 §4.1: Discard the TSIG RR after authenticating its DNS transaction.
+        // RFC 8945 §5.2: remove the TSIG RR, decrement ARCOUNT, then pass the Query downstream.
         let query = cx.query.without_final_tsig().expect("verified TSIG");
         cx.run_with_query_view(query, next).await
     }
@@ -250,6 +256,7 @@ fn tsig_error(
         + 1;
     // RFC 8945 §5.3.2: a keyed error may carry a MAC of up to 64 octets and 6 octets of Other Data.
     let size = owner_len + algorithm_len + 26 + if key.is_some() { 70 } else { 0 };
+    // RFC 8945 §5.2: return NOTAUTH when TSIG validation fails.
     let flags = 0x8000 | (cx.query.flags() & 0x7910) | Rcode::NOTAUTH.0;
     let Ok(mut builder) = MessageBuilder::new(
         cx.response,

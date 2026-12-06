@@ -20,6 +20,7 @@ impl Nsid {
         if cursor.next() {
             let args = cursor.remaining_args();
             if !args.is_empty() {
+                // RFC 5001 §3.1: The administrator chooses NSID content; use the text as payload.
                 data = args.join(" ").into_bytes();
             }
         }
@@ -38,6 +39,7 @@ impl Plugin for Nsid {
                 .iter()
                 .any(|option| matches!(option, EdnsOption::Nsid(_)))
         });
+        // RFC 5001 §3.2: NSID is hop-by-hop; replace Next's NSID with ours or remove it.
         let outcome = next.run(cx).await;
         if outcome == Outcome::Response
             && let Err(error) = update_nsid(cx, requested.then_some(self.data.as_slice()))
@@ -102,6 +104,7 @@ fn update_nsid(cx: &mut Context<'_, '_>, data: Option<&[u8]>) -> Result<(), Erro
         .checked_add(len + if record.is_none() { 11 } else { 0 })
         .filter(|n| *n <= 65535 && *n <= cx.response.capacity())
         .ok_or(Error::ResponseBufferTooSmall)?;
+    // RFC 6891 §6.1.1: Return an OPT record when honoring an EDNS option request.
     if record.is_none() {
         let count = message
             .additional_count()

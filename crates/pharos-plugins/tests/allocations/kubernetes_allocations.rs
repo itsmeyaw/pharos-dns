@@ -120,6 +120,7 @@ async fn routed_kubernetes_cluster_ip_queries() {
             _ => "web.prod.svc.cluster.local.",
         };
         assert_eq!(answer.name.to_string(), expected_name);
+        // Kubernetes DNS spec 1.1.0 §2.3.1: ClusterIP Service names resolve to Service addresses.
         match index {
             // RFC 1035 §3.4.1: A RDATA carries one 32-bit IPv4 address.
             0 => assert_eq!(

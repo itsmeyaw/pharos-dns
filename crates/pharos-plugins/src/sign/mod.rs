@@ -89,6 +89,7 @@ fn register_hooks(lifecycle: &mut pharos_server::Lifecycle, signers: Vec<Signer>
             for signer in signers {
                 let mut receiver = receiver.clone();
                 handles.push(tokio::spawn(async move {
+                    // RFC 6781 §4.4.2.2: Re-sign every 5h; refresh period is 7 days.
                     let period = Duration::from_secs(5 * 3600);
                     let mut timer =
                         tokio::time::interval_at(tokio::time::Instant::now() + period, period);

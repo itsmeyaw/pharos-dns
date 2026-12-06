@@ -21,7 +21,9 @@ pub(super) fn decode_into(
     body: &[u8],
     out: &mut Vec<Registration>,
 ) -> Result<(), serde_json::Error> {
+    // RFC 8259 §§2, 9: Deserialize JSON text; parsers may accept extensions.
     // Go encoding/json Decoder.Decode: the first JSON value is read and what follows it is ignored.
+    // RFC 8259 §9: Decode the first JSON value from the response body.
     let mut decoder = serde_json::Deserializer::from_slice(body);
     Fill(out).deserialize(&mut decoder)
 }

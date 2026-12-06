@@ -312,6 +312,7 @@ async fn check(config: &HealthConfig) -> io::Result<()> {
                 // RFC 5452 §9.2: Bind port 0 for an ephemeral UDP source port.
                 UdpSocket::bind(SocketAddr::new(config.source_address.unwrap_or(ip), 0)).await?;
             super::enable_recv_err(&socket, config.address);
+            // RFC 5452 §9.1: Connected UDP accepts replies only from the queried Upstream.
             socket.connect(config.address).await?;
             Ok::<_, io::Error>(socket)
         })

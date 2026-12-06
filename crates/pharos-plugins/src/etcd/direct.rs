@@ -70,6 +70,7 @@ impl Wire {
     }
 }
 
+// RFC 1034 §3.1: a trailing dot marks an absolute presentation name.
 /// miekg/dns `Fqdn`: `host` as it is, or with a final dot added in `buf`.
 fn fqdn_into<'s>(host: &'s str, buf: &'s mut String) -> &'s str {
     if msg::is_fqdn(host) {
@@ -124,6 +125,7 @@ pub(super) fn handles(qtype: Type, services: Option<&Services>) -> bool {
             .any(|service| wanted(service) && is_name(service))
     };
     match qtype {
+        // RFC 1034 §4.3.2: defer CNAME-host queries to the target-chasing path when QTYPE differs.
         Type::A | Type::AAAA | Type::TXT => within(services, MAX_PAIRWISE) && !chases(|_| true),
         Type::PTR => within(services, MAX_PAIRWISE),
         Type::CNAME => true,
@@ -207,6 +209,7 @@ fn addresses(
         // RFC 1035 §3.4.1 and RFC 3596 §2.2: address records hold the address in network order.
         match (service.host_type(), qtype) {
             (HostType::A(ip), Type::A) if fresh() => {
+                // RFC 8767 §4: RR TTLs are unsigned 32-bit seconds values.
                 builder.record(
                     Section::Answer,
                     owner,
@@ -374,6 +377,7 @@ fn mx(
         )?;
         count += 1;
     }
+    // RFC 1035 §3.3.9: Include available A addresses for MX exchanges in Additional.
     for (index, service) in services.iter().enumerate() {
         let Some((_, holder)) = mx_names(service) else {
             continue;
@@ -463,6 +467,7 @@ fn srv(
             Class::IN,
             service.ttl,
             |w| {
+                // RFC 2782 §The format of the SRV RR: Priority is an unsigned 16-bit integer.
                 w.write_bytes(&(service.priority as u16).to_be_bytes())?;
                 w.write_bytes(&weight.to_be_bytes())?;
                 w.write_bytes(&port.to_be_bytes())?;

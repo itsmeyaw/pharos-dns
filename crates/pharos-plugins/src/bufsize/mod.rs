@@ -34,7 +34,7 @@ impl Plugin for Bufsize {
             .opt()
             .is_some_and(|opt| opt.udp_payload_size() > self.size)
         {
-            // RFC 6891 §6.2.5: limit the advertised UDP payload without increasing it.
+            // RFC 6891 §6.2.3: Advertise no more UDP payload than this requestor can receive.
             cx.query = cx.query.with_udp_payload_limit(self.size);
             if cx.protocol == Protocol::Udp {
                 cx.max_response_size = cx.max_response_size.min(usize::from(self.size));

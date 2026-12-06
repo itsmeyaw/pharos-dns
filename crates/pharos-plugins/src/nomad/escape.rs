@@ -2,6 +2,7 @@
 
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
+// RFC 3986 §2.1: a percent-encoded octet is "%" plus two uppercase hex digits.
 fn percent(out: &mut String, byte: u8) {
     out.push('%');
     out.push(char::from(HEX[usize::from(byte >> 4)]));
@@ -9,10 +10,12 @@ fn percent(out: &mut String, byte: u8) {
 }
 
 // Go net/url url.go shouldEscape: letters, digits and `-_.~` are never escaped.
+// RFC 3986 §2.3: letters, digits and "-._~" are unreserved and never percent-encoded.
 fn unreserved(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')
 }
 
+// RFC 3986 §3.3: Keep the service value within one path segment.
 /// Go net/url `PathEscape`: escape `text` as one path segment.
 pub(super) fn path_segment(out: &mut String, text: &[u8]) {
     for &byte in text {
@@ -25,6 +28,7 @@ pub(super) fn path_segment(out: &mut String, text: &[u8]) {
     }
 }
 
+// RFC 3986 §3.4: Encode filter and namespace as query-component data.
 /// Go net/url `QueryEscape`: escape `text` as a query component.
 pub(super) fn query_component(out: &mut String, text: &[u8]) {
     for &byte in text {

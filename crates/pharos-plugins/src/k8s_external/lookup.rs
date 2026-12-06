@@ -93,6 +93,7 @@ pub(super) fn lookup(
     let Ok(namespace) = std::str::from_utf8(req.namespace) else {
         return Rcode::NXDOMAIN;
     };
+    // RFC 1034 §4.3.2: Return NXDOMAIN when the queried namespace or Service does not exist.
     if !index.namespace_exposed(namespace) {
         return Rcode::NXDOMAIN;
     }
@@ -129,6 +130,7 @@ fn endpoints<'a>(
     let mut code = Rcode::NXDOMAIN;
     for ep in slices {
         for addr in &ep.addresses {
+            // Kubernetes DNS spec 1.1.0 §2.1: Include ready endpoints; honor opt-in.
             if !addr.dns_eligible(tolerate_unready) {
                 continue;
             }
@@ -207,7 +209,7 @@ pub(super) fn endpoint_label<'a>(
     pod_names: bool,
     buf: &'a mut [u8; 64],
 ) -> &'a [u8] {
-    // Kubernetes DNS spec 1.1.0 §2.1: an explicit endpoint hostname takes precedence.
+    // KEP-752 §Proposal > EndpointSlice API: Use endpoint hostname as DNS identity when present.
     if !addr.hostname.is_empty() {
         return addr.hostname.as_bytes();
     }

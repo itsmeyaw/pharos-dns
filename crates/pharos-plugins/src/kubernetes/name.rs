@@ -28,6 +28,7 @@ pub(super) fn parse_multicluster<'a>(
         multicluster,
         ..Request::default()
     };
+    // Kubernetes DNS spec 1.1 §2.3.1: Service names put service, namespace, svc before zone.
     let Some((&kind, remaining)) = labels.split_last() else {
         return Some(request);
     };
@@ -40,6 +41,7 @@ pub(super) fn parse_multicluster<'a>(
     };
     request.kind = kind;
     request.namespace = namespace;
+    // Kubernetes DNS spec 1.1.0 §2.3.1: Service queries use <service>.<namespace>.svc.<zone>.
     let Some((&service, remaining)) = remaining.split_last() else {
         return Some(request);
     };
@@ -50,6 +52,7 @@ pub(super) fn parse_multicluster<'a>(
         [] => {}
         // Kubernetes DNS spec 1.1.0 §2.4.1: Headless endpoint names prepend the hostname.
         [endpoint] => request.endpoint = endpoint,
+        // Kubernetes DNS spec 1.1 §2.3.2: Parse SRV labels as port and protocol.
         [port, protocol] => {
             // KEP-1645 §Design Details > ClusterSet Service Behavior Expectations > DNS: host+ID.
             if multicluster && !port.starts_with(b"_") && !protocol.starts_with(b"_") {
@@ -61,6 +64,7 @@ pub(super) fn parse_multicluster<'a>(
                 request.protocol = protocol.strip_prefix(b"_").unwrap_or(protocol);
             }
         }
+        // KEP-1645 §2.4.1: Headless endpoint names prepend hostname and cluster ID.
         [endpoint, cluster_a, cluster_b]
             if multicluster
                 && !endpoint.starts_with(b"_")

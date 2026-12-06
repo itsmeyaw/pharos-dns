@@ -26,10 +26,12 @@ const WARM: usize = 10;
 const MEASURED: usize = 40;
 const TARGET: &str = "/v1/service/example?namespace=default";
 // Three registrations, one with an escaped tag: Go's encoding/json writes `&` as `\u0026`.
+// RFC 8259 §7: Encode the ampersand with a valid Unicode escape in the JSON string.
 const BODY: &str = r#"[{"Address":"1.2.3.4","Namespace":"default","Port":23202,"ServiceName":"example","Tags":["a\u0026b","c"]},{"Address":"1.2.3.5","Port":1},{"Address":"1:2:3::4","Port":2}]"#;
 
 // RFC 9112 §3: a blocking HTTP/1.1 server that allocates nothing once it is warm, so the
 // process-wide counter sees the client alone. It answers each request head with `wire`.
+// RFC 9112 §2.1: Read the request through the empty line ending its header section.
 fn serve(listener: TcpListener, wire: Vec<u8>) {
     let (mut stream, _) = listener.accept().unwrap();
     let mut buffer = [0_u8; 4096];
@@ -52,6 +54,7 @@ fn serve(listener: TcpListener, wire: Vec<u8>) {
 fn upstream() -> (SocketAddr, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
+    // RFC 9112 §6.3: Delimit the fixed JSON response body with its exact Content-Length.
     let wire = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{BODY}",
         BODY.len()
@@ -109,6 +112,7 @@ fn bare_hyper(address: SocketAddr) -> Counts {
     })
 }
 
+// RFC 1035 §4.1.2: Encode QNAME, QTYPE, and QCLASS in the query question.
 fn question(name: &str, qtype: Type) -> Vec<u8> {
     let name: Name = name.parse().unwrap();
     let mut wire = Vec::with_capacity(512);

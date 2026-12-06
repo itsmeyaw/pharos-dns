@@ -24,6 +24,7 @@ const SERVICES: &str = r#"[
  {"metadata":{"name":"svc-dual-stack","namespace":"testns"},"spec":{"clusterIPs":["10.0.0.3","10::3"],"ports":[{"name":"http","protocol":"TCP","port":80}]}},
  {"metadata":{"name":"svc-unnamed","namespace":"testns"},"spec":{"clusterIP":"10.0.0.4","ports":[{"protocol":"TCP","port":80}]}}
 ]"#;
+// KEP-752 §Proposal > EndpointSlice API: A slice has one address family; endpoints hold addresses.
 const ENDPOINTS: &str = r#"[
  {"metadata":{"name":"kubedns","namespace":"kube-system","labels":{"kubernetes.io/service-name":"kubedns"}},"addressType":"IPv4","ports":[{"name":"dns","protocol":"UDP","port":53}],"endpoints":[{"addresses":["172.0.0.100"]}]},
  {"metadata":{"name":"svc1-slice1","namespace":"testns","labels":{"kubernetes.io/service-name":"svc1"}},"addressType":"IPv4","ports":[{"name":"http","protocol":"TCP","port":80}],"endpoints":[{"addresses":["172.0.0.1"],"hostname":"ep1a"}]},
@@ -34,7 +35,9 @@ const ENDPOINTS: &str = r#"[
 ]"#;
 const PODS: &str = r#"[{"metadata":{"name":"foo","namespace":"podns","labels":{"app.kubernetes.io/name":"foo","bar":"baz"}},"status":{"podIPs":[{"ip":"10.240.0.1"}]}}]"#;
 const NAMESPACES: &str = r#"[{"metadata":{"name":"testns"}},{"metadata":{"name":"podns"}},{"metadata":{"name":"svcns"}},{"metadata":{"name":"kube-system"}},{"metadata":{"name":"unexposedns"}}]"#;
+// KEP-1645 §Proposal > ClusterSet Service Behavior Expectations > Service Types: ServiceImports.
 const IMPORTS: &str = r#"[{"apiVersion":"multicluster.x-k8s.io/v1alpha1","kind":"ServiceImport","metadata":{"name":"svc1","namespace":"testns"},"spec":{"type":"ClusterSetIP","ips":["10.0.0.1"],"ports":[{"name":"http","protocol":"TCP","port":80}]}},{"apiVersion":"multicluster.x-k8s.io/v1alpha1","kind":"ServiceImport","metadata":{"name":"hdls1","namespace":"testns"},"spec":{"type":"Headless"}}]"#;
+// KEP-1645 §Proposal > Terminology: A cluster ID may contain one or two DNS labels.
 const MC_ENDPOINTS: &str = r#"[{"metadata":{"name":"mc1","namespace":"testns","labels":{"multicluster.kubernetes.io/service-name":"hdls1","multicluster.kubernetes.io/source-cluster":"cluster1.cluster2"}},"addressType":"IPv4","ports":[{"name":"http","protocol":"TCP","port":80}],"endpoints":[{"addresses":["172.0.0.2"]}]}]"#;
 
 async fn api(
@@ -281,9 +284,11 @@ fn positive(id: &'static str, name: &'static str, kind: Type, data: &[&str]) -> 
         vec![],
     )
 }
+// RFC 2308 §§2.1-2.2: NXDOMAIN marks an absent name; NOERROR without answer is NODATA.
 fn negative(id: &'static str, name: &'static str, kind: Type, code: Rcode, zone: &str) -> Case {
     row(id, name, kind, code, vec![], vec![soa(zone)], vec![])
 }
+// RFC 2782 §The format of the SRV RR: SRV RDATA contains priority, weight, port, and target.
 fn srv(id: &'static str, name: &'static str, target: &str, weight: u16, ip: &str) -> Case {
     row(
         id,
@@ -301,8 +306,11 @@ fn srv(id: &'static str, name: &'static str, target: &str, weight: u16, ip: &str
     )
 }
 
+// RFC 1035 §3.2.1: Resource records contain owner name, type, class, TTL, and type-specific RDATA.
 fn record(record: Record<'_>, expected_serial: Option<u32>) -> String {
+    // RFC 1035 §3.2.4: IN denotes the Internet class.
     assert_eq!(record.class, Class::IN);
+    // RFC 3596 §2.1: An AAAA record stores one IPv6 address.
     let (kind, data) = match record.data().unwrap() {
         Rdata::A(ip) => ("A", ip.to_string()),
         Rdata::Aaaa(ip) => ("AAAA", ip.to_string()),
@@ -316,6 +324,7 @@ fn record(record: Record<'_>, expected_serial: Option<u32>) -> String {
             port,
             target,
         } => ("SRV", format!("{priority} {weight} {port} {target}")),
+        // RFC 1035 §3.3.13: SOA RDATA holds MNAME, RNAME, SERIAL, REFRESH, RETRY, EXPIRE, MINIMUM.
         Rdata::Soa {
             mname,
             rname,
@@ -551,6 +560,7 @@ async fn run_group_on_stack_with_fixtures(
     api_task.abort();
 }
 
+// KEP-1645 §Proposal > ClusterSet Service Behavior Expectations > DNS: imports get DNS names.
 #[tokio::test]
 async fn multicluster_ignore_empty_keeps_cluster_set_ip_records() {
     let zone = "clusterset.local.";
@@ -632,8 +642,10 @@ async fn handler_common_and_regular() {
     let dual = "svc-dual-stack.testns.svc.cluster.local.";
     let ext = "external.testns.svc.cluster.local.";
     let mut cases = vec![
+        // Kubernetes DNS spec 1.1.0 §2.3.1: A ClusterIP Service resolves to its A or AAAA record.
         positive("common 1", svc1, Type::A, &["10.0.0.1"]),
         positive("common 2", empty, Type::A, &["10.0.0.1"]),
+        // Kubernetes DNS spec 1.1.0 §2.3.2: Each named Service port has an SRV record.
         srv("common 3", svc1, svc1, 100, "10.0.0.1"),
         srv("common 4", empty, empty, 100, "10.0.0.1"),
         negative(
@@ -658,6 +670,7 @@ async fn handler_common_and_regular() {
             100,
             "10.0.0.1",
         ),
+        // Kubernetes DNS spec 1.1.0 §2.4.1: Headless A and AAAA answers list ready endpoints.
         positive(
             "common 8",
             head,
@@ -694,6 +707,7 @@ async fn handler_common_and_regular() {
         ),
         row(
             "common 14",
+            // Kubernetes DNS spec 1.1.0 §2.2: dns-version.<zone> returns the version as TXT.
             "dns-version.cluster.local.",
             Type::TXT,
             a,
@@ -746,6 +760,7 @@ async fn handler_common_and_regular() {
         negative("common 26", "testns.svc.cluster.local.", Type::NS, a, zone),
         negative("common 27", "foo.cluster.local.", Type::NS, nx, zone),
         negative("common 28", "foo.svc.cluster.local.", Type::NS, nx, zone),
+        // KEP-563 §Proposal > Services: A dual-stack Service may carry both IP families.
         positive("common 29", dual, Type::A, &["10.0.0.3"]),
         positive("common 30", dual, Type::AAAA, &["10::3"]),
         row(
@@ -773,6 +788,7 @@ async fn handler_common_and_regular() {
             zone,
         ),
     ];
+    // Kubernetes DNS spec 1.1.0 §2.4.2: Ready endpoint hostnames and named ports give SRV.
     let q = "_http._tcp.hdls1.testns.svc.cluster.local.";
     let targets = [
         ("172-0-0-2.hdls1.testns.svc.cluster.local.", "172.0.0.2"),
@@ -842,8 +858,10 @@ async fn handler_common_and_regular() {
             Type::A,
             &["172.0.0.4", "172.0.0.5"],
         ),
+        // Kubernetes DNS spec 1.1.0 §2.5, RFC 1034 §4.3.2: ExternalName answers CNAME, restarts.
         positive("regular 9", ext, Type::CNAME, &["ext.interwebs.test."]),
         row(
+            // RFC 6761 §6.2: Authoritative servers should return negative answers for .test names.
             "special-use external target returns negative with alias",
             ext,
             Type::A,
@@ -891,6 +909,7 @@ async fn tolerate_unready_annotation_covers_a_ptr_and_ns_queries() {
     let address_type = if local.is_ipv4() { "IPv4" } else { "IPv6" };
     let address_qtype = if local.is_ipv4() { Type::A } else { Type::AAAA };
     let address_rrtype = if local.is_ipv4() { "A" } else { "AAAA" };
+    // Kubernetes DNS spec 1.1.0 §2.1: Tolerate-unready annotation makes endpoint DNS-ready.
     let service = r#"{"metadata":{"name":"svc-unready","namespace":"testns","annotations":{"service.alpha.kubernetes.io/tolerate-unready-endpoints":"true"}},"spec":{"clusterIP":"None","ports":[{"name":"http","protocol":"TCP","port":80}]}}"#;
     let services = append_json_item(SERVICES, service);
     let slice = format!(
@@ -910,6 +929,7 @@ async fn tolerate_unready_annotation_covers_a_ptr_and_ns_queries() {
                 vec![],
             ),
             row(
+                // Kubernetes DNS spec 1.1.0 §2.4.3: A headless endpoint PTR names its hostname.
                 "unready PTR",
                 reverse,
                 Type::PTR,
@@ -944,7 +964,7 @@ async fn tolerate_unready_annotation_covers_a_ptr_and_ns_queries() {
     .await;
 }
 
-// RFC 1035 §3.3.1 and RFC 3596 §2.1: the local NS target needs an address RR.
+// RFC 1035 §3.3.11, RFC 3596 §3: NS processing adds A and AAAA records for its target.
 fn local_ip() -> IpAddr {
     let addresses: Vec<_> = nix::ifaddrs::getifaddrs()
         .unwrap()
@@ -997,6 +1017,7 @@ fn append_json_item(array: &str, item: &str) -> String {
 
 #[tokio::test]
 async fn handler_case_and_ignore_empty() {
+    // Kubernetes DNS spec 1.1.0 §2.1, RFC 1034 §3.1, RFC 4343 §3: lookups ignore ASCII case.
     let cases = vec![
         negative(
             "case 1",

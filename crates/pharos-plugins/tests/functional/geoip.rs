@@ -167,7 +167,7 @@ mod labels {
             assert!(
                 answered_by_view(&cambridge, "[::ffff:81.2.69.142]:1234", None, protocol).await
             );
-            // RFC 7871 §6: the subnet replaces the source address when `edns-subnet` is set.
+            // RFC 7871 §7.2.1: a server may use the ECS option address for a tailored response.
             assert!(
                 answered_by_view(&cambridge, "127.0.0.1:1234", Some("81.2.69.142"), protocol).await
             );
@@ -180,6 +180,7 @@ mod labels {
         }
     }
 
+    // RFC 7871 §7.2.1: a server without ECS support ought to ignore an incoming ECS option.
     #[tokio::test]
     async fn subnet_is_ignored_without_edns_subnet() {
         let city = fixture("GeoLite2-City.mmdb");

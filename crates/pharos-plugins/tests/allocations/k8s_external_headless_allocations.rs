@@ -122,6 +122,7 @@ async fn scenario() {
             );
         // RFC 2782 §The format of the SRV RR: SRV carries priority, weight, port, and target.
         } else {
+            // Kubernetes DNS spec 1.1.0 §2.4.2: Each ready endpoint and port yields an SRV record.
             let mut records = HashSet::new();
             for rr in msg.answers() {
                 let Rdata::Srv {

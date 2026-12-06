@@ -68,6 +68,7 @@ impl Impersonated {
             .await
             .map_err(|error| error.within("impersonation source credentials"))?;
         // Google IAM Credentials API v1 generateAccessToken: body {delegates, lifetime, scope}.
+        // RFC 8259 §10: The IAM request body is serialized as JSON.
         let mut body = json!({
             "lifetime": format!("{}s", self.lifetime_seconds),
             "scope": self.scopes,
@@ -81,6 +82,7 @@ impl Impersonated {
         let response = send(http, request)
             .await
             .map_err(|error| error.within("impersonation request"))?;
+        // RFC 8259 §9: The IAM response body is parsed as JSON.
         let generated: GeneratedToken = serde_json::from_slice(&response.body)
             .map_err(|error| json_error(&error).within("impersonation response"))?;
         let token = generated
@@ -145,6 +147,7 @@ fn unix_seconds(text: &str) -> Option<i64> {
         }
         rest = &fraction[digits..];
     }
+    // RFC 3339 §4.2: A numeric offset is local time minus UTC; subtract it to get UTC.
     let offset = match rest {
         "Z" | "z" => 0,
         _ => {

@@ -65,6 +65,7 @@ impl Zone {
             let apex = NameRef::parse(zone.apex.as_wire(), 0).map_err(|_| Error::InvalidQuery)?;
             // RFC 8945 §5.3: reserve room for Listener-applied TSIG on each Message.
             // RFC 5936 §2.2.1: AXFR sets QR and AA and echoes ID and RD.
+            // RFC 5936 §2.2.4: Keep the AXFR Authority section empty.
             let mut builder = MessageBuilder::new(
                 response,
                 64500,
@@ -92,10 +93,13 @@ impl Zone {
                     match phase {
                         0 => {
                             // RFC 1995 §4: full-zone IXFR starts and ends with the SOA.
+                            // RFC 2181 §5.5: Duplicate the SOA only where transfer requires it.
                             phase = if only_soa { 4 } else { 1 };
                             break Some(&zone.records[soa]);
                         }
+                        // RFC 2136 §7.18: Include occluded parent-zone names in zone transfers.
                         // RFC 5936 §3.5: AXFR includes occluded names in the Zone snapshot.
+                        // RFC 5936 §3.1: Transfer every RR in this Zone snapshot.
                         1 | 2 => {
                             let rr = zone.records.get(index);
                             index += 1;
@@ -108,6 +112,7 @@ impl Zone {
                                                     covered == Type::NS.0.to_be_bytes()
                                                         || covered == Type::SOA.0.to_be_bytes()
                                                 }));
+                                    // RFC 5936 §3.3: AXFR includes glue registered with the Zone.
                                     if rr.rtype != Type::SOA && (phase == 1) == apex_record {
                                         break Some(rr);
                                     }
@@ -118,8 +123,10 @@ impl Zone {
                                 }
                             }
                         }
+                        // RFC 9103 §7.9.1: Final AXoT response repeats the first SOA.
                         3 => {
                             phase = 4;
+                            // RFC 2181 §5.5: Keep both transfer-boundary SOAs at the same TTL.
                             break Some(&zone.records[soa]);
                         }
                         _ => break None,
@@ -139,6 +146,7 @@ impl Zone {
                 let owner =
                     NameRef::parse(rr.owner.as_wire(), 0).map_err(|_| Error::InvalidQuery)?;
                 // RFC 5936 §3.4: AXFR RDATA names are emitted without added compression.
+                // RFC 5936 §2.2.4: Leave the Authority section empty in AXFR responses.
                 if !builder
                     .record(
                         Section::Answer,
@@ -154,6 +162,7 @@ impl Zone {
                 }
                 size += estimate;
             }
+            // RFC 5936 §2.2.1: Header counts match the Questions and RRs in each Message section.
             let _ = builder.finish();
             Ok(true)
         }))

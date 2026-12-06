@@ -52,6 +52,7 @@ pub(super) fn parse(cursor: &mut Cursor<'_>) -> Result<Settings, Error> {
             }
             "filter" => settings.filter = one(cursor, args, "exactly one filter is required")?,
             "token" => settings.token = Some(one(cursor, args, "exactly one token is required")?),
+            // RFC 2181 §8: TTL values are unsigned, from zero through 2^31 - 1.
             "ttl" => {
                 let value = one(cursor, args, "exactly one ttl value is required")?;
                 // CoreDNS v1.15.0 plugin/nomad/setup.go parse: `strconv.Atoi`, then a range check.

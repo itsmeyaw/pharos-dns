@@ -27,6 +27,7 @@ impl Chaos {
         }
         let default_version = format!("Pharos-{}", env!("CARGO_PKG_VERSION"));
         let version = args.first().unwrap_or(&default_version).as_bytes();
+        // RFC 1035 §3.3: A character-string holds at most 255 octets after its length.
         let version = if args.len() <= 1 {
             &version[..version.len().min(255)]
         } else {
@@ -42,6 +43,7 @@ impl Chaos {
         let mut authors = authors
             .into_iter()
             .map(|a| {
+                // RFC 1035 §3.3: A character-string holds at most 255 octets after its length.
                 let mut a = a.into_bytes();
                 a.truncate(255);
                 a
@@ -104,11 +106,12 @@ impl Plugin for Chaos {
                     return Err(Error::ResponseBufferTooSmall);
                 }
             }
-            // RFC 1035 §4.1.1 and RFC 4035 §3.2.1: mark a Response and copy opcode, RD and CD.
+            // RFC 1035 §4.1.1 and RFC 4035 §3.2.2: mark a Response and copy opcode, RD and CD.
             let mut flags = 0x8000 | (cx.query.flags() & 0x7800);
             if cx.query.opcode() == Opcode::QUERY {
                 flags |= cx.query.flags() & 0x0110;
             }
+            // RFC 1035 §4.1.1: Copy the Query ID into the Response.
             let mut builder = MessageBuilder::new(cx.response, max, cx.query.id(), flags)
                 .map_err(Error::Build)?;
             builder
@@ -134,8 +137,10 @@ impl Plugin for Chaos {
                 let mut rdata = [0u8; 256];
                 rdata[0] = len;
                 rdata[1..1 + value.len()].copy_from_slice(value);
+                // RFC 1035 §4.2.1: Truncate UDP responses over 512 octets and set TC.
                 if !builder
                     // RFC 1035 §3.2.4: CH identifies the CHAOS DNS class.
+                    // RFC 1035 §3.2.1: A zero TTL limits this TXT RR to the current transaction.
                     .record(
                         Section::Answer,
                         question.name,

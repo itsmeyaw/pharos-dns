@@ -68,6 +68,7 @@ pub(super) struct Item {
     wire: Box<[u8]>,
     ttl_offsets: Box<[u32]>,
     ttl: u32,
+    // RFC 1035 §6.1.3: Track cached TTL age from an absolute monotonic insertion time.
     stored: Instant,
     hits: i64,
     last_hit: Option<Instant>,
@@ -268,9 +269,11 @@ impl Store {
             return None;
         }
         // RFC 8020 §2: Cached denials expire at their TTL.
+        // RFC 1034 §5.3.2: Track TTL age when reusing cached records.
         let now = Instant::now();
         let elapsed = now.duration_since(item.stored).as_secs();
         // RFC 8767 §5: limit serving expired data to the configured maximum stale interval.
+        // RFC 8767 §4: Treat cached data as expired when its TTL elapses.
         let stale = elapsed >= u64::from(item.ttl);
         // RFC 9520 §3.2 caps failure caching at 5 minutes; do not extend it by serving stale.
         if stale && item.failure {
@@ -291,6 +294,7 @@ impl Store {
         // RFC 8767 §4: Set the response TTL for served stale records.
         output.clear();
         // RFC 5155 §9.1: Retain complete NSEC3 proof sets in cached responses.
+        // RFC 1035 §3.6: Preserve all MX records in a cached response.
         output.extend_from_slice(&item.wire);
         // RFC 1035 §4.1.1: Copy the query ID into the response.
         output[..2].copy_from_slice(&query.id().to_be_bytes());
@@ -302,6 +306,7 @@ impl Store {
             flags &= !0x20;
         }
         output[2..4].copy_from_slice(&flags.to_be_bytes());
+        // RFC 1035 §2.3.3: Preserve the current Query's domain-name case in cache-hit responses.
         let mut position = 12;
         for label in question.name.labels() {
             position += 1;
@@ -319,12 +324,14 @@ impl Store {
                 output[offset + 2],
                 output[offset + 3],
             ]);
+            // RFC 2308 §5: Age negative TTLs to expiry; RFC 8767 §4: stale TTL stays positive.
             let ttl = if stale {
                 // RFC 8767 §4: Stale records always carry a positive TTL.
                 config.stale_ttl.as_secs().max(1) as u32
             } else if config.keepttl && !item.negative {
                 record_ttl
             } else {
+                // RFC 1035 §3.2.1: Decrement cached RR TTLs by time already spent in cache.
                 // RFC 2308 §6: Age each cached RRset TTL by cache time.
                 record_ttl.saturating_sub(elapsed as u32)
             };
@@ -419,6 +426,7 @@ impl Item {
     }
 
     // RFC 2181 §5.4.1: Preserve sections so additional data cannot become an answer.
+    // RFC 4035 §4.5: Store a cacheable response as one entry with its DNSSEC records.
     pub(super) fn new(response: &Message<'_>, ttl: u32) -> Option<Self> {
         if response.question_count() != 1 {
             return None;
@@ -443,6 +451,7 @@ impl Item {
             .last()
             .or_else(|| response.answers().last())
             .map_or(12 + raw_len + 4, |rr| rr.rdata_offset + rr.rdata.len());
+        // RFC 6891 §§6.1.1, 6.2.1, 6.2.3: Never cache OPT pseudo-RRs or their payload size.
         // RFC 2181 §5.4.1: Cache only Answer and Authority data, never untrusted Additional data.
         let ttl_offsets: Box<[u32]> = response
             .answers()
@@ -451,6 +460,7 @@ impl Item {
             .collect::<Option<Vec<_>>>()?
             .into_boxed_slice();
         // RFC 2181 §5.4.1: Drop Additional records by ending cached wire after Authority.
+        // RFC 2308 §5: Store the SOA from a negative response's Authority section.
         let mut wire = response.as_wire()[..end].to_vec();
         wire[10..12].copy_from_slice(&0_u16.to_be_bytes());
         Some(Self {

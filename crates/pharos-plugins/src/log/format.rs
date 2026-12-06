@@ -136,6 +136,7 @@ impl Format {
                         let _ = write!(output, "{}", question.qtype);
                     }
                 }
+                // RFC 1035 §4.1.2: Log the first question's QCLASS.
                 Part::Class => {
                     if let Some(question) = cx.query.questions().next() {
                         let _ = write!(output, "{}", question.qclass);
@@ -163,6 +164,7 @@ impl Format {
                         let _ = write!(output, "{}", addr.ip());
                     }
                     SocketAddr::V6(addr) => {
+                        // RFC 5952 §6: Bracket the IPv6 address so the port stays unambiguous.
                         let _ = write!(output, "[{}", addr.ip());
                         if addr.scope_id() != 0 {
                             let _ = write!(output, "%{}", addr.scope_id());
@@ -190,9 +192,11 @@ impl Format {
                 Part::Id => {
                     let _ = write!(output, "{}", cx.query.id());
                 }
+                // RFC 1035 §4.1.1: Log the DNS message OPCODE.
                 Part::Opcode => {
                     let _ = write!(output, "{}", cx.query.opcode().0);
                 }
+                // RFC 6891 §6.1.4: Report whether the query OPT sets the DO bit.
                 Part::Do => {
                     let _ = write!(
                         output,
@@ -263,6 +267,7 @@ fn response(cx: &Context<'_, '_>, outcome: &Outcome) -> Response {
             } else {
                 0
             };
+        // RFC 6891 §6.1.2: Count the fixed 11-octet OPT RR in the synthesized log response.
         let size = 12
             + cx.query
                 .questions()
@@ -296,6 +301,7 @@ fn response(cx: &Context<'_, '_>, outcome: &Outcome) -> Response {
     }
 }
 
+// RFC 4035 §§3.2.2 and 3.2.3: Label the CD and AD bits in DNS responses.
 fn append_flags(output: &mut String, flags: u16) {
     let mut separator = "";
     for (mask, label) in [

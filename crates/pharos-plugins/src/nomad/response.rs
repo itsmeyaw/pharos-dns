@@ -78,6 +78,7 @@ pub(super) fn build(
         if qtype == Type::A {
             // RFC 1035 §3.4.1: A RDATA is a 32-bit address.
             if let Some(address) = v4 {
+                // RFC 1035 §3.2.1: Each resource record carries its TTL in the 32-bit TTL field.
                 builder.record(
                     Section::Answer,
                     question.name,
@@ -103,7 +104,7 @@ pub(super) fn build(
                 _ => Ok(true),
             }
         } else {
-            // RFC 2782 §2: SRV RDATA is priority, weight, port and target; the target is not compressed.
+            // RFC 2782 §The format of the SRV RR: RDATA ends in an uncompressed target name.
             builder.record_with(
                 Section::Answer,
                 question.name,
@@ -124,7 +125,7 @@ pub(super) fn build(
         soa(&mut builder, reply, owner)?;
     }
     if qtype == Type::SRV {
-        // RFC 2782 §3: the Additional section carries the address of each target.
+        // RFC 2782 §The format of the SRV RR: Add available target address records to Additional.
         for registration in served {
             let Some(address) = registration.address else {
                 continue;

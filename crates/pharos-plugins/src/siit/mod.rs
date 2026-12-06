@@ -20,6 +20,7 @@ use pharos_server::{Context, Error as ServerError, Next, Outcome, Plugin, Protoc
 pub struct Siit {
     prefix: [u8; 16],
     prefix_len: u8,
+    // RFC 7757 §3.1: The EAMT lists explicit IPv6-to-IPv4 address mappings.
     eam: Vec<(Ipv6Addr, Ipv4Addr)>,
     metrics: Vec<(SocketAddr, Arc<AtomicU64>)>,
 }
@@ -108,13 +109,13 @@ impl Siit {
         if let Some((_, v4)) = self.eam.iter().find(|(v6, _)| *v6 == ip) {
             return Some(v4.octets());
         }
-        // RFC 6052 §3.3: Match IPv4-translatable addresses against the configured prefix.
+        // RFC 6052 §2.2: Match the configured prefix before extracting the IPv4 address.
         let prefix_len = usize::from(self.prefix_len / 8);
         // RFC 6052 §2.2: the reserved u octet must be zero.
         if addr[..prefix_len] != self.prefix[..prefix_len] || addr[8] != 0 {
             return None;
         }
-        // RFC 6052 §2.2: Ignore suffix bits when extracting the embedded IPv4 address.
+        // RFC 6052 §2.3: Extract 32 IPv4 bits after prefix; skip u for prefixes under /96.
         let mut v4 = [0; 4];
         let mut index = prefix_len;
         for byte in &mut v4 {

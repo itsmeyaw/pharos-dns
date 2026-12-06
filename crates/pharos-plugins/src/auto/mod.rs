@@ -100,6 +100,7 @@ impl Auto {
                     .await
                     .map_err(std::io::Error::other)?;
                 shared.start_watchers(interval);
+                // RFC 1996 §4.1: Send NOTIFY for each authority Zone at startup.
                 #[cfg(feature = "plugin-transfer")]
                 notify_all(&shared).await;
                 if !interval.is_zero() {
@@ -130,7 +131,7 @@ impl Auto {
                             if *shutdown.borrow() {
                                 break;
                             }
-                            // RFC 1996 §4.1: Newly loaded zones notify their Secondary Servers.
+                            // RFC 1996 §3.1: Notify Secondary Servers when new Zone data loads.
                             scan.start_watchers(interval);
                             #[cfg(feature = "plugin-transfer")]
                             notify_zones(&scan, &added).await;
@@ -287,6 +288,7 @@ impl Shared {
                         _ = shutdown.changed() => break,
                     }
                     let worker = Arc::clone(&entry);
+                    // RFC 1035 §6.1.1: Parse replacement Zones away from query-serving tasks.
                     let changed = tokio::task::spawn_blocking(move || worker.reload())
                         .await
                         .unwrap_or(false);

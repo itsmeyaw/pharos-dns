@@ -56,6 +56,7 @@ fn query(name: &str, kind: Type) -> Vec<u8> {
         .record(
             Section::Additional,
             NameRef::parse(&[0], 0).unwrap(),
+            // RFC 6891 §6.1.3: Use version 0, the lowest EDNS version implemented here.
             Type::OPT,
             // RFC 6891 §6.2.5: Advertise a 4096-octet UDP payload size.
             Class(4096),

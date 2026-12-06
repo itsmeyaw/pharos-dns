@@ -85,6 +85,7 @@ struct Scratch {
 impl Scratch {
     fn new() -> Self {
         Self {
+            // RFC 5625 §4.4.3: Hold Responses up to 65,535 octets, over the 4,096 minimum.
             bytes: vec![0; 65535],
             order: Vec::new(),
             query: Vec::new(),
@@ -241,13 +242,16 @@ impl Forward {
                             }
                         };
                         // RFC 6125 §6.4.1: verify the name the Corefile gives, else the Upstream's IP address.
+                        // RFC 7858 §3.2: Use the DoT server name for TLS server authentication.
                         let name = server_name
                             .or_else(|| config.tls_servername.clone())
                             .unwrap_or_else(|| address.ip().to_string());
+                        // RFC 9525 §7.3: an internationalized name here must use A-labels.
                         let server_name = ServerName::try_from(name.clone())
                             .map_err(|_| cursor.error(format!("invalid TLS server name {name}")))?;
                         (
                             address,
+                            // RFC 6125 §6.6.1: the TLS verifier takes this name as identity.
                             Some((
                                 proxy::Tls {
                                     config: client,
@@ -267,7 +271,7 @@ impl Forward {
                 };
                 let mut proxy = Proxy::new(address);
                 match tls {
-                    // RFC 9250 §4.1.1: a `quic://` Upstream speaks DoQ.
+                    // RFC 9250 §4.1: a quic:// Upstream negotiates DoQ.
                     Some((tls, true)) => proxy.set_quic(tls),
                     Some((tls, false)) if https => {
                         // RFC 8484 §4.1: `doh_method` picks GET or POST for Queries.
@@ -350,6 +354,7 @@ impl Forward {
         }
     }
 
+    // RFC 6303 §3: allow_special lets matching reverse-zone queries reach the configured upstream.
     pub(crate) fn allows_special(&self, name: NameRef<'_>) -> bool {
         // RFC 6761 §§6.1–6.2: permit special-name forwarding only inside opted-in, non-excluded stanzas.
         self.stanzas.iter().any(|stanza| {
@@ -422,8 +427,11 @@ impl Plugin for Forward {
                 fallback: fallback_buffer,
                 upstream_attempts,
             } = buffer.parts();
+            // RFC 6672 §3.2: Preserve RD so the configured upstream recurses only when requested.
             // RFC 1034 §4.3.1: Forward RD unchanged so recursion occurs only on request.
+            // RFC 6891 §6.2.6: Preserve the OPT CLASS when forwarding the Query upstream.
             let original_query = cx.query.as_wire();
+            // RFC 5625 §4.4.2: Do not refuse to proxy a Query containing an EDNS OPT record.
             let query_wire = if cx.query.wire_changed() {
                 if cx.query.flags() != u16::from_be_bytes([original_query[2], original_query[3]])
                     && !cx.query.can_change_flags_in_wire()
@@ -479,6 +487,7 @@ impl Plugin for Forward {
             #[cfg(feature = "plugin-dnstap")]
             let tapped_at = (!self.taps.is_empty()).then(std::time::SystemTime::now);
             // RFC 1035 §4.2.1: Retry lost UDP queries after timeout, trying other servers first.
+            // RFC 1034 §5.2.3: Bound upstream resolution so failures do not block forever.
             let deadline = Instant::now() + Duration::from_secs(5);
             let attempt_limit = primary_attempt_limit(
                 stanza.max_connect_attempts,
@@ -500,12 +509,13 @@ impl Plugin for Forward {
             let mut fails = 0;
             let mut failovers = 0;
             let mut try_next = false;
-            // RFC 7766 §5: Forward DNS queries using the selected UDP or TCP transport.
+            // RFC 7766 §6.2.1.1: Send a Query on arrival, whether TCP or UDP is selected.
             let protocol = if cx.protocol == Protocol::Tcp {
                 proxy::Transport::Tcp
             } else {
                 proxy::Transport::Udp
             };
+            // RFC 6672 §3.4.1: Send Queries until a configured upstream returns a Response.
             'upstream_loop: while Instant::now() < deadline
                 && order
                     .iter()
@@ -552,12 +562,14 @@ impl Plugin for Forward {
                         continue 'upstream_loop;
                     }
                     upstream_attempts[upstream_index] += 1;
+                    // RFC 7766 §6.2.1.1: Do not delay Queries by whether transport is TCP or UDP.
                     let result = timeout_at(
                         deadline,
                         proxy.exchange(query_wire, wire, protocol, options),
                     )
                     .await;
                     // RFC 7766 §6.2.4: Retry unanswered queries after a connection closes.
+                    // RFC 7858 §3.4: Retry or reestablish DoT after an upstream connection closes.
                     if matches!(result, Ok(Err(proxy::Error::CachedClosed))) {
                         continue;
                     }
@@ -578,6 +590,7 @@ impl Plugin for Forward {
                 }
                 let mut exchange = match result {
                     Ok(Ok(exchange)) => exchange,
+                    // RFC 6672 §3.4.1: Discard a mismatched response; try another upstream if any.
                     Ok(Err(proxy::Error::Mismatch(_len))) => {
                         #[cfg(feature = "plugin-debug")]
                         if pharos_server::logging::debug_enabled()
@@ -690,11 +703,13 @@ impl Plugin for Forward {
                     return Outcome::Response;
                 }
                 let answer = &wire[..exchange.len];
-                // RFC 7871 §7.3: Preserve valid ECS response scope, including scope longer than source.
+                // RFC 7871 §7.2.2: Preserve valid ECS response scope, even longer than source.
                 cx.response.clear();
                 // RFC 5625 §4.3: return Responses without filtering RRs by TYPE or CLASS.
+                // RFC 5625 §4.4: Preserve an upstream TC bit when relaying the Response.
                 cx.response.extend_from_slice(answer);
                 // RFC 8945 §§4.3, 5.3.1: Rewriting the Response invalidates its TSIG MAC.
+                // RFC 2535 §6.1: Clear AD from forwarded responses without transaction security.
                 if !preserve_tsig_response {
                     // RFC 4035 §4.6: Ignore AD from an upstream without a secure channel.
                     cx.response[3] &= !0x20;
@@ -704,6 +719,7 @@ impl Plugin for Forward {
                 return Outcome::Response;
             }
             // RFC 1034 §5.2.3: Temporary resolution failures return SERVFAIL.
+            // RFC 5625 §6.3: SERVFAIL when no Upstream gives a usable Response, no Next.
             if !try_next {
                 return Outcome::Unanswered(Rcode::SERVFAIL);
             }

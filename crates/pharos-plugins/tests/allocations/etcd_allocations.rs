@@ -17,6 +17,7 @@ use etcd_stub::EtcdStub;
 static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 const MEASURED: usize = 100;
 
+// RFC 1035 §4.1.2: QNAME, QTYPE, and QCLASS form the Question section.
 fn query(name: &str, qtype: Type) -> Vec<u8> {
     let name: Name = name.parse().unwrap();
     let mut wire = Vec::with_capacity(512);
@@ -88,6 +89,7 @@ async fn per_query(name: &str, qtype: Type, answers: u16) -> (usize, usize) {
     }
     let after = GLOBAL.stats();
     assert_eq!(stub.calls("Range"), range, "a hit read etcd");
+    // RFC 1035 §4.1.1: ANCOUNT gives the number of Answer records.
     assert_eq!(Message::parse(&response).unwrap().answer_count(), answers);
     (
         after.allocations - before.allocations,

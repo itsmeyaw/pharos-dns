@@ -18,6 +18,7 @@ use client::{Client, Options};
 use ready::Health;
 use response::Reply;
 
+// RFC 2181 §8: The default TTL stays within the permitted 31-bit range.
 /// CoreDNS v1.15.0 plugin/nomad/nomad.go `defaultTTL`: seconds a Response record lives unless `ttl` says otherwise.
 const DEFAULT_TTL: u32 = 30;
 const DEFAULT_ADDRESS: &str = "http://127.0.0.1:4646";
@@ -146,6 +147,7 @@ impl Nomad {
             at += 1 + usize::from(wire[at]);
         }
         starts[count] = at;
+        // RFC 1034 §3.1: A subdomain name ends with the containing domain name.
         // CoreDNS dnsutil.TrimZone: a name no longer than the zone is out of it; here the zone must also be the name's suffix.
         let base = count
             .checked_sub(self.zone_labels)

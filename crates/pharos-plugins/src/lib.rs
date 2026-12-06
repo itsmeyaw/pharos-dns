@@ -228,6 +228,7 @@ impl SpecialUse {
 }
 
 // RFC 6761 §§6.1–6.4 and RFC 6303 §4: classify reserved suffixes by wire labels without allocating.
+// RFC 6761 §6.5: Treat example names as ordinary DNS names.
 #[cfg(pharos_special_use)]
 pub(crate) fn special_use(name: NameRef<'_>) -> Option<SpecialUse> {
     // RFC 6303 §4: avoid reverse-zone storage for names outside `.arpa`.
@@ -236,12 +237,14 @@ pub(crate) fn special_use(name: NameRef<'_>) -> Option<SpecialUse> {
         last = Some(label);
     }
     let last = last?;
+    // RFC 4343 §3: DNS name lookup compares ASCII letters without case sensitivity.
     if last.eq_ignore_ascii_case(b"test") {
         return Some(SpecialUse::Test);
     }
     if last.eq_ignore_ascii_case(b"invalid") {
         return Some(SpecialUse::Invalid);
     }
+    // RFC 6761 §6.5: example domains are not specially classified and use normal DNS handling.
     if !last.eq_ignore_ascii_case(b"arpa") {
         return None;
     }
@@ -278,6 +281,7 @@ pub(crate) fn special_use(name: NameRef<'_>) -> Option<SpecialUse> {
                 });
             }
         }
+        // RFC 6303 §4.1: RFC 1918 reverse zones 16.172 through 31.172.in-addr.arpa.
         for first in [
             b"16".as_slice(),
             b"17",
@@ -303,12 +307,14 @@ pub(crate) fn special_use(name: NameRef<'_>) -> Option<SpecialUse> {
     }
 
     if ip6 {
+        // RFC 6303 §4.3: IPv6 unspecified (::) and loopback (::1) 32-nibble ip6.arpa zones.
         if has_ipv6_zone_suffix(&labels, count, b"0") {
             return Some(SpecialUse::Reverse { zone_labels: 34 });
         }
         if has_ipv6_zone_suffix(&labels, count, b"1") {
             return Some(SpecialUse::Reverse { zone_labels: 34 });
         }
+        // RFC 6303 §§4.4–4.6: d.f, 8/9/a/b.e.f link-local and 8.b.d.0.1.0.0.2 ip6.arpa zones.
         for zone in [
             &[b"d".as_slice(), b"f", b"ip6", b"arpa"][..],
             &[b"8", b"e", b"f", b"ip6", b"arpa"],
@@ -352,6 +358,7 @@ fn has_suffix(labels: &[&[u8]; 34], count: usize, suffix: &[&[u8]]) -> bool {
 }
 
 #[cfg(any(
+    // RFC 1034 §3.1: A domain contains itself and every name ending in its label suffix.
     feature = "plugin-cache",
     feature = "plugin-forward",
     feature = "plugin-grpc",
@@ -408,6 +415,7 @@ pub(crate) fn response_builder<'a>(
     max_response_size: usize,
     flags: u16,
 ) -> Result<pharos_proto::MessageBuilder<'a>, pharos_server::Error> {
+    // RFC 6891 §6.2.5: Treat advertised UDP payload sizes below 512 octets as 512.
     let max = max_response_size.max(512);
     if response.capacity() < max {
         if protocol == pharos_server::Protocol::Tcp {
@@ -433,6 +441,7 @@ pub(crate) fn special_nxdomain(
         return pharos_server::Outcome::Drop;
     };
     // RFC 6761 §§6.1, 6.2 and 6.4: answer reserved names locally; RFC 2308 §3: attach an SOA.
+    // RFC 1035 §4.1.1: Set the response RCODE and preserve the applicable query header bits.
     let mut flags = 0x8003 | (query.flags() & 0x7800);
     // RFC 6303 §3 and RFC 1034 §4.3.2: reverse empty-zone negatives are authoritative.
     if matches!(special, SpecialUse::Reverse { .. }) {
@@ -885,12 +894,13 @@ pub fn servers_with_registry(
             for address in &addresses {
                 let socket = if address.is_empty() {
                     SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port)
-                // RFC 4007 §11.2: Map a textual zone identifier to a local socket scope ID.
+                // RFC 9844 §5: Accept a scoped IPv6 address and map its zone identifier locally.
                 } else if let Some((ip, interface)) = address.split_once('%') {
                     let ip: Ipv6Addr = ip.parse().map_err(|_| {
                         io::Error::new(io::ErrorKind::InvalidInput, "invalid Listener address")
                     })?;
                     // POSIX.1-2024 if_nametoindex: map an interface name to its index.
+                    // RFC 9844 §5: A zone identifier that names no interface is a setup error.
                     let scope = nix::net::if_::if_nametoindex(interface)
                         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
                     SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope))
@@ -898,6 +908,7 @@ pub fn servers_with_registry(
                     let ip: IpAddr = address.parse().map_err(|_| {
                         io::Error::new(io::ErrorKind::InvalidInput, "invalid Listener address")
                     })?;
+                    // RFC 4291 §2.5.5.2: Canonicalize IPv4-mapped IPv6 listener addresses to IPv4.
                     let ip = match ip {
                         IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
                         ip => ip,
@@ -999,6 +1010,7 @@ pub fn servers_with_registry(
         let allow_non_in = chain.chaos.is_some();
         #[cfg(not(feature = "plugin-chaos"))]
         let allow_non_in = false;
+        // RFC 5625 §4.3: Accept every QCLASS where forward serves, so non-IN Queries are proxied.
         #[cfg(feature = "plugin-forward")]
         let allow_non_in = allow_non_in || chain.forward.is_some();
         #[cfg(feature = "plugin-cache")]
@@ -1170,8 +1182,9 @@ pub fn servers_with_registry(
             |(key, (router, workers, tcp_options, allow_non_in, tls, quic))| {
                 let mut server = Server::with_registry(router, key, metrics.clone());
                 server.tcp_options = tcp_options;
-                // RFC 7301 §3.1: an HTTPS Listener offers h2 and http/1.1 through ALPN, a gRPC Listener only h2.
+                // RFC 9113 §3.2: Negotiate HTTP/2 over TLS with ALPN.
                 server.tls = tls.map(|(tls, _)| match key.transport {
+                    // RFC 9113 §3.1: the ALPN identifier "h2" selects HTTP/2 over TLS.
                     Transport::Https => tls.with_alpn(pharos_server::doh::ALPN),
                     Transport::Grpc => tls.with_alpn(pharos_server::grpc::ALPN),
                     // RFC 9114 §3.1: HTTP/3 over QUIC is selected by ALPN "h3".
@@ -1230,7 +1243,9 @@ pub fn servers_with_registry(
                 }
                 let server =
                     pharos_server::http::Listener::bind_with_methods(&address, |method, path| {
+                        // RFC 9110 §9.1: A method other than GET is not allowed on /health.
                         if method != "GET" {
+                            // RFC 9110 §15.5.6: Reject other methods with 405.
                             return (path == "/health").then(|| {
                                 (
                                     405,
@@ -1240,8 +1255,10 @@ pub fn servers_with_registry(
                             });
                         }
                         // RFC 9110 §9.3.1: GET /health returns the health representation.
+                        // RFC 9110 §17.3: The path is matched to a fixed string, not a file name.
                         Some(if path == "/health" {
                             // RFC 9110 §5.6.3: Media-type parameter OWS uses one SP.
+                            // RFC 9110 §15.3.1: A 200 status means the health request succeeded.
                             (200, "text/plain; charset=utf-8", "OK".into())
                         } else {
                             // RFC 9110 §15.5.5: Unknown health paths have no representation.
@@ -1349,6 +1366,7 @@ pub fn servers_with_registry(
                         if path != "/ready" {
                             return None;
                         }
+                        // RFC 9110 §9.1: A method other than GET is not allowed on /ready.
                         if method != "GET" {
                             return Some((
                                 405,
@@ -1405,6 +1423,7 @@ pub fn servers_with_registry(
                         if path != "/metrics" {
                             return None;
                         }
+                        // RFC 9110 §9.1: A method other than GET is not allowed on /metrics.
                         if method != "GET" {
                             return Some((
                                 405,

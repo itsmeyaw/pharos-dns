@@ -41,6 +41,7 @@ impl Config {
 
 // RFC 3007 §3.1.1: Dynamic UPDATE must not create, modify, or delete NXT records.
 // RFC 7208 §14.1: SPF rejection is UPDATE-only; seed Zones may retain legacy type 99.
+// RFC 3007 §5: Dynamic UPDATE refuses KEY records, or a principal could masquerade as the owner.
 pub(super) fn unsupported(kind: Type) -> bool {
     matches!(
         kind,
@@ -177,7 +178,7 @@ fn fully_qualified(value: &str) -> String {
 
 fn policy_type(raw: &str) -> Option<Type> {
     let uppercase = raw.to_ascii_uppercase();
-    // RFC 3597 §3: `TYPEnnn` explicitly requests opaque RDATA handling.
+    // RFC 3597 §5: Accept TYPE followed by a decimal RR code as opaque-type policy notation.
     let opaque_type = uppercase.starts_with("TYPE");
     let kind = Type::from_mnemonic(raw).or_else(|| {
         uppercase

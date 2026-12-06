@@ -38,6 +38,7 @@ fn response(context: &mut Context<'_, '_>) -> Result<(), Error> {
     );
     // RFC 1034 §4.3.1 and RFC 3596 §2.1: these diagnostic address RRs use class IN.
     let class = Class::IN;
+    // RFC 1035 §4.2.1: use 512 octets as the base UDP message-size limit.
     let max_size = context.max_response_size.max(512);
     if context.response.capacity() < max_size {
         if context.protocol == Protocol::Tcp {
@@ -50,7 +51,7 @@ fn response(context: &mut Context<'_, '_>) -> Result<(), Error> {
     }
     // RFC 1035 §3.1: encoded domain names are limited to 255 octets.
     let mut srv_name = [0_u8; 255];
-    // RFC 2782 §2: SRV owner names start with _Service._Proto.Name.
+    // RFC 2782 §The format of the SRV RR; RFC 6335 §5.2: SRV owner is _Service._Proto.Name.
     srv_name[0] = 7;
     srv_name[1..8].copy_from_slice(b"_whoami");
     let label = match context.protocol {
@@ -99,6 +100,7 @@ fn response(context: &mut Context<'_, '_>) -> Result<(), Error> {
         ),
     }
     .map_err(Error::Build)?;
+    // RFC 2782 §2: SRV Priority, Weight, and Port are 16-bit network-order values.
     let port = context.client.port().to_be_bytes();
     builder
         .record(
@@ -107,6 +109,7 @@ fn response(context: &mut Context<'_, '_>) -> Result<(), Error> {
             Type::SRV,
             class,
             0,
+            // RFC 2782 §2: SRV Target "." means the service is unavailable at this domain.
             &[0, 0, 0, 0, port[0], port[1], 0],
         )
         .map_err(Error::Build)?;

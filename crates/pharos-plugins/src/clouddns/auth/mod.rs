@@ -25,6 +25,7 @@ use super::http::Http;
 const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 
 // google.golang.org/api v0.301.0 dns/v1 NewService: the default scopes the CoreDNS client asks for.
+// RFC 6749 §10.8: scope values are fixed literals carrying no sensitive client or owner data.
 const DNS_SCOPES: [&str; 4] = [
     "https://www.googleapis.com/auth/cloud-platform",
     "https://www.googleapis.com/auth/cloud-platform.read-only",

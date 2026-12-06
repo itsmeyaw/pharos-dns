@@ -145,6 +145,7 @@ fn assert_records<'a>(records: impl Iterator<Item = pharos_proto::Record<'a>>, e
 // Derived from CoreDNS file_test.go TestParseNoSOA, TestParseSyntaxError,
 // TestParseMalformedSOA, and TestParseSOASerialTooLarge.
 // RFC 1035 §5.1: Zone master files encode resource records and control entries.
+// RFC 1035 §5.2: Suppress loading a zone file with errors or without exactly one SOA at its apex.
 #[test]
 fn coredns_rejects_invalid_zone_input() {
     for input in [
@@ -168,6 +169,7 @@ fn reusable_zone_rejects_multiple_resinfo_records() {
     assert!(zone("example.org.", input).is_err());
 }
 
+// RFC 2181 §5: Suppress duplicate records with identical owner, class, type, and data.
 #[test]
 fn reusable_zone_deduplicates_identical_resinfo_records() {
     let input = "@ 60 IN SOA ns.example.org. hostmaster.example.org. 1 2 3 4 5\n\
@@ -178,6 +180,7 @@ fn reusable_zone_deduplicates_identical_resinfo_records() {
 }
 
 // RFC 1035 §3.3: Name-bearing RDATA contains a complete domain name.
+// RFC 6672 §2.1: DNAME RDATA consists of exactly one fully qualified, uncompressed domain name.
 #[test]
 fn reusable_zone_rejects_trailing_name_only_rdata() {
     use pharos_proto::zone::ZoneRecord;
@@ -277,6 +280,7 @@ fn coredns_rejects_wrong_soa_owner_before_unchanged_serial() {
 }
 
 // Derived from CoreDNS include_test.go TestInclude.
+// RFC 1035 §5.1: $INCLUDE inserts another master file without changing the parent file's origin.
 #[test]
 fn coredns_include_loads_relative_zone_file() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
@@ -940,6 +944,7 @@ async fn coredns_missing_zone_and_later_zone_recover_by_mtime() {
 
 // Derived from CoreDNS ent_test.go TestLookupEnt and closest_test.go TestClosestEncloser.
 // RFC 4592 §2.2.2: Empty non-terminals exist and block wildcard synthesis.
+// RFC 4592 §3.3.1: An empty non-terminal can be the closest encloser and block wildcards.
 #[tokio::test]
 async fn coredns_empty_nonterminal_and_closest_encloser_proofs() {
     let zone = zone(
@@ -1113,6 +1118,7 @@ fn coredns_record_removal_builds_new_immutable_snapshots() {
 
 // Derived from CoreDNS delegation_test.go TestLookupDelegation and ds_test.go TestLookupDS.
 // RFC 1034 §4.3.2: A delegation returns its NS RRset and available glue.
+// RFC 1035 §3.3.11: NS records trigger A-address Additional processing and referral glue lookup.
 #[tokio::test]
 async fn coredns_unsigned_delegation_and_ds_queries() {
     let zone = zone(
@@ -1187,6 +1193,7 @@ async fn coredns_unsigned_delegation_and_ds_queries() {
 
 // Derived from CoreDNS delegation_test.go TestLookupSecureDelegation.
 // RFC 4035 §3.1.4: Secure referrals include DS and its RRSIG with the NS RRset.
+// RFC 4034 §5: DS RRsets are authoritative data on the parent side of a delegation.
 #[tokio::test]
 async fn coredns_secure_delegation_and_ds_at_cut() {
     let zone = zone(
@@ -1290,6 +1297,7 @@ async fn coredns_apex_and_nested_wildcards() {
 
 // Adapted from CoreDNS svcb_test.go; preserve source case per RFC 4343 §4.2.
 // RFC 9460 §4.1: Authoritative servers SHOULD return in-zone SVCB target data.
+// RFC 4343 §4.1: DNS output preserves stored label case unless name compression changes it.
 #[tokio::test]
 async fn coredns_svcb_target_preserves_case_and_has_glue() {
     let input = "$TTL 30M\n$ORIGIN example.com.\n@ IN SOA ns.example.com. admin.example.com. 2024010100 14400 3600 604800 14400\n@ IN NS ns.example.com.\nns IN A 192.0.2.1\nsvc IN A 192.0.2.10\n_foo IN SVCB 1 SVC.Example.COM. alpn=h2\n";
@@ -1307,6 +1315,7 @@ async fn coredns_svcb_target_preserves_case_and_has_glue() {
 
 // Derived from CoreDNS lookup_test.go TestLookUpNoDataResult and TestLookupFallthrough.
 // RFC 2308 §2.2: Missing data at an existing name is a NOERROR NODATA response.
+// RFC 2308 §3: Authoritative NXDOMAIN and NODATA responses include the zone SOA in Authority.
 #[tokio::test]
 async fn coredns_nodata_and_scoped_fallthrough() {
     let zone = zone(
@@ -1377,6 +1386,7 @@ async fn coredns_missing_zone_is_servfail() {
 
 // Derived from CoreDNS lookup_test.go TestLookup.
 // RFC 1034 §3.6.2: Follow CNAME targets unless the query asks for CNAME.
+// RFC 1035 §3.3.1: CNAME RDATA names the canonical target.
 #[tokio::test]
 async fn coredns_lookup_records_and_negative_responses() {
     let zone = zone(
@@ -1495,7 +1505,7 @@ async fn coredns_lookup_records_and_negative_responses() {
             &[],
         ),
         (
-            // RFC 6672 §2.2: DNAME substitution replaces a descendant name's owner suffix.
+            // RFC 6672 §3.1: DNAME substitution returns the DNAME and a CNAME owned by the qname.
             "foo.dname.miek.nl.",
             Type::CNAME,
             Rcode::NOERROR,
@@ -1523,6 +1533,7 @@ async fn coredns_lookup_records_and_negative_responses() {
             &[],
         ),
         (
+            // RFC 8659 §4.1: CAA RDATA contains flags, a tag, and a value.
             "caa.miek.nl.",
             Type::CAA,
             Rcode::NOERROR,
@@ -1719,6 +1730,7 @@ async fn coredns_reload_and_lookup_keep_one_zone_generation() {
 
 // Derived from CoreDNS dnssec_test.go TestLookupDNSSEC.
 // RFC 4035 §3.1.1: DO-enabled responses include signatures for signed answer RRsets.
+// RFC 4034 §3: RRSIG identifies its covered RRset and signing key.
 #[tokio::test]
 async fn coredns_signed_lookup_and_denial_cases() {
     let zone = zone(
@@ -1775,6 +1787,7 @@ async fn coredns_signed_lookup_and_denial_cases() {
             &[],
         ),
         (
+            // RFC 4035 §3.1.3.1: DO NODATA responses include the NSEC and RRSIG in Authority.
             "a.miek.nl.",
             Type::SRV,
             Rcode::NOERROR,
@@ -1866,6 +1879,7 @@ async fn coredns_signed_lookup_and_denial_cases() {
 }
 
 // Derived from CoreDNS glue_test.go TestLookupGlue.
+// RFC 3596 §3: NS Additional processing includes locally available A and AAAA records.
 #[tokio::test]
 async fn coredns_apex_ns_includes_signed_glue() {
     let zone = zone(
@@ -1992,6 +2006,7 @@ async fn coredns_aliases_to_delegated_zones() {
 }
 
 // Derived from CoreDNS alias_delegation_test.go TestSignedAliasToDelegation.
+// RFC 4035 §3.1.4: DO-enabled referrals include DS and its RRSIG with the NS RRset.
 #[tokio::test]
 async fn coredns_signed_aliases_to_delegated_zones() {
     let zone = zone(
@@ -2073,6 +2088,7 @@ async fn coredns_signed_aliases_to_delegated_zones() {
     )));
 }
 
+// RFC 1034 §3.6.2: CNAME loops are signalled as errors.
 #[tokio::test]
 async fn cname_cycle_within_answer_limit_returns_servfail() {
     let zone = zone(
@@ -2160,6 +2176,7 @@ async fn ns_query_on_cname_loop_returns_cname_without_chasing_loop() {
     );
 }
 
+// RFC 1034 §3.6.2: A QTYPE=* query at a CNAME owner returns only the CNAME.
 #[tokio::test]
 async fn any_query_at_cname_owner_returns_one_cname_without_restart() {
     let zone = zone(
@@ -2269,6 +2286,7 @@ async fn coredns_signed_wildcard_and_nodata_cases() {
 // Derived from CoreDNS wildcard_test.go TestLookupDoubleWildcard and TestLookupWildcardAdditional.
 #[tokio::test]
 async fn coredns_wildcard_alias_and_additional_cases() {
+    // RFC 4592 §3.3.3: Wildcard CNAME synthesis uses the query name as owner and follows it.
     let zone = zone(
         "example.org.",
         include_str!("../fixtures/file/coredns-wildcard-alias.zone"),
@@ -2321,6 +2339,7 @@ async fn coredns_wildcard_alias_and_additional_cases() {
 }
 
 // Derived from CoreDNS wildcard_test.go TestLookupEmptyNonTerminalWildcard and TestLookupWildcardRespectsCloserEmptyNonTerminal.
+// RFC 4592 §3.3.1: Wildcard synthesis uses only the source below the closest encloser.
 #[tokio::test]
 async fn coredns_empty_nonterminal_wildcard_cases() {
     let zone = zone(
@@ -2393,6 +2412,7 @@ async fn coredns_empty_nonterminal_wildcard_cases() {
 
 // Derived from CoreDNS svcb_test.go TestLookupSVCB and TestSVCBPrivateKeys.
 // RFC 9460 §4.1: SVCB and HTTPS answers may include in-zone target addresses.
+// RFC 9460 §2.3: SVCB query names may use service and port prefix labels.
 #[tokio::test]
 async fn coredns_svcb_and_https_cases() {
     let zone = zone(
@@ -2469,7 +2489,8 @@ async fn coredns_svcb_and_https_cases() {
 }
 
 // Derived from CoreDNS lookup_test.go TestAdditionalSectionDeduplication and TestAdditionalSectionDeduplicationMixedCase.
-// RFC 2782 §2: SRV target addresses may be returned in Additional.
+// RFC 2782 §The format of the SRV RR: SRV target addresses may be returned in Additional.
+// RFC 1035 §3.3.9: MX records cause A-address Additional processing for each exchange.
 #[tokio::test]
 async fn coredns_additional_processing_deduplicates_targets() {
     let zone = zone(
@@ -2568,6 +2589,7 @@ async fn coredns_additional_processing_deduplicates_targets() {
     }
 }
 
+// RFC 1035 §3.3.3: MB answers trigger A-record Additional processing for the MADNAME.
 #[tokio::test]
 async fn mb_answers_include_madname_a_in_additional() {
     let apex: Name = "example.org.".parse().unwrap();
@@ -2609,6 +2631,7 @@ async fn mb_answers_include_madname_a_in_additional() {
 
 #[tokio::test]
 async fn svcb_answers_include_target_svcb_in_additional() {
+    // RFC 9460 §4.1: SVCB responses SHOULD include in-zone target A, AAAA, and SVCB in Additional.
     let zone = zone(
         "example.org.",
         "@ 60 IN SOA ns.example.org. hostmaster.example.org. 1 2 3 4 5\n@ 60 IN NS ns.example.org.\nsvc 60 IN SVCB 1 target.example.org. alpn=h2\ntarget 60 IN SVCB 1 backup.example.org. alpn=h2\n",

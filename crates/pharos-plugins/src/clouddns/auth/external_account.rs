@@ -16,6 +16,7 @@ use crate::clouddns::http::{Http, Request};
 const DEFAULT_TOKEN_URL: &str = "https://sts.googleapis.com/v1/token";
 
 // RFC 8693 §2.1 and §3: the grant type, and the requested token type of an access token.
+// RFC 6749 §A.10: grant_type is a URI-reference, the token exchange grant URN (RFC 8693 §2.1).
 const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const REQUESTED_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
 
@@ -125,6 +126,7 @@ impl ExternalAccount {
             client_id: file.client_id.unwrap_or_default(),
             client_secret: file.client_secret.unwrap_or_default(),
             subject: Subject::from_source(source)?,
+            // RFC 8693 §2.1.1: Request this scope for use at the configured audience.
             scope: scopes.join(" "),
             user_project: file
                 .workforce_pool_user_project
@@ -159,6 +161,7 @@ impl ExternalAccount {
         if let Some(options) = &options {
             fields.push(("options", options));
         }
+        // RFC 8693 §2.1: Send the token exchange as HTTP POST with a form-urlencoded UTF-8 body.
         let mut request = Request::post_form(self.token_url.expose(), &fields);
         // RFC 6749 §2.3.1: client authentication with HTTP Basic, as cloud.google.com/go/auth StyleInHeader does.
         if !self.client_id.is_empty() && !self.client_secret.is_empty() {

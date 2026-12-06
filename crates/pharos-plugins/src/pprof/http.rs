@@ -48,6 +48,7 @@ impl Drop for Slot {
 }
 
 pub(crate) async fn route(request: RouteRequest) -> Reply {
+    // RFC 9110 §17.3: The path is matched to fixed profile names, never mapped to a file name.
     let Some(name) = request.path.strip_prefix(PREFIX) else {
         return text(404, "404 page not found\n");
     };
@@ -55,20 +56,27 @@ pub(crate) async fn route(request: RouteRequest) -> Reply {
     if !name.is_empty() && !name.starts_with('/') {
         return text(404, "404 page not found\n");
     }
+    // RFC 9110 §9.3.1: GET retrieves the selected pprof representation.
     if request.method != "GET" {
         // RFC 9110 §9.1: A known resource rejects other recognized methods with 405.
+        // RFC 9110 §10.2.1: A 405 response lists the methods allowed for the resource.
         return Reply {
             status: 405,
             content_type: TEXT,
+            // RFC 9110 §10.2.1: a 405 response lists the allowed methods in Allow.
             headers: vec![("allow", "GET, HEAD")],
             body: Bytes::from_static(b"Method Not Allowed\n"),
         };
     }
+    // RFC 9110 §9.2.1: GET only reads process state; no query parameter selects an unsafe action.
     match name {
+        // RFC 9110 §15.4.3: Include the temporary target URI in Location on a 302 response.
         // CoreDNS v1.15.0 plugin/pprof/pprof.go: /debug/pprof redirects to /debug/pprof/ with 302.
+        // RFC 3986 §4.2: the Location value "/debug/pprof/" is a path-absolute relative reference.
         "" => Reply {
             status: 302,
             content_type: HTML,
+            // RFC 9110 §10.2.2: A 3xx Location carries the preferred target, a relative reference.
             headers: vec![("location", "/debug/pprof/")],
             body: Bytes::from_static(b"<a href=\"/debug/pprof/\">Found</a>.\n\n"),
         },
@@ -143,6 +151,7 @@ fn cmdline() -> Reply {
 fn seconds(query: Option<&str>) -> Result<u64, &'static str> {
     let value = query
         .into_iter()
+        // RFC 3986 §7.3: Split pairs before percent-decoding; a decoded "&" is no delimiter.
         .flat_map(|query| query.split('&'))
         .filter_map(|pair| pair.split_once('=').or(Some((pair, ""))))
         // Go net/url ParseQuery: keys and values are percent-decoded; a pair that does not decode is skipped.
@@ -156,6 +165,7 @@ fn seconds(query: Option<&str>) -> Result<u64, &'static str> {
     }
 }
 
+// RFC 3986 §2.1: Decode valid percent-encoded octets from the HTTP query.
 /// Go net/url QueryUnescape: `+` is a space and `%XX` is a byte; anything else malformed is rejected.
 fn percent_decode(input: &str) -> Option<String> {
     let mut bytes = input.bytes();
@@ -174,6 +184,7 @@ fn percent_decode(input: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
+// RFC 9110 §9.2.1: GET profiling generates the representation without changing resource state.
 async fn profile(query: Option<&str>) -> Reply {
     let seconds = match seconds(query) {
         Ok(seconds) => seconds,
@@ -220,6 +231,7 @@ async fn profile(query: Option<&str>) -> Reply {
             status: 200,
             // Go net/http/pprof Profile: an opaque attachment named `profile`.
             content_type: "application/octet-stream",
+            // RFC 9110 §5.6.4: The static filename quoted-string needs no quoted-pair.
             headers: vec![
                 NOSNIFF,
                 ("content-disposition", "attachment; filename=\"profile\""),

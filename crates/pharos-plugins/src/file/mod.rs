@@ -307,6 +307,7 @@ impl File {
                         loop {
                             tokio::time::sleep(zone.interval).await;
                             let reload = Arc::clone(&zone);
+                            // RFC 1035 §6.1.1: Parse new Zone files off query tasks.
                             if tokio::task::spawn_blocking(move || reload.reload())
                                 .await
                                 .unwrap_or(false)
@@ -369,6 +370,7 @@ impl File {
         }
         len += 1;
         let name = &wire[..len];
+        // RFC 1034 §4.3.2: Select the nearest ancestor Zone for QNAME.
         let Some(loaded) = self
             .zones
             .iter()
@@ -387,6 +389,7 @@ impl File {
             };
         };
         let snapshot = loaded.current.load();
+        // RFC 9520 §2.1: a zone with no loaded data answers SERVFAIL.
         let Some(zone) = snapshot.as_ref() else {
             return Outcome::Unanswered(Rcode::SERVFAIL);
         };

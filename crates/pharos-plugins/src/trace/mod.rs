@@ -247,6 +247,7 @@ fn parse_bool(value: &str) -> Option<bool> {
 
 // Go net.JoinHostPort brackets a host that contains a colon.
 fn join_host_port(host: &str, port: &str) -> String {
+    // RFC 5952 §6: bracket a host containing a colon when combining it with a port number.
     if host.contains(':') {
         format!("[{host}]:{port}")
     } else {

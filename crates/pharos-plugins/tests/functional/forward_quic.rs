@@ -51,6 +51,7 @@ impl Handler for Answer {
 }
 
 // RFC 9250 §5.3: the Pharos `quic://` Listener is the DoQ Upstream.
+// RFC 9250 §§4.1–4.2: DoQ negotiates "doq" and uses one QUIC stream per DNS transaction.
 async fn doq_server() -> (SocketAddr, Arc<AtomicUsize>, ListenerRegistry) {
     let tls = ServerTls::load(&ServerOptions {
         cert: format!("{FIXTURES}/server.pem").into(),
@@ -107,6 +108,7 @@ async fn run(chain: &Chain) -> (Outcome, Vec<u8>) {
     (outcome, response)
 }
 
+// RFC 9250 §5.5.1: clients SHOULD reuse a persistent QUIC connection for many transactions.
 #[tokio::test]
 async fn forwards_over_quic_and_reuses_the_connection() {
     let (address, served, listeners) = doq_server().await;
@@ -141,6 +143,7 @@ async fn force_tcp_does_not_change_a_quic_upstream() {
 }
 
 // CoreDNS v1.15.0 plugin/forward/setup.go: the endpoint zone and `tls_servername` select the verified name.
+// RFC 9525 §§6.1.1, 6.3, 6.6: verify the DNS reference identifier against the certificate.
 #[tokio::test]
 async fn quic_server_name_selects_the_verified_name() {
     let (address, served, listeners) = doq_server().await;

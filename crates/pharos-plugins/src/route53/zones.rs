@@ -86,6 +86,7 @@ async fn refresh_hosted<A: Api>(api: &A, group: &Group, hosted: &Hosted) -> Resu
             ),
         );
     }
+    // RFC 2181 §6.1: Every authoritative zone requires apex NS and SOA records.
     let zone = Zone::from_dynamic_records(group.apex.clone(), records).map_err(|error| {
         format!(
             "failed to build zone {}:{} from route53: {error}",

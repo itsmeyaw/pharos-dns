@@ -88,6 +88,7 @@ impl TokenSource {
             text.parse::<Url>()
                 .map_err(|()| format!("invalid endpoint {text:?}"))
         };
+        // RFC 6749 §4.4: Use the client credentials grant only with a client secret, else MSI.
         let method = if !config.secret.expose().is_empty() {
             // adal config.go NewOAuthConfig: `{AAD endpoint}{tenant}/oauth2/token?api-version=1.0`.
             let base = endpoints.active_directory.trim_end_matches('/');
@@ -178,12 +179,15 @@ impl TokenSource {
                 secret,
             } => {
                 // adal token.go refreshInternal: POST a form of client_id, client_secret, grant_type and resource.
+                // RFC 6749 §4.4.2: Send grant_type=client_credentials in a UTF-8 form body.
                 let body = form(&[
                     ("client_id", client),
                     ("client_secret", secret.expose()),
+                    // RFC 6749 §A.10: "client_credentials" is a grant-name of name-char.
                     ("grant_type", "client_credentials"),
                     ("resource", &self.resource),
                 ]);
+                // RFC 6749 §3.2: Use POST for OAuth token requests.
                 http.request(
                     url,
                     Call {
@@ -252,7 +256,9 @@ impl TokenSource {
                 response.status
             ));
         }
+        // RFC 6749 §5.1: Ignore token-response parameters this client does not recognize.
         // adal token.go refreshInternal: the body is JSON with `access_token`, `expires_in` and `expires_on`.
+        // RFC 6749 §5.1: Read access_token and the expiry from the JSON response.
         let json: Value = serde_json::from_slice(&response.body)
             .map_err(|_| "token response is not valid JSON".to_owned())?;
         let token = json
@@ -273,6 +279,7 @@ fn with_query(url: &Url, query: &str) -> Url {
 }
 
 /// adal token.go `parseExpiresOn`: `expires_on` is epoch seconds as a number or string; AAD sends `expires_in` as a string, ADFS as a number.
+// RFC 6749 §A.14: expires_in is digit-valued; accept numbers and trimmed decimal strings.
 fn expiry(json: &Value) -> Instant {
     let seconds = |key: &str| match json.get(key)? {
         Value::Number(number) => number.as_u64(),

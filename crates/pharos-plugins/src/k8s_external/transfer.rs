@@ -37,6 +37,7 @@ fn child<'a>(labels: &[&[u8]], base: NameRef<'_>, wire: &'a mut [u8; 255]) -> Op
     NameRef::parse(&wire[..=n], 0).ok()
 }
 
+// RFC 1035 §3.1: Parse hostname text into a root-terminated DNS wire-format name.
 fn hostname<'a>(text: &str, strip: usize, wire: &'a mut [u8; 255]) -> Result<NameRef<'a>, Error> {
     let mut presentation = [0u8; 1024];
     let bytes = text.as_bytes();
@@ -120,11 +121,13 @@ impl Snapshot<'_> {
     ) -> Result<(), Error> {
         let mut scratch = [0; 1024];
         let mut wire = FixedBuffer::new(&mut scratch);
-        // RFC 5936 §2.2: AXFR Messages are authoritative and echo the Question.
+        // RFC 5936 §2.2.2: Copy the Query Question into each AXFR Response Message.
         // RFC 5936 §2.2.4: Authority stays empty; only Question and Answer are written.
+        // RFC 5936 §2.2.1: Copy ID/RD; set QR/AA; clear TC/RA/Z/AD/CD; use QUERY, NOERROR.
         let mut b = MessageBuilder::new(
             &mut wire,
             1024,
+            // RFC 5936 §2.2.1: copy the query ID into every AXFR response message.
             self.request.id,
             // RFC 5936 §2.2.1: response CD is always zero.
             0x8000 | if self.authoritative { 0x0400 } else { 0 } | (self.request.flags & 0x0100),
@@ -134,6 +137,7 @@ impl Snapshot<'_> {
             .question(self.request.zone, self.request.qtype, self.request.qclass)
             .map_err(Error::Build)?
             || !b
+                // RFC 5936 §2.2.3: Place each transferred zone RR in the Answer section.
                 .record_with(Section::Answer, owner, kind, Class::IN, ttl, write)
                 .map_err(Error::Build)?
         {
@@ -157,6 +161,7 @@ impl Snapshot<'_> {
         self.record(self.request.zone, Type::SOA, ttl, |w| {
             w.write_name(ns)?;
             w.write_name(host)?;
+            // RFC 2308 §4: Set SOA MINIMUM, the negative-cache TTL input, to the configured TTL.
             for value in [serial, 7200, 1800, 86400, ttl] {
                 w.write_bytes(&value.to_be_bytes())?;
             }
@@ -219,7 +224,7 @@ fn named_owner<'a>(
     }
     let mut p = [0; 64];
     let mut proto = [0; 64];
-    // RFC 2782 §The format of the SRV RR: Service and Proto use underscores and ignore case.
+    // RFC 6335 §5.2: Prefix a valid Service Name with an underscore in SRV owner labels.
     p[0] = b'_';
     proto[0] = b'_';
     for (dst, src) in p[1..].iter_mut().zip(port.bytes()) {
@@ -627,12 +632,14 @@ fn generate<'a>(
     {
         snapshot.authoritative = false;
     }
+    // RFC 1995 §4: Bracket the full IXFR response with the current SOA.
     snapshot.soa(current)?;
     if soa_only(snapshot.request, current) {
         return Ok(());
     }
     // RFC 1995 §6: An unknown requested version falls back to a full zone transfer.
     let ns = snapshot.ns;
+    // RFC 1035 §3.3.11: NS RDATA names a host authoritative for the zone.
     snapshot.record(snapshot.request.zone, Type::NS, snapshot.ttl, |w| {
         w.write_name(ns)
     })?;
@@ -675,7 +682,7 @@ fn generate<'a>(
             }
         }
     }
-    // RFC 5936 §2.2: end the AXFR response with the same SOA that begins it.
+    // RFC 9103 §7.9.1: The final AXoT response repeats the opening SOA.
     snapshot.soa(current)
 }
 
@@ -717,6 +724,7 @@ fn encode(
         seen.try_reserve(capacity)
             .map_err(|_| Error::ResponseBufferTooSmall)?;
     }
+    // RFC 5936 §3.1: Generate external-zone Answer records from this immutable Store snapshot.
     generate(&mut snapshot, plugin, kubernetes, index, &mut seen)?;
     // shortcut: the snapshot and Stream each allocate once; use immutable snapshots for incremental streaming.
     let mut bytes = Vec::new();
@@ -731,10 +739,11 @@ fn encode(
 
 impl Transferer for External {
     fn transfer(&self, request: TransferRequest<'_>) -> Result<Option<Stream>, Error> {
-        // RFC 1035 §3.7.1: only emit the Internet-class data this zone stores.
+        // RFC 1035 §3.2.4: This transfer carries IN-class DNS data only.
         if request.qclass != Class::IN {
             return Ok(None);
         }
+        // RFC 5936 §2.1.2: match the query name to the configured zone.
         let Some(zone) = self.zones.iter().find(|zone| {
             NameRef::parse(zone.name.as_wire(), 0).is_ok_and(|name| name == request.zone)
         }) else {
@@ -764,6 +773,7 @@ fn stream_snapshot(bytes: Vec<u8>) -> Stream {
         let first = Message::parse(&bytes[offset + 2..offset + 2 + len])
             .map_err(|_| Error::InvalidQuery)?;
         let question = first.questions().next().ok_or(Error::InvalidQuery)?;
+        // RFC 5936 §2.2: batch AXFR records into messages that fit the DNS message size limit.
         let mut builder = MessageBuilder::new(response, 64500, first.id(), first.flags())
             .map_err(Error::Build)?;
         if !builder
@@ -783,6 +793,7 @@ fn stream_snapshot(bytes: Vec<u8>) -> Stream {
                 return Err(Error::InvalidQuery);
             }
             let size = transfer_record_len(record.name, data.as_ref())?;
+            // RFC 5936 §2.2: Batch Answer RRs up to Message size limit.
             if batch_size > 0 && batch_size + size > 63000 {
                 break;
             }
@@ -805,6 +816,7 @@ fn stream_snapshot(bytes: Vec<u8>) -> Stream {
             batch_size += size;
             offset += len + 2;
         }
+        // RFC 5936 §2.2.1: Header counts match records in each Message section.
         let _ = builder.finish();
         Ok(true)
     })

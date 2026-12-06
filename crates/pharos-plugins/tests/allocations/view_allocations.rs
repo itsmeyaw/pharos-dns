@@ -71,9 +71,11 @@ async fn no_view_preserves_response_bytes_without_allocating() {
     .unwrap();
     let (servers, _) = servers(configure::<Chain>(&blocks, directives()).unwrap()).unwrap();
     let server = servers.values().next().unwrap();
+    // RFC 1035 §4.1.2: A DNS question carries QNAME, QTYPE, and QCLASS.
     let wire =
         b"\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
     // RFC 1035 §4.1.4: the Answer owner is compressed to the Question name.
+    // RFC 1035 §4.1.3: The Answer RR has NAME, TYPE, CLASS, TTL, RDLENGTH, and RDATA fields.
     let expected = b"\x00\x01\x85\x00\x00\x01\x00\x01\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01\xc0\x0c\x00\x01\x00\x01\x00\x00\x0e\x10\x00\x04\xc0\x00\x02\x01";
     let peer = "127.0.0.1:1234".parse().unwrap();
     let mut response = Vec::with_capacity(512);

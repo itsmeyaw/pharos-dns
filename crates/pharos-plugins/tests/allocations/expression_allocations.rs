@@ -12,6 +12,7 @@ fn query_functions_and_regex_do_not_allocate() {
     ) {
         return;
     }
+    // RFC 1035 §4.1.2: Encode QNAME as length-prefixed labels terminated by the root label.
     let wire =
         b"\x04\x1d\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07Example\x03Org\x00\x00\x01\x00\x01";
     let message = Message::parse(wire).unwrap();
@@ -41,6 +42,7 @@ fn replace_and_any_do_not_allocate() {
     if crate::run_isolated("expression::expression_allocations::replace_and_any_do_not_allocate") {
         return;
     }
+    // RFC 1035 §4.1.2: Encode QNAME as length-prefixed labels terminated by the root label.
     let wire =
         b"\x04\x1d\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07Example\x03Org\x00\x00\x01\x00\x01";
     let message = Message::parse(wire).unwrap();

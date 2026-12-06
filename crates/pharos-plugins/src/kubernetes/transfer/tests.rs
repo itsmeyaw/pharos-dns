@@ -366,7 +366,8 @@ fn transfer_includes_unready_endpoint_only_when_service_allows_it() {
             }
         }
     }
-    // RFC 2782 §3: include the tolerated endpoint's named SRV port.
+    // KEP-752 §Proposal > Endpoint Port; Kubernetes DNS spec 1.1.0 §2.4.2: SRV uses slice port.
+    // Kubernetes DNS spec 1.1.0 §§2.1, 2.4.2: A tolerated endpoint is eligible for its SRV RR.
     assert_eq!(
         srv,
         [(

@@ -23,6 +23,7 @@ const DNS_NAME: u8 = 0x82;
 
 // RFC 5480 §2.1.1: id-ecPublicKey 1.2.840.10045.2.1 and secp256r1 1.2.840.10045.3.1.7.
 const EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+// RFC 5480 §2.1.1.1: secp256r1 OID is 1.2.840.10045.3.1.7.
 const SECP256R1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 // RFC 5758 §3.2: ecdsa-with-SHA256 1.2.840.10045.4.3.2.
 const ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
@@ -60,11 +61,14 @@ fn algorithm(oid: &[u8], parameters: Option<&[u8]>) -> Vec<u8> {
     }
 }
 
+// RFC 5280 §4.1.2.7: subjectPublicKey has AlgorithmIdentifier and public-key BIT STRING.
 /// The SubjectPublicKeyInfo (RFC 5480 §2) of an uncompressed P-256 point.
 pub(crate) fn p256_spki(point: &[u8]) -> Vec<u8> {
+    // RFC 5480 §2.2: subjectPublicKey is an uncompressed ECPoint BIT STRING with zero unused bits.
     let mut bits = vec![0];
     bits.extend_from_slice(point);
     sequence(&[
+        // RFC 5480 §2.1.1.1: Identify P-256 by its secp256r1 named-curve OID.
         &algorithm(EC_PUBLIC_KEY, Some(SECP256R1)),
         &tlv(BIT_STRING, &bits),
     ])
@@ -76,6 +80,7 @@ pub(crate) fn csr(
     key: &EcdsaKeyPair,
     names: &[String],
 ) -> Result<Vec<u8>, aws_lc_rs::error::Unspecified> {
+    // RFC 5280 §4.2.1.6: Put [2] IA5String dNSNames in GeneralNames in one noncritical SAN.
     let general_names = tlv(
         SEQUENCE,
         &names
@@ -95,21 +100,26 @@ pub(crate) fn csr(
     let subject = match names.first().filter(|name| name.len() <= MAX_COMMON_NAME) {
         Some(name) => sequence(&[&tlv(
             SET,
+            // RFC 5280 §4.1.2.6: commonName may use UTF8String as a DirectoryString.
             &sequence(&[&tlv(OID, COMMON_NAME), &tlv(UTF8_STRING, name.as_bytes())]),
         )]),
         None => sequence(&[]),
     };
+    // RFC 2986 §A: Request-info SEQUENCE has v1(0), subject, SPKI, and [0] attributes.
     let info = sequence(&[
         &tlv(INTEGER, &[0]),
         &subject,
         &p256_spki(key.public_key().as_ref()),
         &tlv(CONTEXT_0, &attribute),
     ]);
+    // RFC 2986 §4.2: Sign the DER-encoded CertificationRequestInfo with subject's key.
     let signature = key.sign(&SystemRandom::new(), &info)?;
     let mut bits = vec![0];
     bits.extend_from_slice(signature.as_ref());
+    // RFC 2986 §4.2: CSR contains request info, signature algorithm, and signature BIT STRING.
     Ok(sequence(&[
         &info,
+        // RFC 5758 §3.2: ecdsa-with-SHA256 AlgorithmIdentifier omits parameters.
         &algorithm(ECDSA_SHA256, None),
         &tlv(BIT_STRING, &bits),
     ]))
@@ -162,13 +172,16 @@ pub(crate) struct Validity {
 
 /// The validity period of a DER certificate.
 pub(crate) fn validity(certificate: &[u8]) -> Option<Validity> {
+    // RFC 5280 §4.1.1: Certificate is a SEQUENCE whose first field is tbsCertificate.
     let mut certificate = Reader::new(Reader::new(certificate).expect(SEQUENCE)?);
+    // RFC 5280 §4.1.1.1: tbsCertificate holds version, serial, signature, issuer, and validity.
     let mut tbs = Reader::new(certificate.expect(SEQUENCE)?);
     let (mut tag, ..) = tbs.next()?;
-    // RFC 5280 §4.1: the optional [0] version precedes the serial number.
+    // RFC 5280 §4.1.2.1: Skip optional [0] version without checking its value.
     if tag == CONTEXT_0 {
         (tag, ..) = tbs.next()?;
     }
+    // RFC 5280 §4.1.2.2: Serial INTEGER follows version; sign and length go unchecked.
     if tag != INTEGER {
         return None;
     }
@@ -228,6 +241,7 @@ pub(super) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
+// RFC 9325 §4.2: Use NIST P-256 for certificate keys.
 /// A new P-256 key for signing certificate requests, as PKCS#8.
 pub(crate) fn generate_certificate_key() -> Result<Vec<u8>, aws_lc_rs::error::Unspecified> {
     Ok(

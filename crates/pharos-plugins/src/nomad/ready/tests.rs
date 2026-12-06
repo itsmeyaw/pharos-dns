@@ -65,9 +65,11 @@ async fn several_addresses_are_ready_while_one_answers() {
     let stub = Stub::default();
     let live = {
         let up = Arc::clone(&up);
+        // RFC 9110 §9.3.1: GET retrieves the selected representation of the target resource.
         stub.tcp(move |head| {
             assert!(head.starts_with("GET /v1/agent/self "), "{head}");
             if up.load(Ordering::SeqCst) {
+                // RFC 9110 §15.3.1: A successful GET readiness probe accepts a 200 response.
                 Reply::ok(r#"{"config":{}}"#)
             } else {
                 Reply {
@@ -94,6 +96,7 @@ async fn several_addresses_are_ready_while_one_answers() {
     wait_for(&health, true).await;
 }
 
+// RFC 8259 §9: Reject a probe body that is not valid JSON.
 #[tokio::test]
 async fn a_body_that_is_not_json_is_not_an_answer() {
     let stub = Stub::default();

@@ -184,6 +184,7 @@ async fn services_scenario() {
     assert!(readiness.ready());
     let root: Name = ".".parse().unwrap();
     // KEP-563 §CoreDNS Operation: Dual-stack Services publish both supported IP families.
+    // RFC 1035 §4.1.1: RCODE distinguishes successful, name-error, and server-failure responses.
     for (name, kind, code, answers, extra) in [
         ("web.prod.svc.cluster.local.", Type::A, Rcode::NOERROR, 1, 0),
         ("1.0.0.10.in-addr.arpa.", Type::PTR, Rcode::NOERROR, 1, 0),
@@ -436,6 +437,7 @@ async fn services_scenario() {
             2,
             0,
         ),
+        // Kubernetes DNS spec 1.1.0 §2.4.1: Headless Services publish endpoint A and AAAA records.
         (
             "head.prod.svc.cluster.local.",
             Type::AAAA,
@@ -450,6 +452,7 @@ async fn services_scenario() {
             1,
             0,
         ),
+        // Kubernetes DNS spec 1.1.0 §2.4.2: Named headless ports publish SRV records per endpoint.
         (
             "head.prod.svc.cluster.local.",
             Type::SRV,
@@ -471,6 +474,7 @@ async fn services_scenario() {
             1,
             0,
         ),
+        // Kubernetes DNS spec 1.1.0 §2.5: ExternalName Services return a CNAME to the target.
         (
             "alias.prod.svc.cluster.local.",
             Type::CNAME,
@@ -635,6 +639,7 @@ async fn services_scenario() {
             "{name}"
         );
         let message = Message::parse(&response).unwrap();
+        // RFC 1035 §4.1.1: ANCOUNT and ARCOUNT count records in their response sections.
         assert_eq!(
             (
                 message.rcode(),
@@ -665,6 +670,7 @@ async fn services_scenario() {
                 panic!("not PTR")
             };
             let expected = match qname.as_str() {
+                // Kubernetes DNS spec 1.1.0 §2.3.3: A ClusterIP reverse name maps to its Service.
                 "1.0.0.10.in-addr.arpa." => "web.prod.svc.cluster.local.",
                 "2.1.0.10.in-addr.arpa." => "one.head.prod.svc.cluster.local.",
                 "3.1.0.10.in-addr.arpa." => "pod-two.head.prod.svc.cluster.local.",
@@ -1070,6 +1076,7 @@ async fn services_scenario() {
         pharos_server::Action::Respond
     );
     let response = Message::parse(&response).unwrap();
+    // RFC 1035 §4.1.1: TC marks a response truncated by the transport size limit.
     assert!(response.tc());
     assert_eq!(response.answers().next().unwrap().rtype, Type::CNAME);
     lifecycle.run(Phase::Shutdown).await.unwrap();
@@ -1247,6 +1254,7 @@ async fn missing_name_is_servfail_before_cache_sync() {
     assert_eq!(chain.serve(&mut cx).await, Outcome::Response);
     let message = Message::parse(&response).unwrap();
     assert_eq!(message.rcode(), Rcode::SERVFAIL);
+    // RFC 1035 §4.1.1: NSCOUNT gives the number of records in the authority section.
     assert_eq!(message.authority_count(), 1);
     chain.lifecycle.run(Phase::Shutdown).await.unwrap();
 }

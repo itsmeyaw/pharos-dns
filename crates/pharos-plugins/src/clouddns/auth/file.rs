@@ -65,6 +65,7 @@ pub(crate) fn credential_type(path: &Path) -> Result<CredentialType, AuthError> 
 }
 
 fn type_of(data: &[u8]) -> Result<CredentialType, AuthError> {
+    // RFC 8259 §9: Credential type files are parsed as JSON.
     let typed: Typed = serde_json::from_slice(data).map_err(|error| json_error(&error))?;
     check_type(typed.kind.as_deref())
 }
@@ -89,6 +90,7 @@ impl TokenSource {
     }
 
     pub(crate) fn from_json(data: &[u8], http: Http) -> Result<Self, AuthError> {
+        // RFC 8259 §9: Credential documents are parsed as JSON values.
         let value: Value = serde_json::from_slice(data).map_err(|error| json_error(&error))?;
         let provider = provider(value, &DNS_SCOPES, &http, 0)?;
         Ok(Self::new(provider, http))

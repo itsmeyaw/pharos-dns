@@ -141,6 +141,7 @@ fn mark_cname_loops(nodes: &mut [ZoneNode], records: &[ZoneRecord]) {
     }
 }
 
+// RFC 1034 §3.6: TTL does not expire authoritative Zone data; refresh controls lifetime.
 impl Zone {
     /// Load a Zone from a master file.
     pub fn load(apex: Name, path: &Path) -> Result<Self, String> {
@@ -216,6 +217,7 @@ impl Zone {
         // RFC 4343 §4.2: Preserve the supplied apex spelling until SOA owner is known.
         let mut apex = apex;
         let mut soa = false;
+        // RFC 1034 §4.2: Keep each class's zone data separate.
         let class = records
             .first()
             .map(|record| record.class)
@@ -245,6 +247,7 @@ impl Zone {
             if record.rtype == Type::NSEC3 || record.rtype == Type::NSEC3PARAM {
                 return Err("NSEC3 zone is not supported".into());
             }
+            // RFC 6672 §3.3: Do not load DNAME records at wildcard owners.
             // RFC 4592 §4.4: Do not load DNAME at a wildcard owner.
             if record.rtype == Type::DNAME && record.owner.as_wire().starts_with(&[1, b'*']) {
                 return Err("DNAME at wildcard owner".into());
@@ -300,6 +303,7 @@ impl Zone {
                 }
             }
         }
+        // RFC 2181 §6.1: Every authoritative Zone requires an apex SOA.
         if !soa {
             return Err("Zone has no SOA".into());
         }
@@ -460,6 +464,7 @@ impl Zone {
                 }
                 _ => {}
             }
+            // RFC 4035 §2.5: A signed CNAME owner may also have its RRSIG and NSEC RRsets.
             if !matches!(
                 record.rtype,
                 Type::CNAME | Type::RRSIG | Type::SIG | Type::NSEC | Type::NXT | Type::KEY
@@ -473,6 +478,7 @@ impl Zone {
         // RFC 6672 §2.4: DNAME RRsets are singleton and cannot coexist with CNAME.
         if dnames
             .keys()
+            // RFC 6672 §2.4: DNAME and NS cannot share a non-apex owner.
             .any(|owner| cnames.contains_key(owner) || owner != &apex && ns_owners.contains(owner))
         {
             return Err("DNAME conflicts with other data".into());
@@ -513,6 +519,7 @@ impl Zone {
         let mut nodes: BTreeMap<Name, ZoneNode> = BTreeMap::new();
         // RFC 1034 §3.1: ancestors may exist as empty nonterminals.
         // RFC 4592 §2.2.2: A node with descendants exists even without RRsets.
+        // RFC 4592 §2.2.3: Only names with their own or a descendant's RRset exist in the tree.
         for (index, record) in records.iter().enumerate() {
             let apex_record = record.owner == apex
                 && (matches!(record.rtype, Type::SOA | Type::NS)
@@ -591,6 +598,7 @@ impl Zone {
     }
 
     // RFC 1712 §5: Return GPOS data only when stored for the queried owner.
+    // RFC 2181 §5.3.2: Keep parent- and child-zone NXT records in separate Zone stores.
     /// Find the records at an owner and type, without allocating.
     pub fn rrset(&self, name: NameRef<'_>, kind: Type) -> impl Iterator<Item = &ZoneRecord> {
         let mut wire = [0u8; 255];
@@ -618,6 +626,7 @@ impl Zone {
         kind: Type,
     ) -> impl Iterator<Item = &'a ZoneRecord> + use<'a> {
         let node = self.node(name);
+        // RFC 9460 §2.4.2: AliasMode records apply only to queries for their RR type.
         let ignore_service_mode = node.is_some_and(|node| match kind {
             Type::SVCB => node.alias_modes & 1 != 0,
             Type::HTTPS => node.alias_modes & 2 != 0,
@@ -656,7 +665,9 @@ impl Zone {
         let mut suffix = name;
         let mut cut = None;
         while !suffix.eq_ignore_ascii_case(self.apex.as_wire()) {
+            // RFC 4035 §2.6: A DS RRset at a parent-side zone cut is authoritative parent data.
             // RFC 4035 §3.1.4.1: DS RRsets belong to the parent side of a zone cut.
+            // RFC 4431 §2: DLV gets no DS special processing; only DS is answered by parent.
             if !(kind == Type::DS && suffix.len() == name.len())
                 && let Some(rr) = self.records_at(suffix, Type::NS).next()
             {
@@ -667,6 +678,7 @@ impl Zone {
         cut
     }
 
+    // RFC 6672 §2.1: Find the applicable DNAME only for strict descendants of its owner.
     fn dname(&self, name: &[u8]) -> Option<&ZoneRecord> {
         if !contains_wire(name, self.apex.as_wire())
             || name.eq_ignore_ascii_case(self.apex.as_wire())
@@ -738,6 +750,7 @@ fn same_wire_name(left: &[u8], right: &[u8]) -> bool {
 }
 
 // RFC 2308 §3: Negative cache TTL is min(SOA TTL, SOA MINIMUM).
+// RFC 2308 §4: SOA.MINIMUM sets negative TTL, not ordinary RR TTLs.
 fn negative_soa_ttl(soa: &ZoneRecord) -> Option<u32> {
     let minimum = soa.rdata.get(soa.rdata.len().checked_sub(4)?..)?;
     let minimum = u32::from_be_bytes(minimum.try_into().ok()?);
@@ -845,6 +858,7 @@ fn write_set(
     let output_ttl = |ttl: u32| ttl_cap.map_or(ttl, |cap| ttl.min(cap));
     // RFC 2181 §10.2: PTR RRsets may contain multiple records.
     let mut has_records = false;
+    // RFC 8976 §6.5: Answer ZONEMD queries from stored records without calculating the digest.
     for rr in zone.records_at(source, kind) {
         has_records = true;
         builder
@@ -853,6 +867,7 @@ fn write_set(
                 owner,
                 rr.rtype,
                 rr.class,
+                // RFC 1035 §6.1.3, RFC 2308 §3: Emit Zone TTLs as relative seconds; cap SOA.
                 output_ttl(rr.ttl),
                 &rr.rdata,
             )
@@ -901,6 +916,7 @@ impl Zone {
         self.lookup_inner(cx, next, &[], false).await
     }
 
+    // RFC 1034 §4.1: Answer from local Zone data or return a referral at a child cut.
     async fn lookup_inner<N: Next + Send>(
         &self,
         cx: &mut Context<'_, '_>,
@@ -924,6 +940,7 @@ impl Zone {
             return next.run(cx).await;
         }
         let zone = self;
+        // RFC 1034 §3.7.1: AXFR is a special zone-transfer QTYPE.
         if matches!(question.qtype, Type::AXFR | Type::IXFR) {
             if question.qclass != zone.class {
                 // RFC 5936 §§2.1.2, 2.2.1 Note e: QCLASS mismatch means NOTAUTH.
@@ -953,7 +970,9 @@ impl Zone {
             }
             return Outcome::Unanswered(Rcode::REFUSED);
         }
+        // RFC 1035 §3.2.5: Answer queries for this Zone's class and allow QCLASS ANY.
         // RFC 1035 §3.7.1: A zone answers only queries for its class.
+        // RFC 1034 §3.7.1: QCLASS=* matches records across RR classes.
         if question.qclass != self.class && question.qclass != Class::ANY {
             return next.run(cx).await;
         }
@@ -961,9 +980,11 @@ impl Zone {
         if drop_notify && cx.query.opcode() == pharos_proto::Opcode::NOTIFY {
             return Outcome::Drop;
         }
+        // RFC 2136 §7.18: Referral responses direct queries below a cut to the delegated servers.
         // RFC 1034 §4.3.2: return the first Zone Cut between the apex and QNAME.
         // RFC 2181 §6.1: A parent zone stops authoritative answers at each child cut.
         // RFC 4343 §3: Case differences do not change Zone Cut selection.
+        // RFC 1034 §4.3.1: Answer non-recursive Queries from local authoritative data.
         let cut = zone.cut(name, question.qtype);
         // RFC 6672 §2.3: DNAME redirects strict descendants, not its owner.
         let dname = zone
@@ -975,11 +996,13 @@ impl Zone {
         let mut source = name;
         let mut yxdomain = false;
         // RFC 8020 §3.1: An existing empty non-terminal returns NOERROR with no answer.
+        // RFC 4592 §3.2: Determine name existence by labels independently of QTYPE.
         let exists = zone.exists(name);
         // RFC 4592 §2.3: An asterisk in QNAME matches only an existing asterisk label.
         let exact = zone.exact(name)
             || name.eq_ignore_ascii_case(zone.apex.as_wire())
                 && matches!(question.qtype, Type::SOA | Type::NS);
+        // RFC 6672 §3.2: Apply an ancestor DNAME before wildcard lookup.
         if let Some(rr) = dname {
             let target = &rr.rdata;
             // RFC 6672 §2.2: Replace only whole labels matching the DNAME owner suffix.
@@ -998,6 +1021,7 @@ impl Zone {
             }
         // RFC 4592 §4.5: Wildcard synthesis matches the RR owner, not the SRV Name field.
         // RFC 4592 §2.2.3: An existing empty non-terminal blocks wildcard synthesis.
+        // RFC 4592 §3.3: If a label match fails, check for a wildcard below the closest encloser.
         } else if !exists && cut.is_none() {
             // RFC 1183 §3.3: Wildcard RT records use the same matching as MX records.
             // RFC 4592 §3.3.1: the closest encloser determines wildcard synthesis.
@@ -1011,11 +1035,13 @@ impl Zone {
                 parent = &parent[1 + usize::from(parent[0])..];
             }
             // RFC 4592 §2.1.1: An asterisk label is encoded as 0x01 0x2a on the wire.
+            // RFC 4592 §2.1.2: Only the exact 0x01 0x2a label is an asterisk label.
             if parent.len() + 2 <= wildcard.len() {
                 wildcard[0] = 1;
                 wildcard[1] = b'*';
                 wildcard[2..2 + parent.len()].copy_from_slice(parent);
                 let candidate = &wildcard[..parent.len() + 2];
+                // RFC 4592 §2.1.3: A wildcard empty non-terminal ends lookup as an empty one.
                 if zone.exists(candidate) {
                     source = candidate;
                 }
@@ -1046,14 +1072,18 @@ impl Zone {
             cut = zone.cut(target, question.qtype);
         }
         // DNAME NS targets without a Referral use Self Lookup instead of local alias walking.
+        // RFC 8482 §4.1: An ANY response may return a subset of available RRsets.
         // RFC 1034 §§3.4.1, 3.6.2: CNAME matches itself; ANY takes one CNAME hop.
         if cut.is_none()
+            // RFC 1034 §5.2.2: Do not follow CNAMEs for CNAME queries.
             && question.qtype != Type::CNAME
             && !yxdomain
             && !(dname.is_some() && question.qtype == Type::NS)
         {
+            // RFC 1035 §3.3.1: Restart lookup at the canonical name when following a CNAME.
             // RFC 1034 §4.3.2: Follow a matched CNAME and restart lookup at its target.
             // RFC 2181 §10.2: PTR lookup names may alias even though PTR targets may not.
+            // RFC 1034 §5.2.2: Continue valid multi-level alias chains; they are not errors.
             let mut next_alias = zone.records_at(target, Type::CNAME).next();
             while let Some(alias) = next_alias {
                 if count == chain.len() {
@@ -1114,6 +1144,7 @@ impl Zone {
                 Ok(target) => target.to_name(),
                 Err(_) => return Outcome::Unanswered(Rcode::SERVFAIL),
             };
+            // RFC 1034 §5.2.2: Restart general lookups at each CNAME target.
             // RFC 1034 §3.6.2 and RFC 6672 §3.2: restart at CNAME or DNAME targets.
             // shortcut: the target Name is copied per Self Lookup (buffers and future are pooled); see #86.
             match cx.self_lookup(&target, question.qtype).await {
@@ -1148,15 +1179,18 @@ impl Zone {
         } else if lookup_failed || lookup.is_some() && external.is_none() {
             Rcode::SERVFAIL
         } else if let Some(response) = external {
+            // RFC 1034 §5.2.2: Preserve an error response when an alias target does not exist.
             match response.rcode() {
                 Rcode::SERVFAIL => Rcode::SERVFAIL,
                 Rcode::NXDOMAIN => Rcode::NXDOMAIN,
                 _ => Rcode::NOERROR,
             }
         // RFC 8659 §6.2: An unknown RR type at an existing name returns RCODE 0.
+        // RFC 8020 §3.1: An empty non-terminal returns NOERROR with an empty Answer as NODATA.
         } else if exists || synthesized || cut.is_some() || dname.is_some() || found {
             Rcode::NOERROR
         } else {
+            // RFC 1034 §4.3.2: A QNAME missing from an authoritative zone gets NXDOMAIN.
             Rcode::NXDOMAIN
         };
         let max = cx.max_response_size.max(512);
@@ -1171,6 +1205,7 @@ impl Zone {
             // RFC 1035 §4.1.1: authoritative Responses preserve Query flags and ID.
             // RFC 1035 §4.1.1: OPCODE identifies the operation; RD is a Query flag.
             // RFC 4035 §3.1.6: Clear CD in authoritative responses.
+            // RFC 9499 §6: Set AA on authoritative answers and clear it on pure referrals.
             // RFC 2181 §6.1: Clear AA on pure referrals at a zone cut.
             // RFC 1034 §3.7.1: QCLASS=* responses can never be authoritative.
             let mut builder = MessageBuilder::new(
@@ -1178,6 +1213,7 @@ impl Zone {
                 max,
                 cx.query.id(),
                 0x8000
+                    // RFC 6604 §2.2: Responses never set AD; Pharos does not validate DNSSEC.
                     | if question.qclass != Class::ANY
                         && (cut.is_none() || count > 0 || dname.is_some())
                     {
@@ -1185,6 +1221,7 @@ impl Zone {
                     } else {
                         0
                     }
+                    // RFC 4035 §3: Ignore the AD bit in queries when answering authoritatively.
                     | (cx.query.flags()
                         & if !drop_notify && cx.query.opcode() != pharos_proto::Opcode::QUERY {
                             0x7800
@@ -1229,7 +1266,9 @@ impl Zone {
                         .map_err(pharos_server::Error::Build)?;
                 }
             }
+            // RFC 1034 §5.2.2: Return CNAME aliases to the client with the canonical-name answer.
             for (index, rr) in chain[..count].iter().flatten().enumerate() {
+                // RFC 4592 §3.3.3: A wildcard-synthesized CNAME uses QNAME as its owner.
                 let owner = if index == 0 && synthesized {
                     question.name
                 } else {
@@ -1268,6 +1307,7 @@ impl Zone {
             }
             // RFC 4431 §2: DLV may be served at the apex as an ordinary record.
             // RFC 6672 §3.1: Answer synthesized CNAME queries in the DNAME branch.
+            // RFC 1034 §4.3.2: Copy RRsets matching QTYPE into the Answer section.
             if cut.is_none()
                 && !chain_limited
                 && lookup.is_none()
@@ -1277,14 +1317,18 @@ impl Zone {
             {
                 let owner = if count == 0 && synthesized {
                     question.name
+                // RFC 6672 §3.1: Use the DNAME owner's RRset for an exact DNAME query.
                 } else if let Some(rr) = zone.records_at(target, question.qtype).next() {
                     // RFC 9460 §2.3: SVCB answers retain the target RRset owner after CNAME.
+                    // RFC 6672 §2.3: Source matching data from the DNAME owner, not its target.
                     NameRef::parse(rr.owner.as_wire(), 0)
                         .map_err(|_| pharos_server::Error::InvalidQuery)?
                 } else {
                     NameRef::parse(target, 0).map_err(|_| pharos_server::Error::InvalidQuery)?
                 };
+                // RFC 4035 §3: Answer explicit RRSIG, DNSKEY, NSEC queries as ordinary lookups.
                 // RFC 3225 §3: Return explicitly queried DNSSEC RRsets regardless of DO.
+                // RFC 1034 §4.3.2: Copy RRs matching QTYPE into the Answer section.
                 write_set(
                     &mut builder,
                     zone,
@@ -1312,6 +1356,7 @@ impl Zone {
             }
             // RFC 2308 §2.1.1: Authoritative NXDOMAIN responses use SOA without NS records.
             // RFC 2181 §7.1: Place an SOA added to an authoritative answer in Authority.
+            // RFC 2308 §3: Authoritative NODATA responses include the zone SOA in Authority.
             let authority_type = if rcode == Rcode::NXDOMAIN
                 || external.is_some_and(|response| {
                     response.rcode() == Rcode::NOERROR && response.answer_count() == 0
@@ -1320,6 +1365,7 @@ impl Zone {
             } else if found || cut.is_some() {
                 Type::NS
             } else {
+                // RFC 2308 §2.2: NODATA is NOERROR with no relevant Answer; add SOA to Authority.
                 Type::SOA
             };
             let authority_owner = cut.map_or(zone.apex.as_wire(), |rr| rr.owner.as_wire());
@@ -1330,6 +1376,7 @@ impl Zone {
                 let owner = NameRef::parse(authority_owner, 0)
                     .map_err(|_| pharos_server::Error::InvalidQuery)?;
                 // RFC 9471 §3.3: Referral responses copy delegated NS records to Authority.
+                // RFC 1034 §2.3: Return delegation referrals so clients continue resolving.
                 write_set(
                     &mut builder,
                     zone,
@@ -1377,6 +1424,7 @@ impl Zone {
             // RFC 4035 §3.1.3.2: prove the missing name and wildcard for NXDOMAIN.
             if dnssec && cut.is_none() && !exists && !synthesized && dname.is_none() {
                 let first = zone.previous_nsec(name);
+                // RFC 4035 §3.1.3.2: Keep denial NSEC and RRSIG owner names literal in Authority.
                 if let Some(rr) = first {
                     let owner = NameRef::parse(rr.owner.as_wire(), 0)
                         .map_err(|_| pharos_server::Error::InvalidQuery)?;
@@ -1390,6 +1438,7 @@ impl Zone {
                         true,
                     )?;
                 }
+                // RFC 4035 §3.1.3.5: Derive wildcard-denial names from the closest encloser.
                 let mut parent = name;
                 // RFC 4035 §3.1.3.2: Empty non-terminals are closest enclosers too.
                 while parent[0] != 0 && !zone.exists(parent) {
@@ -1422,8 +1471,10 @@ impl Zone {
             if dnssec
                 && synthesized
                 && let Some(rr) = zone.previous_nsec(name)
+                // RFC 4035 §3.1.3.4: Include a shared wildcard NSEC proof only once.
                 && !source.eq_ignore_ascii_case(rr.owner.as_wire())
             {
+                // RFC 4035 §3.1.3.4: Keep denial NSEC and RRSIG owner names literal in Authority.
                 let owner = NameRef::parse(rr.owner.as_wire(), 0)
                     .map_err(|_| pharos_server::Error::InvalidQuery)?;
                 write_set(
@@ -1461,6 +1512,7 @@ impl Zone {
                     )?;
                 }
             }
+            // RFC 9471 §§3.1–3.3: Add available in-zone A and AAAA glue to referrals.
             // RFC 1034 §4.3.2: Referrals include available address glue.
             if let Some(cut) = cut {
                 // RFC 9471 §3.2: Include available in-zone glue for sibling nameservers.
@@ -1483,10 +1535,13 @@ impl Zone {
                     }
                 }
             }
+            // RFC 6672 §3.2: Add useful Additional records from local zone data when available.
             // RFC 1035 §3.3: MX and NS targets and RFC 2782 §3: SRV targets may have glue.
             // RFC 3596 §2.3: AAAA queries do not trigger additional section processing.
+            // RFC 1034 §4.3.2: Use local data to add useful records to the Additional section.
             if cut.is_none() {
                 // RFC 1706 §5: NSAP answers do not trigger additional address processing.
+                // RFC 7553 §4: URI RRs do not cause Additional Section processing.
                 let target_offset = match question.qtype {
                     // RFC 1035 §3.3.3: MB MADNAME is the single name in its RDATA.
                     Type::MB => Some(0),
@@ -1500,9 +1555,11 @@ impl Zone {
                     _ => None,
                 };
                 // RFC 1035 §§3.3.9, 3.3.11; RFC 2782 §3; RFC 1183 §§1, 3.3; RFC 2230 §3.1; RFC 9460 §4.1: Select target data types.
+                // RFC 1183 §2.2: RP records cause no additional section processing.
                 let additional_types: &[Type] = match question.qtype {
                     Type::MB => &[Type::A],
                     Type::MX | Type::AFSDB => &[Type::A, Type::AAAA],
+                    // RFC 1183 §3.3: RT additional processing does not recurse through RT records.
                     Type::RT => &[Type::A, Type::AAAA, Type::X25, Type::ISDN],
                     Type::SVCB => &[Type::A, Type::AAAA, Type::SVCB],
                     Type::HTTPS => &[Type::A, Type::AAAA, Type::HTTPS],

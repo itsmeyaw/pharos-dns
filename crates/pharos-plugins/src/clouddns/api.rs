@@ -104,6 +104,7 @@ impl Api {
             if !response.is_success() {
                 return Err(status_error(&response));
             }
+            // RFC 8259 §8.1: Parse Cloud DNS response JSON from the network as UTF-8.
             let page: Page = serde_json::from_slice(&response.body)
                 .map_err(|error| ApiError(format!("list response: {}", json_error(&error))))?;
             rrsets.extend(page.rrsets.into_iter().map(|wire| Rrset {
@@ -148,6 +149,7 @@ impl Api {
             .await
             .map_err(|error| ApiError(format!("credentials: {error}")))?;
         let request = Request::get(url)
+            // RFC 6750 §2: Send the token only in the Authorization header, not query or body.
             .bearer(token.as_str())
             .map_err(|error| ApiError(error.to_string()))?;
         self.http

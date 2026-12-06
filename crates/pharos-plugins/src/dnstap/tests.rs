@@ -218,10 +218,12 @@ async fn deferred_error_rcodes_get_a_synthesized_response() {
             .clone()
             .unwrap();
         let response = pharos_proto::Message::parse(&wire).unwrap();
+        // RFC 1035 §4.1.1: Error responses copy the ID and RD bit, set QR, and carry the RCODE.
         assert_eq!(response.id(), 1);
         assert_eq!(response.flags() & 0x800f, 0x8000 | rcode, "{outcome:?}");
         assert_eq!(response.flags() & 0x0100, 0x0100, "RD is copied");
         let question = response.questions().next().unwrap();
+        // RFC 1035 §4.1.2: The captured response retains the original question name.
         assert_eq!(question.name.to_string(), "example.org.");
     }
 }

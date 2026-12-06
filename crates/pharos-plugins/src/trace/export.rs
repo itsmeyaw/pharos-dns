@@ -44,9 +44,10 @@ struct Target {
 }
 
 impl Target {
-    // RFC 3986 §3: scheme, authority, path and query; RFC 9110 §7.1 makes the origin-form `path?query` the request target.
+    // RFC 3986 §3; RFC 9112 §3.2.1: parse URI components and send path and query as origin-form.
     fn parse(url: &str) -> Result<Self, String> {
         let lower = url.to_ascii_lowercase();
+        // RFC 3986 §3.1: a scheme is case-insensitive, so match it on the lowercased URL.
         let (tls, rest) = if lower.starts_with("http://") {
             (false, &url[7..])
         } else if lower.starts_with("https://") {
@@ -55,8 +56,10 @@ impl Target {
             return Err(format!("unsupported collector URL '{url}'"));
         };
         let rest = rest.split('#').next().unwrap_or_default();
+        // RFC 3986 §3.2: the authority ends at the first "/" or "?" (the fragment was cut above).
         let end = rest.find(['/', '?']).unwrap_or(rest.len());
         let (authority, path) = rest.split_at(end);
+        // RFC 9110 §4.2.4: reject userinfo in the collector URL.
         if authority.contains('@') {
             // shortcut: no userinfo credentials in a collector URL, add Basic auth when a deployment needs it.
             return Err(format!("collector URL '{url}' must not carry credentials"));
@@ -74,6 +77,7 @@ impl Target {
                 None => (authority, None),
             },
         };
+        // RFC 9110 §4.2.1 and §4.2.2: an empty host is invalid.
         if host.is_empty() {
             return Err(format!("collector URL '{url}' has no host"));
         }
@@ -85,6 +89,7 @@ impl Target {
             None if tls => 443,
             None => 80,
         };
+        // RFC 9110 §4.2.3: an empty path is equivalent to "/", the normal form.
         let path = if path.starts_with('/') {
             path.to_owned()
         } else {
@@ -110,6 +115,7 @@ impl Transport {
         let target = Target::parse(endpoint)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let tls = if target.tls {
+            // RFC 9110 §4.3.4: use the collector URL host as the HTTPS reference identity.
             let name = ServerName::try_from(target.host.clone())
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
             let config = client_config(&ClientOptions::default())?;
@@ -124,12 +130,16 @@ impl Transport {
         let tcp = TcpStream::connect((self.target.host.as_str(), self.target.port)).await?;
         tcp.set_nodelay(true)?;
         // RFC 9110 §9.3 and §8.3: the method, the exporter's headers (media type among them), then the body's length.
+        // RFC 9112 §6.2: frame request content with Content-Length; no Transfer-Encoding is sent.
+        // RFC 9112 §3.2.1: send only path and query in origin-form, using "/" for an empty path.
+        // RFC 9110 §7.2: the request head puts Host first, with the target URI's authority.
         let head = format!(
             "{method} {} HTTP/1.1\r\nHost: {}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
             self.target.path,
             self.target.authority,
             body.len()
         );
+        // RFC 9110 §4.2.2: secure HTTPS collector requests before sending HTTP data.
         match &self.tls {
             Some((connector, name)) => {
                 let mut stream = connector.connect(name.clone(), tcp).await?;
@@ -192,17 +202,20 @@ impl Encoder {
     fn method(&self) -> &'static str {
         match self {
             // Zipkin v2 API spec: spans are POSTed to /api/v2/spans.
+            // RFC 9110 §9.3.3: POST asks the target resource to process the enclosed data.
             Self::Zipkin { .. } => "POST",
             // dd-trace-go v2.10.1 transport.go send: traces are POSTed to /v0.4/traces (the agent also accepts PUT).
             Self::Datadog { .. } => "POST",
         }
     }
 
+    // RFC 9110 §8.3: label exported message content with its media type.
     /// The header lines of a request carrying `count` spans, each ended by CRLF.
     fn headers(&self, count: usize) -> String {
         match self {
             // Zipkin v2 API spec: the JSON encoding is application/json.
             // zipkin-go reporter/http sendBatch: `b3: 0` keeps a sidecar from tracing the report itself.
+            // RFC 8259 §11: media type application/json takes no charset parameter.
             Self::Zipkin { .. } => "b3: 0\r\nContent-Type: application/json\r\n".to_owned(),
             // dd-trace-go v2.10.1 transport.go datadogHeaders and send: the tracer identity, the trace count and top-level spans marked by the client.
             Self::Datadog { .. } => format!(

@@ -78,6 +78,7 @@ fn doh_server() {
                         }
                         _ => body.collect().await.unwrap().to_bytes().to_vec(),
                     };
+                    // RFC 1035 §4.1.1: Set QR in the DNS response header.
                     wire[2] |= 0x80;
                     Ok::<_, std::convert::Infallible>(
                         Response::builder()

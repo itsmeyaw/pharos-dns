@@ -136,6 +136,7 @@ impl Stub {
             state.rejected_nonce = true;
             return problem(400, "badNonce", "try again");
         }
+        // RFC 8555 §6.2: ACME POST bodies use flattened JWS signed with the account key.
         let envelope: Value = serde_json::from_slice(body).unwrap();
         let protected = envelope["protected"].as_str().unwrap();
         let header: Value = serde_json::from_slice(&decode(protected)).unwrap();
@@ -180,6 +181,7 @@ impl Stub {
                     br#"{"status":"valid"}"#.to_vec(),
                 )
             }
+            // RFC 8555 §7.4: create an order, finalize only after authorization.
             "/order" => {
                 assert_eq!(payload.unwrap()["identifiers"][0]["value"], self.name);
                 let (_, mut headers, body) = json(self.order("pending", state));
@@ -187,6 +189,7 @@ impl Stub {
                 (201, headers, body)
             }
             "/authz/1" => {
+                // RFC 8555 §6.3: resource retrieval uses POST-as-GET with an empty JWS payload.
                 assert!(
                     payload.is_none(),
                     "an authorization is fetched with POST-as-GET"
@@ -201,6 +204,7 @@ impl Stub {
                     ],
                 }))
             }
+            // RFC 8555 §7.5.1: signal readiness by POSTing an empty JSON object to the challenge.
             "/chall/1" => {
                 assert_eq!(payload.unwrap(), json!({}));
                 // RFC 8555 §8.4: the CA looks for base64url(SHA-256(token "." thumbprint)) at _acme-challenge.<identifier>.
@@ -258,6 +262,7 @@ impl Stub {
             0x31,
             &sequence(&[&tlv(6, &[0x55, 4, 3]), &tlv(0x0c, b"Stub CA")]),
         )]);
+        // RFC 5280 §4.2.1.6: encode the DNS identifier as a dNSName in SubjectAltName.
         let san = tlv(0x30, &tlv(0x82, self.name.as_bytes()));
         let extensions = tlv(
             0xa3,
@@ -392,6 +397,7 @@ async fn issued(name: &str) {
 
     let state = stub.state.lock().unwrap();
     assert_eq!(state.log[0], "GET /directory");
+    // RFC 8555 §7.4.2: retrieve the issued certificate with POST-as-GET from its certificate URL.
     assert!(state.log.iter().any(|line| line == "POST /cert/1"));
     drop(state);
     assert!(

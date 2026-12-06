@@ -200,7 +200,7 @@ async fn exchanges_a_query_with_a_doq_upstream() {
     let (upstream, alpn) = &seen[0];
     assert_eq!(&upstream[..2], &[0, 0]);
     assert_eq!(alpn.as_deref(), Some(&b"doq"[..]));
-    // RFC 9250 §4.2.1: the edns-tcp-keepalive option never goes to a DoQ server.
+    // RFC 9250 §5.5.2: DoQ messages MUST NOT carry edns-tcp-keepalive; the proxy strips option 11.
     let upstream = Message::parse(upstream).unwrap();
     assert_eq!(upstream.opt().unwrap().options().iter().count(), 0);
 }
@@ -229,6 +229,7 @@ async fn doq_upstream_ignores_force_tcp_and_prefer_udp() {
     }
 }
 
+// RFC 9525 §6.6: an automated client SHOULD terminate when the server identity does not match.
 // RFC 6125 §6.4.1: CoreDNS v1.15.0 TestProxyDoQVerifiesServerName.
 #[tokio::test]
 async fn wrong_server_name_fails_the_handshake() {
@@ -267,6 +268,7 @@ async fn binds_the_source_address() {
 }
 
 // CoreDNS v1.15.0 TestProxyDoQReusesOneConnectionForConcurrentQueries.
+// RFC 9250 §5.5.1: DNS clients SHOULD send Queries concurrently on one connection's streams.
 #[tokio::test]
 async fn concurrent_queries_share_one_connection() {
     const QUERIES: usize = 16;
@@ -346,6 +348,7 @@ async fn replaces_a_connection_the_server_closed() {
     let proxy = proxy(&server, "localhost");
     exchange(&proxy, &query(1, EXAMPLE, &[])).await.unwrap();
     wait_closed(&server, 0).await;
+    // RFC 9250 §4.4: A failed connection abandons its transactions; a retry uses a new connection.
     // RFC 7766 §6.2.4: the client may not have seen the close yet, so it reports CachedClosed and the caller retries.
     let mut second = exchange(&proxy, &query(2, EXAMPLE, &[])).await;
     if matches!(second, Err(Error::CachedClosed)) {

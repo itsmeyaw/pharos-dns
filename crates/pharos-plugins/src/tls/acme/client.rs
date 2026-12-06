@@ -120,6 +120,7 @@ fn field(value: &Value, name: &str) -> io::Result<String> {
 }
 
 fn json_body(response: &Response) -> io::Result<Value> {
+    // RFC 8555 §5: Parse the response body only when it is valid UTF-8.
     serde_json::from_slice(&response.body)
         .map_err(|error| fail(format!("ACME response is not JSON: {error}")))
 }
@@ -133,6 +134,7 @@ impl<'a> Client<'a> {
         email: Option<&str>,
     ) -> io::Result<Client<'a>> {
         let response = http
+            // RFC 9110 §9.3.1: Fetch directory with GET and no content.
             .request(Method::GET, directory, None, Vec::new())
             .await?;
         if response.status != 200 {
@@ -146,6 +148,7 @@ impl<'a> Client<'a> {
         let mut client = Client {
             http,
             key,
+            // RFC 8555 §7.1: The client needs only newNonce, newAccount, and newOrder resources.
             new_nonce: field(&directory, "newNonce")?,
             new_account: field(&directory, "newAccount")?,
             new_order: field(&directory, "newOrder")?,
@@ -153,14 +156,15 @@ impl<'a> Client<'a> {
             kid: String::new(),
             secure,
         };
-        // RFC 8555 §7.3: the client agrees to the terms of service as CoreDNS does (`Agreed: true`).
+        // RFC 8555 §7.1.2: newAccount carries termsOfServiceAgreed and optional contact fields.
         let mut payload = json!({"termsOfServiceAgreed": true});
         if let Some(email) = email {
             payload["contact"] = json!([format!("mailto:{email}")]);
         }
         let url = client.new_account.clone();
         let response = client.post(&url, Some(&payload), Identity::Jwk).await?;
-        // RFC 8555 §7.3: 201 for a new account and 200 for an existing one, with the account URL in Location.
+        // RFC 8555 §7.3.1: 201 new, 200 existing; both return Location.
+        // RFC 9110 §15.3.2: A 201 response names the created account in Location.
         client.kid = response
             .header("location")
             .ok_or_else(|| fail("ACME newAccount response lacks Location"))?
@@ -202,8 +206,10 @@ impl<'a> Client<'a> {
         self.require_https(url)?;
         for attempt in 0..2 {
             let nonce = self.nonce().await?;
+            // RFC 8555 §6.2: Sign ACME requests with non-empty bodies using account key.
             let body = self
                 .key
+                // RFC 8555 §6.4: Sign and POST the exact server-provided URL.
                 .sign(identity, &nonce, url, payload)
                 .map_err(|_| fail("signing an ACME request failed"))?;
             let response = self
@@ -215,13 +221,16 @@ impl<'a> Client<'a> {
             if response.status < 400 {
                 return Ok(response);
             }
+            // RFC 9457 §3: Parse problem-details JSON from error responses.
             let problem: Value = serde_json::from_slice(&response.body).unwrap_or_default();
+            // RFC 9457 §3.2: Ignore unrecognized problem-detail members.
             let kind = problem["type"].as_str().unwrap_or("unknown");
             // RFC 8555 §6.5: on badNonce the client retries once with the fresh nonce from the error.
+            // RFC 9110 §9.2.2: badNonce means POST was not applied; retry once is safe.
             if kind.ends_with(":badNonce") && attempt == 0 {
                 continue;
             }
-            // RFC 7807 §3.1: a problem document has "type" and "detail".
+            // RFC 9457 §3.1.4: Display problem detail as human-readable error context.
             return Err(fail(format!(
                 "ACME {url}: HTTP {} {kind}: {}",
                 response.status,
@@ -274,8 +283,10 @@ impl<'a> Client<'a> {
             .map_err(|_| fail("generating a certificate key failed"))?;
         let key =
             der::certificate_key(&pkcs8).map_err(|_| fail("loading the certificate key failed"))?;
+        // RFC 9525 §5: CSR requests one dNSName identifier (DNS-ID) for the order name.
         let csr = der::csr(&key, &[name.to_owned()])
             .map_err(|_| fail("signing the certificate request failed"))?;
+        // RFC 8555 §7.4: POST base64url DER CSR to the order finalize URL.
         let response = self
             .authenticated(&finalize, Some(&json!({"csr": b64(csr)})))
             .await?;
@@ -283,6 +294,7 @@ impl<'a> Client<'a> {
         let mut order = json_body(&response)?;
         // RFC 8555 §7.4: poll the order until it is "valid" (a certificate URL appears) or "invalid".
         loop {
+            // RFC 8555 §7.1.6: Pending/ready/processing are nonterminal; valid/invalid terminal.
             match order["status"].as_str() {
                 Some("valid") => break,
                 Some("invalid") => {
@@ -304,6 +316,7 @@ impl<'a> Client<'a> {
             retry_after = retry_after_of(&response);
             order = json_body(&response)?;
         }
+        // RFC 8555 §7.4.2: POST-as-GET the order's certificate URL.
         let response = self
             .authenticated(&field(&order, "certificate")?, None)
             .await?;
@@ -326,6 +339,7 @@ impl<'a> Client<'a> {
     {
         let response = self.authenticated(url, None).await?;
         let authorization = json_body(&response)?;
+        // RFC 8555 §7.1.4: Valid needs no action; pending offers challenges.
         match authorization["status"].as_str() {
             Some("valid") => return Ok(()),
             Some("pending") => {}
@@ -352,11 +366,13 @@ impl<'a> Client<'a> {
         ));
         let record = format!("_acme-challenge.{identifier}.");
         solver.present(&record, &value);
+        // RFC 8555 §8.4: Remove the TXT record when challenge reaches "valid" or "invalid".
         let _cleanup = Presented {
             solver,
             record: &record,
             value: &value,
         };
+        // RFC 8555 §8.2: Wait until TXT propagates or is served in-process before validation.
         propagated(record.clone(), value.clone()).await?;
         // RFC 8555 §7.5.1: an empty JSON object tells the server the challenge is ready.
         self.authenticated(&challenge_url, Some(&json!({}))).await?;
@@ -391,6 +407,7 @@ struct Presented<'a> {
     value: &'a str,
 }
 
+// RFC 8555 §8.4: De-provision the DNS-01 TXT record when the challenge completes.
 impl Drop for Presented<'_> {
     fn drop(&mut self) {
         self.solver.clean_up(self.record, self.value);

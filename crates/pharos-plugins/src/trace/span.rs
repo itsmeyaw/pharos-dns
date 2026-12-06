@@ -62,6 +62,7 @@ impl SpanRecord {
     ) -> Self {
         let mut name = [0; 255];
         let mut name_len = 0;
+        // RFC 1035 §4.1.2: QTYPE identifies the type of the DNS question captured in this span.
         let mut qtype = Type(0);
         if let Some(question) = cx.query.questions().next() {
             qtype = question.qtype;

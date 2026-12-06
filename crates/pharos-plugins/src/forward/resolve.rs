@@ -90,12 +90,14 @@ fn lookup_chain(
     let socket = UdpSocket::bind(bind)?;
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
     socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+    // RFC 5452 §9.1: Connected UDP drops datagrams from other source addresses or ports.
     socket.connect(resolver)?;
     socket.send(&query)?;
     let mut wire = [0; 65535];
     let len = socket.recv(&mut wire)?;
+    // RFC 7766 §4: Retry a truncated UDP Response over TCP.
     let response_len = if len >= 4 && wire[2] & 0x02 != 0 {
-        // RFC 7766 §5: Retry truncated UDP responses over TCP.
+        // RFC 6891 §4.3: Retry truncated UDP responses over TCP to obtain the complete answer.
         let stream = TcpStream::connect_timeout(&resolver, Duration::from_secs(2))?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;

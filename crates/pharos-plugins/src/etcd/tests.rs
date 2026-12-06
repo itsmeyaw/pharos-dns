@@ -1075,6 +1075,7 @@ async fn txt_lookups() {
     );
 }
 
+// RFC 2181 §5.1, §9: include a complete RRset or set TC and omit it when it cannot fit.
 // RFC 7766 §3: a Response that does not fit in UDP is truncated, here the 600-octet TXT in 512.
 #[tokio::test]
 async fn a_large_txt_sets_tc() {
@@ -1312,7 +1313,7 @@ async fn sets_beyond_the_pairwise_limits_are_answered_alike() {
     assert!(reply.answer.iter().all(|r| r.contains("SRV 10 5 80 k")));
 }
 
-// RFC 4343 §3.1: the zone of a Query is found without regard to case, and the key is lowercased.
+// RFC 4343 §3: DNS name lookups compare ASCII labels case-insensitively.
 #[tokio::test]
 async fn names_are_looked_up_without_regard_to_case() {
     let f = lookup().await;

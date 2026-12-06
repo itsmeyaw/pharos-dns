@@ -62,12 +62,14 @@ pub(super) fn local_endpoint(
     if let Some(ip) = ipv6 {
         fields.push(format!("\"ipv6\":{}", quoted(&ip.to_string())));
     }
+    // RFC 8259 §6: encode the optional endpoint port as an integer JSON number.
     if port != 0 {
         fields.push(format!("\"port\":{port}"));
     }
     (!fields.is_empty()).then(|| format!("{{{}}}", fields.join(",")))
 }
 
+// RFC 8259 §2: each exported batch is a complete JSON text.
 /// Encode `spans` as one Zipkin v2 `POST /api/v2/spans` body.
 // Zipkin v2 API spec: the body is a JSON array of Span objects.
 pub(super) fn encode<'a>(
@@ -75,6 +77,7 @@ pub(super) fn encode<'a>(
     local_endpoint: Option<&str>,
     out: &mut String,
 ) {
+    // RFC 8259 §5: each batch is encoded as an array of span values.
     out.push('[');
     for (index, span) in spans.into_iter().enumerate() {
         if index != 0 {
@@ -83,11 +86,14 @@ pub(super) fn encode<'a>(
         let mut id = [0; 16];
         let id = hex_id(span.id, &mut id);
         // zipkin-go model/span.go MarshalJSON: a sub-microsecond duration is reported as 1µs, otherwise rounded to the microsecond.
+        // RFC 8259 §6: timestamps and durations are emitted as decimal JSON numbers.
         let duration = match span.duration_nanos {
             0 => 0,
             nanos => ((nanos + 500) / 1000).max(1),
         };
         // Zipkin v2 API spec: `kind` SERVER marks the receiving side, as RPCServerOption does in CoreDNS.
+        // RFC 8259 §3: each span is encoded as a JSON value.
+        // RFC 8259 §6: encode the Zipkin timestamp and duration as integer JSON numbers.
         write!(
             out,
             "{{\"traceId\":\"{id}\",\"id\":\"{id}\",\"name\":\"{SPAN_NAME}\",\"kind\":\"SERVER\",\"timestamp\":{},\"duration\":{duration}",
@@ -104,6 +110,7 @@ pub(super) fn encode<'a>(
             json_string(out, &format!("error:{error}"));
             out.push_str("}]");
         }
+        // RFC 8259 §4: tags is a JSON object of comma-separated name/string-value pairs.
         out.push_str(",\"tags\":{");
         let mut first = true;
         // CoreDNS v1.15.0 request/request.go Name and Type: the name is lowercased and the type is its mnemonic.

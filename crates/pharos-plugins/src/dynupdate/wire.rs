@@ -36,7 +36,9 @@ fn validate_names(kind: Type, data: &[u8]) -> io::Result<()> {
         Type::MINFO | Type::RP => (0, 2, Some(0)),
         // RFC 1035 §3.3.13: SOA RDATA has two domain names followed by five 32-bit values.
         Type::SOA => (0, 2, Some(20)),
+        // RFC 2230 §3.1: KX RDATA is a 16-bit preference then one uncompressed EXCHANGER name.
         Type::MX | Type::AFSDB | Type::RT | Type::KX | Type::LP => (2, 1, Some(0)),
+        // RFC 2163 §4, RFC 3597 §4: PX RDATA is a 16-bit preference then two uncompressed names.
         Type::PX => (2, 2, Some(0)),
         Type::SRV => (6, 1, Some(0)),
         Type::SVCB | Type::HTTPS => (2, 1, None),
@@ -51,6 +53,7 @@ fn validate_names(kind: Type, data: &[u8]) -> io::Result<()> {
             }
             (offset, 1, Some(0))
         }
+        // RFC 4025 §2.3: gateway type selects none, a 4-octet IPv4, 16-octet IPv6, or a name.
         Type::IPSECKEY => {
             let gateway = *data.get(1).ok_or_else(invalid)?;
             match gateway {
@@ -61,6 +64,7 @@ fn validate_names(kind: Type, data: &[u8]) -> io::Result<()> {
                 _ => return Err(invalid()),
             }
         }
+        // RFC 8777 §4.2.4: the relay field is empty, 4 octets, 16 octets or one uncompressed name.
         Type::AMTRELAY => {
             let relay = *data.get(1).ok_or_else(invalid)? & 0x7f;
             match relay {
@@ -71,6 +75,7 @@ fn validate_names(kind: Type, data: &[u8]) -> io::Result<()> {
                 _ => return Err(invalid()),
             }
         }
+        // RFC 8005 §5.6: HIP RVS names follow the HIT and key and must be stored uncompressed.
         Type::HIP => {
             let header = data.get(..4).ok_or_else(invalid)?;
             let mut offset = 4usize

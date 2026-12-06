@@ -10,6 +10,7 @@ use pharos_plugins::proxy::{Options, Proxy, Transport};
 use tokio::{net::UdpSocket, sync::Barrier, time::Duration};
 
 // RFC 1035 §4.1.1: Header ID, flags, and counts identify a DNS query or response.
+// RFC 1035 §3.2.2: Type code 2 denotes NS.
 const QUERY: &[u8] = &[0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1];
 const REQUESTS: usize = 128;
 const CONCURRENCY: usize = 16;

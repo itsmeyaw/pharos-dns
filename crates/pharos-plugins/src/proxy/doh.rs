@@ -39,6 +39,7 @@ impl Https {
     pub fn new(address: SocketAddr, tls: Tls, method: Method) -> Self {
         // RFC 7301 §3.1: offer h2 first; a server that selects nothing is spoken to in HTTP/1.1.
         let mut config = (*tls.config).clone();
+        // RFC 9113 §3.2: the client offers "h2" and never "h2c".
         config.alpn_protocols = doh::ALPN.iter().map(|protocol| protocol.to_vec()).collect();
         // RFC 9110 §7.2: the Host is the name the Corefile gives, else the Upstream's IP address.
         let authority = match &tls.server_name {
@@ -107,6 +108,7 @@ enum Sender {
 }
 
 impl Sender {
+    // RFC 9113 §6.8: GOAWAY closes the connection, preventing new streams.
     fn is_closed(&self) -> bool {
         match self {
             Self::H2(sender) => sender.is_closed(),
@@ -198,7 +200,7 @@ impl Pool {
             *h2 = None;
         }
         drop(h2);
-        // RFC 9112 §9.3: an HTTP/1.1 connection carries one request at a time, so it leaves the pool while in use.
+        // RFC 9112 §9.3.2: Optional pipelining lets this pool use one request per connection.
         let mut h1 = lock(&self.h1);
         while let Some(connection) = h1.pop() {
             if connection.fresh(expire, max_age) {
@@ -220,6 +222,7 @@ pub(super) enum Failure {
 impl Failure {
     fn into_io(self) -> io::Error {
         match self {
+            // RFC 9113 §7: Wrap Hyper errors generically; do not branch on unknown HTTP/2 codes.
             Self::Http(error) => io::Error::other(error),
             Self::Status(status) => io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -232,6 +235,7 @@ impl Failure {
     fn into_error(self, reused: bool) -> Error {
         match &self {
             // RFC 9112 §9.3.1: a request that never reached a closed idle connection is safe to resend.
+            // RFC 9110 §9.2.2: Idempotent DNS Queries can be retried safely.
             Self::Http(error) if reused && (error.is_canceled() || error.is_closed()) => {
                 Error::CachedClosed
             }
@@ -246,21 +250,28 @@ pub(super) async fn connect(
     source: Option<IpAddr>,
     https: &Https,
 ) -> io::Result<Connection> {
+    // RFC 9113 §9.1.1: Bind one origin per connection; verify its server identity.
     let tcp = connect_tcp(address, source).await?;
     let local_addr = tcp.local_addr()?;
-    // RFC 8484 §5: DoH clients authenticate the server before sending Queries.
+    // RFC 8484 §3: Verify the identity of the DoH server selected for this connection.
+    // RFC 9112 §9.7: Complete TLS handshake before sending the first HTTP request.
     let tls = TlsConnector::from(https.tls.config.clone())
+        // RFC 9525 §6: Match the configured reference identity against the server certificate.
         .connect(https.tls.server_name.clone(), tcp)
         .await?;
+    // RFC 9113 §10.2: ALPN selects h2 before HTTP/2 starts, preventing cross-protocol attacks.
     let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
     let io = TokioIo::new(tls);
     let sender = if h2 {
+        // RFC 9113 §8.4: hyper disables server push with SETTINGS_ENABLE_PUSH=0.
         let (sender, connection) = http2::handshake(TokioExecutor::new(), io)
             .await
             .map_err(io::Error::other)?;
+        // RFC 9113 §5.2.2: Poll the connection to read frames, including WINDOW_UPDATE, promptly.
         tokio::spawn(connection);
         Sender::H2(sender)
     } else {
+        // RFC 9112 §2.2: hyper's HTTP/1.1 client writes no extra CRLF before or after a request.
         let (sender, connection) = http1::handshake(io).await.map_err(io::Error::other)?;
         tokio::spawn(connection);
         Sender::H1(sender)
@@ -280,9 +291,11 @@ async fn round_trip(
     request: Request<Full<Body>>,
     out: &mut [u8],
 ) -> Result<usize, Failure> {
+    // RFC 8484 §5.3: Use only the response to the DoH request initiated by this client.
     let response = match sender {
         Sender::H2(sender) => {
             sender.ready().await.map_err(Failure::Http)?;
+            // RFC 9113 §8.1: Each request uses a new stream, ended after its headers or body.
             sender.send_request(request).await
         }
         Sender::H1(sender) => {
@@ -292,14 +305,18 @@ async fn round_trip(
     }
     .map_err(Failure::Http)?;
     // RFC 8484 §4.2.1: only a 2xx response carries the Response Message.
+    // RFC 9112 §4: The client acts on the status code class and ignores the reason-phrase.
     if !response.status().is_success() {
         return Err(Failure::Status(response.status()));
     }
+    // RFC 8484 §8.2: Discard DoH response cookies with the unused response headers.
     let mut body = response.into_body();
     let mut len = 0;
+    // RFC 9112 §7.1.2: hyper decodes chunks; into_data discards trailer frames.
     while let Some(frame) = body.frame().await {
         if let Ok(data) = frame.map_err(Failure::Http)?.into_data() {
             let end = len + data.len();
+            // RFC 9110 §17.5: a response body larger than the Message buffer is refused.
             out.get_mut(len..end)
                 .ok_or(Failure::TooLarge)?
                 .copy_from_slice(&data);
@@ -320,6 +337,7 @@ pub(super) async fn probe(
 ) -> io::Result<Vec<u8>> {
     let mut connection = timeout(dial, connect(address, source, https)).await??;
     // CoreDNS v1.15.0 plugin/pkg/proxy/health.go dohHc.send: health checks always POST.
+    // RFC 8484 §4.1: POST carries the DNS Message as the HTTP request body.
     let mut body = Pool::default().body();
     let request = https
         .endpoint
@@ -333,6 +351,7 @@ pub(super) async fn probe(
             )
         })
         .ok_or(io::ErrorKind::InvalidInput)?
+        // RFC 9110 §8.6: hyper sets Content-Length from the exact size of this Full body.
         .map(|()| Full::new(body));
     let mut response = vec![0; usize::from(u16::MAX)];
     let len = timeout(
@@ -375,7 +394,9 @@ impl Proxy {
             )));
         };
         // RFC 5625 §4.1: Accept packets with unknown DNS flags for proxying.
+        // RFC 5625 §4.3: Forward Queries regardless of QTYPE and QCLASS.
         let message = Message::parse(query).map_err(|_| Error::InvalidRequest)?;
+        // RFC 8484 §6: The application/dns-message payload is at most 65535 octets.
         if query.len() > response.len() || query.len() > usize::from(u16::MAX) {
             return Err(Error::InvalidRequest);
         }

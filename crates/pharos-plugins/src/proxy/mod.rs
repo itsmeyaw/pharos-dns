@@ -47,6 +47,7 @@ use tokio::{
 const SHARDS: usize = 32;
 static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 thread_local! { static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS; }
+// RFC 7766 §6.2.3: Expire idle DNS-over-TCP sessions after a bounded interval.
 const EXPIRE: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 thread_local! { static RRSET_SCRATCH: RefCell<Vec<RecordIndex>> = const { RefCell::new(Vec::new()) }; }
@@ -101,7 +102,8 @@ pub struct Tls {
     pub server_name: ServerName<'static>,
 }
 
-// RFC 7858 §3.1: DoT clients authenticate the server before sending Queries.
+// RFC 7858 §3.2: Authenticate the configured DoT server before sending Queries.
+// RFC 8310 §6.6: Complete TLS server authentication before returning the DNS-over-TLS stream.
 async fn connect_tls(
     address: SocketAddr,
     source: Option<IpAddr>,
@@ -109,6 +111,7 @@ async fn connect_tls(
 ) -> io::Result<ClientStream<TcpStream>> {
     let tcp = connect_tcp(address, source).await?;
     TlsConnector::from(Arc::clone(&tls.config))
+        // RFC 8310 §8.1: Verify certificates against roots and Upstream ServerName.
         .connect(tls.server_name.clone(), tcp)
         .await
 }
@@ -288,6 +291,7 @@ fn same_ecs(request: &Message<'_>, response: &Message<'_>) -> bool {
     if request.opt().is_none() {
         return !has_ecs(response);
     }
+    // RFC 7871 §7.2.2: Relay, do not reject, a Response SCOPE longer than Query SOURCE.
     match (ecs_option(request), ecs_option(response)) {
         (Ok(Some(query)), Ok(Some(answer))) => {
             // RFC 7871 §7.3: Responses echo ECS family, source prefix, and address.
@@ -295,6 +299,7 @@ fn same_ecs(request: &Message<'_>, response: &Message<'_>) -> bool {
                 && query.source_prefix() == answer.source_prefix()
                 && query.address() == answer.address()
         }
+        // RFC 7871 §7.3: A Response without ECS is treated as SCOPE PREFIX-LENGTH 0.
         (Ok(Some(_)), Ok(None)) => true,
         (Ok(None), Ok(None)) => true,
         _ => false,
@@ -476,6 +481,7 @@ fn opt_rdata_range(message: &Message<'_>, wire: &[u8]) -> Option<(usize, usize)>
     ))
 }
 
+// RFC 6891 §6.2.6: Process OPT contents when adapting upstream transactions to their transport.
 fn sanitize_edns(
     wire: &mut [u8],
     length: usize,
@@ -493,6 +499,7 @@ fn sanitize_edns(
         let code = u16::from_be_bytes([wire[read], wire[read + 1]]);
         let data_len = usize::from(u16::from_be_bytes([wire[read + 2], wire[read + 3]]));
         let option_len = 4 + data_len;
+        // RFC 8484 §10: DoH does not forward TCP-specific EDNS keepalive options.
         if code == 11
             && matches!(
                 transport,
@@ -515,6 +522,7 @@ fn sanitize_edns(
             wire[write + 2..write + 4].fill(0);
             write += 4;
         } else {
+            // RFC 8310 §11.1: Preserve zero ECS SOURCE PREFIX-LENGTH when forwarding.
             wire.copy_within(read..read + option_len, write);
             if code == 8 {
                 // RFC 7871 §6: ECS queries use SCOPE PREFIX-LENGTH zero.
@@ -946,6 +954,8 @@ impl Proxy {
         }
         // RFC 7766 §5: DNS forwarders must support both UDP and TCP transport.
         // CoreDNS v1.15.0 plugin/pkg/proxy/connect.go: a TLS-configured Upstream always uses TLS.
+        // RFC 5625 §4.4.1: Forward an incoming TCP query upstream over TCP.
+        // RFC 5625 §4.4.1: TCP clients use TCP unless prefer_udp applies; force_tcp wins.
         let selected = if self.https.is_some() {
             Transport::Https
         } else if self.tls.is_some() {
@@ -962,6 +972,7 @@ impl Proxy {
             .await;
         // RFC 2181 §9: a client can retry a truncated response over TCP.
         // RFC 9520 §3.1: Retry a truncated UDP response over TCP to the same server.
+        // RFC 7766 §4: Retry truncated UDP responses over TCP.
         let result = match result {
             Ok(_result)
                 if selected == Transport::Udp
@@ -990,6 +1001,7 @@ impl Proxy {
         transport: Transport,
         start: Instant,
     ) -> Result<(usize, bool), Error> {
+        // RFC 8484 §4.1: Parse application/dns-message responses as DNS wire messages.
         if let Err(error) = Message::parse(&response[..length]) {
             if transport != Transport::Udp || !is_overflow(&error) {
                 return Err(Error::Io(io::ErrorKind::InvalidData.into()));
@@ -1023,6 +1035,7 @@ impl Proxy {
         let (close_after, ttl_normalization) = {
             let answer = Message::parse(&response[..length])
                 .map_err(|_| Error::Io(io::ErrorKind::InvalidData.into()))?;
+            // RFC 1035 §7.3: Associate response timing with the transmission that matched it.
             if let Some(metrics) = &self.metrics {
                 let code = answer.rcode().0;
                 // shortcut: first observation of an RCODE allocates; pre-register codes if cold traffic matters.
@@ -1031,11 +1044,13 @@ impl Proxy {
                     .observe(start.elapsed().as_secs_f64());
             }
             // RFC 5452 §4.2: Response Question must match the outstanding Query.
+            // RFC 7766 §7: Match the Response Question to the outstanding Query.
             let same_questions = request.question_count() == answer.question_count()
                 && request
                     .questions()
                     .zip(answer.questions())
                     .all(|(a, b)| a.name == b.name && a.qtype == b.qtype && a.qclass == b.qclass);
+            // RFC 1035 §7.3: Discard query packets when responses are expected.
             if !answer.qr() || !same_questions || !same_ecs(request, &answer) {
                 return Err(Error::Mismatch(length));
             }
@@ -1067,6 +1082,7 @@ impl Proxy {
         }
         let start = Instant::now();
         // RFC 5625 §4.1: Accept packets with unknown DNS flags for proxying.
+        // RFC 5625 §4.4.2: Proxy OPT-bearing DNS packets instead of refusing them.
         let request = Message::parse(query).map_err(|_| Error::InvalidRequest)?;
         if query.len() > response.len() || query.len() > u16::MAX as usize {
             return Err(Error::InvalidRequest);
@@ -1079,6 +1095,7 @@ impl Proxy {
                 match queue.pop_front() {
                     Some(cached) => {
                         self.idle[protocol].fetch_sub(1, Ordering::Relaxed);
+                        // RFC 7828 §3: Expire pooled connections by time spent idle.
                         if cached.used.elapsed() <= self.expire
                             && (self.max_age.is_zero() || cached.created.elapsed() <= self.max_age)
                         {
@@ -1100,6 +1117,8 @@ impl Proxy {
             }
         }
         // RFC 7766 §6.2.1: DNS clients should reuse persistent TCP connections.
+        // RFC 9103 §6: Reuse persistent TCP connections when forwarding DNS queries.
+        // RFC 7858 §3.4: Reuse idle DoT connections for later Queries.
         let (mut socket, created, uses) = if let Some(cached) = cached {
             (cached.socket, cached.created, cached.uses)
         } else {
@@ -1111,6 +1130,7 @@ impl Proxy {
         };
         let mut id = [0; 2];
         // RFC 8945 §5.5: forward messages with unshared TSIG keys unchanged.
+        // RFC 5625 §4.5: Forward TSIG-signed Queries unchanged (RFC 2845 §4.7).
         let signed = request
             .additionals()
             .any(|record| record.rtype == Type::TSIG);
@@ -1151,6 +1171,7 @@ impl Proxy {
                 }
                 // RFC 5452 §9.1: match response IDs to outstanding queries.
                 // RFC 7766 §7: Match TCP Responses to outstanding Queries by Message ID.
+                // RFC 7858 §3.3: Match each DoT Response to its outstanding Query by Message ID.
                 if len >= 12 && response[..2] == id {
                     return Ok::<_, io::Error>(len);
                 }
@@ -1186,6 +1207,7 @@ impl Proxy {
                     })
                     .is_ok()
             {
+                // RFC 7766 §6.2.1: Reuse TCP connections only after the prior Query completes.
                 queue.push_back(Cached {
                     socket,
                     created,

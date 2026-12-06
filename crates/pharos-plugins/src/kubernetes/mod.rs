@@ -143,6 +143,7 @@ impl Kubernetes {
         for (slot, label) in labels.iter_mut().zip(name.labels().take(count)) {
             *slot = label;
         }
+        // KEP-1645 §ClusterSet DNS: Apply only in clusterset.local, not cluster.local.
         let multicluster = self.multicluster_zones.contains(zone);
         let Some(request) =
             name::parse_multicluster(&labels[..count], self.config.zonal, multicluster)
@@ -300,7 +301,7 @@ impl Kubernetes {
     }
 }
 
-// RFC 1035 §2.3.3: name labels compare without regard to ASCII case.
+// RFC 4343 §3: DNS name lookup compares ASCII letters case-insensitively.
 fn contains(name: NameRef<'_>, zone: &Name) -> bool {
     let z = NameRef::parse(zone.as_wire(), 0).unwrap();
     let n = name.labels().count();
@@ -329,7 +330,7 @@ fn child<'a>(prefix: &[&[u8]], zone: NameRef<'_>, wire: &'a mut [u8; 255]) -> Op
     NameRef::parse(&wire[..n + 1], 0).ok()
 }
 
-// KEP-1645 §2.4.1: source-cluster IDs use one or two DNS labels.
+// KEP-1645 §Proposal > Terminology: Split cluster IDs into one or two labels.
 fn cluster_id_parts(id: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
     let Some(dot) = id.iter().position(|&byte| byte == b'.') else {
         return (!id.is_empty()).then_some((id, None));
@@ -350,7 +351,7 @@ fn cluster_id_matches(labels: &[&[u8]], id: &str) -> bool {
     }) && id_labels.next().is_none()
 }
 
-// KEP-1645 §§2.4.1–2.4.2: encode endpoint and source-cluster IDs as DNS labels.
+// KEP-1645 §ClusterSet DNS: Name headless endpoints with hostname and source-cluster ID.
 fn endpoint_target<'a>(
     req: &name::Request<'_>,
     endpoint: Option<(&[u8], Option<&[u8]>)>,
@@ -372,6 +373,7 @@ fn endpoint_target<'a>(
             }
         }
     }
+    // KEP-1645 §ClusterSet DNS: Use <service>.<namespace>.svc.clusterset.local for MCS.
     labels[count..count + 3].copy_from_slice(&[req.service, req.namespace, b"svc"]);
     child(&labels[..count + 3], zone, wire)
 }
@@ -386,6 +388,7 @@ fn soa(
 ) -> Result<(), BuildError> {
     let mut ns_wire = [0; 255];
     let mut host_wire = [0; 255];
+    // RFC 2181 §7.3: The SOA MNAME names the primary server for this zone.
     let ns = child(&[b"ns", b"dns"], zone, &mut ns_wire).ok_or(BuildError::InvalidRdata)?;
     let host = child(&[b"hostmaster"], zone, &mut host_wire).ok_or(BuildError::InvalidRdata)?;
     // RFC 2181 §7.2: synthesized SOA records keep their configured TTL, capped at 300 seconds.
@@ -400,6 +403,7 @@ fn soa(
     Ok(())
 }
 
+// RFC 2782 §The format of the SRV RR: Service and Proto labels are case-insensitive.
 fn matching(request: &name::Request<'_>, port: &Port) -> bool {
     (request.port.is_empty() || request.port.eq_ignore_ascii_case(port.name.as_bytes()))
         && (request.protocol.is_empty()
@@ -438,20 +442,22 @@ fn pod_ip(index: &Index, req: &name::Request<'_>, config: &setup::Config) -> Opt
     Some(ip)
 }
 
+// KEP-1645 MCS DNS §2.1: Prefer explicit hostname for multicluster endpoint names.
 fn endpoint_label<'a>(
     address: &'a EndpointAddress,
     pod_names: bool,
     buf: &'a mut [u8; 64],
 ) -> &'a [u8] {
     // KEP-752 §Proposal > EndpointSlice API: hostnames distinguish fungible endpoints.
-    // Kubernetes DNS spec 1.1.0 §2.1: an explicit endpoint hostname takes precedence.
+    // KEP-1645 §2.1: Prefer the explicit endpoint hostname.
     if !address.hostname.is_empty() {
         return address.hostname.as_bytes();
     }
+    // Kubernetes DNS spec 1.1.0 §2.1: Use Pod name when endpoint_pod_names is enabled.
     if pod_names && !address.target_ref_name.is_empty() {
         return address.target_ref_name.as_bytes();
     }
-    // KEP-1645 §specification.md > 2.1 - Definitions: Use an ID when hostname is absent.
+    // Kubernetes DNS spec 1.1.0 §2.1: Use a unique endpoint ID if hostname is absent.
     let bytes = address.ip.as_bytes();
     if bytes.len() + 1 > buf.len() {
         return b"";
@@ -560,23 +566,27 @@ fn visit(
     if index.namespace(namespace).is_none() {
         return false;
     }
-    // KEP-1645 §Design Details > Exporting Services: Multicluster answers need an import.
+    // KEP-1645 §Motivation > Goals: Resolve imported Services across clusters.
     if req.multicluster {
         // KEP-1645 §Design Details > Importing Services: Resolve from imported services.
         let Some(svc) = index.service_import(namespace, service) else {
             return false;
         };
         // KEP-1645 MCS DNS spec §2.4.1: headless records use ready endpoint addresses.
-        // KEP-1645 MCS DNS spec §2.3.4: A leading label selects a hostname, not a cluster.
+        // KEP-1645 §2.4.1: Headless names include hostname and source-cluster ID.
+        // KEP-1645 §ClusterSet Service Types: Headless imports resolve via endpoints, not VIP.
         if svc.headless() || !req.endpoint.is_empty() {
             let mut found = false;
             // KEP-1645 MCS DNS spec §2.4.2: SRV answers include ready endpoints across clusters.
+            // KEP-1645 §Motivation > Goals: Combine clusters' endpoints under one ServiceImport.
             for ep in index.multicluster_endpoints(namespace, service) {
-                // KEP-1645 MCS DNS spec §2.4.4: Filter hostname.clusterid, not a cluster name.
+                // KEP-1645 §2.4.1 (A/AAAA): Filter headless queries by source-cluster ID.
                 if !req.endpoint.is_empty() && !cluster_id_matches(req.cluster, &ep.cluster_id) {
                     continue;
                 }
+                // KEP-1645 MCS DNS §2.4.1: A/AAAA share the ready endpoint subset.
                 for addr in &ep.endpoints.addresses {
+                    // KEP-1645 §ClusterSet DNS: Headless answers include ready endpoints only.
                     if !addr.dns_eligible(false) {
                         continue;
                     }
@@ -598,10 +608,11 @@ fn visit(
                     }
                 }
             }
+            // KEP-1645 MCS DNS §2.4.1: No ready endpoints means NXDOMAIN.
             return found;
         }
         let mut found = false;
-        // KEP-1645 MCS DNS spec §2.3.1: ClusterSetIP records use ServiceImport IPs, not endpoint state.
+        // KEP-1645 §ClusterSet Service Types: ClusterSetIP imports publish configured IPs.
         // KEP-1645 §Design Details > ClusterSet Service Behavior Expectations > DNS: Import IPs.
         for port in &svc.ports {
             if matching(req, port) {
@@ -631,6 +642,7 @@ fn visit(
     // Kubernetes DNS spec 1.1.0 §2.4.1: headless records use ready endpoint addresses.
     // KEP-563 §Proposal > CoreDNS Operation: Headless records use both IP families.
     if svc.headless() || !req.endpoint.is_empty() {
+        // KEP-752 §Proposal > Zone (Per Endpoint): Match endpoint zones for zonal queries.
         let zone_matches = |ep: &pharos_kubernetes::object::Endpoints, addr: &EndpointAddress| {
             ep.zones
                 .as_ref()
@@ -653,6 +665,7 @@ fn visit(
         // KEP-563 §Proposal > CoreDNS Operation: Use EndpointSlice addresses.
         for ep in index.endpoints(namespace, service) {
             for addr in &ep.addresses {
+                // KEP-1672 §Rollout Planning: Omit unready endpoints unless Service opts in.
                 if !addr.dns_eligible(svc.tolerate_unready_endpoints) {
                     // Kubernetes DNS spec 1.1.0 §2.1: only the Service annotation opts into unready endpoints.
                     continue;
@@ -887,6 +900,7 @@ impl pharos_server::Plugin for Kubernetes {
         if !exists && self.fallthrough.iter().any(|z| contains(q.name, z)) {
             return next.run(cx).await;
         }
+        // KEP-1645 MCS DNS §2.4.1: No ready endpoints means NXDOMAIN.
         let mut code = if exists {
             Rcode::NOERROR
         } else if synced {
@@ -942,6 +956,7 @@ impl pharos_server::Plugin for Kubernetes {
                 cx.response,
                 max,
                 cx.query.id(),
+                // RFC 6604 §2.2: This response builder leaves AD clear.
                 0x8400
                     | (cx.query.flags() & 0x7910)
                     | code.0
@@ -951,6 +966,7 @@ impl pharos_server::Plugin for Kubernetes {
                         0
                     },
             )?;
+            // RFC 1035 §4.1.2: Echo the Question name, type, and class in the response.
             b.question(q.name, q.qtype, q.qclass)?;
             let mut answers = 0usize;
             if exists && let Some(ip) = &reverse_ip {
@@ -1174,7 +1190,7 @@ impl pharos_server::Plugin for Kubernetes {
                     answers += 1;
                 }
             }
-            // RFC 1034 §4.3.2: copy the CNAME before processing its canonical target.
+            // Kubernetes DNS spec 1.1.0 §2.5: Return an ExternalName Service's target as CNAME.
             if let Some(target) = target {
                 let target_ref = NameRef::parse(target.as_wire(), 0).unwrap();
                 b.record_with(
@@ -1228,11 +1244,13 @@ impl pharos_server::Plugin for Kubernetes {
                         let Ok(ip) = ip_text.parse::<IpAddr>() else {
                             return;
                         };
-                        // KEP-563 §Proposal > CoreDNS Operation: Match address families.
+                        // KEP-1645 MCS DNS §§2.3.1, 2.4.1: Match requested IP family.
+                        // KEP-1645 MCS DNS spec §2.4.1: Emit endpoint A/AAAA by family.
                         let result = if q.qtype == Type::A || q.qtype == Type::AAAA {
                             if !scratch.addresses.insert(scratch::Address::new(ip_text)) {
                                 return;
                             }
+                            // Kubernetes DNS 1.1 §2.3.1: Encode ClusterIPs by family.
                             match ip {
                                 IpAddr::V4(ip) if q.qtype == Type::A => b.record(
                                     Section::Answer,
@@ -1253,6 +1271,7 @@ impl pharos_server::Plugin for Kubernetes {
                                 _ => return,
                             }
                         // Kubernetes DNS spec 1.1.0 §2.3.2: unnamed ports have no SRV records.
+                        // KEP-1645 §ClusterSet DNS: Include SRV for named multicluster ports.
                         } else if q.qtype == Type::SRV && port.has_srv() {
                             // Kubernetes DNS spec 1.1.0 §2.3.2: ClusterIP SRV targets name services.
                             // Kubernetes DNS spec 1.1.0 §2.4.2: headless SRV targets name endpoints.

@@ -9,6 +9,7 @@ use tokio::{net::UdpSocket, time::Duration};
 
 const QUERY: &[u8] = &[0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1];
 
+// RFC 1035 §4.2.1: UDP messages can be reordered, so a resolver must not depend on order.
 #[tokio::test]
 async fn concurrent_queries_reach_upstream_before_either_response() {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();

@@ -159,6 +159,7 @@ impl Azure {
     fn select(&self, apex: &Name, name: &[u8]) -> Option<Arc<Zone>> {
         let mut last_loaded = None;
         for hosted in self.zones.iter().filter(|hosted| hosted.apex == *apex) {
+            // RFC 1034 §4.3.2: If QNAME matches a node, query its RRsets in that zone.
             // RFC 8020 §3.1: the first loaded copy that holds the name answers, as CoreDNS stops at the first answer or NODATA.
             if let Some(zone) = hosted.current.load_full() {
                 if zone.exists(name) {
@@ -205,6 +206,7 @@ impl Azure {
         }
         let name = &wire[..len + 1];
         // CoreDNS v1.15.0 plugin/azure/azure.go ServeDNS: the longest matching configured zone name serves; none passes the Query on.
+        // RFC 1034 §4.3.2: Select the available zone that is the nearest ancestor of QNAME.
         let Some(apex) = self
             .names
             .iter()
@@ -217,6 +219,7 @@ impl Azure {
             Some(zone) => Pick::Zone(zone),
             // CoreDNS v1.15.0 plugin/azure/azure.go ServeDNS: a Zone without records has no answer, so Fallthrough applies, else SERVFAIL.
             None if self.fallthrough.iter().any(|zone| contains(name, zone)) => Pick::Pass,
+            // RFC 1035 §4.1.1: SERVFAIL reports a server problem that prevented processing.
             None => Pick::Servfail,
         }
     }

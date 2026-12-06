@@ -84,6 +84,7 @@ impl Tls {
 
 impl Plugin for Tls {
     async fn serve<N: Next + Send>(&self, cx: &mut Context<'_, '_>, next: N) -> Outcome {
+        // RFC 8555 §8.4: route DNS-01 challenge TXT queries to the solver.
         match &self.challenges {
             Some(solver) => solver.serve(cx, next).await,
             None => next.run(cx).await,

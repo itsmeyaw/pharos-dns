@@ -216,6 +216,7 @@ fn calling_a_bound_metadata_function_does_not_allocate() {
     ) {
         return;
     }
+    // RFC 1035 §4.1.2: QNAME uses length-prefixed labels and a root terminator.
     let wire =
         b"\x04\x1d\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07Example\x03Org\x00\x00\x01\x00\x01";
     let message = pharos_proto::Message::parse(wire).unwrap();
@@ -298,6 +299,7 @@ fn expression_variables_and_template_render_without_allocating() {
     ) {
         return;
     }
+    // RFC 1035 §4.1.2: QNAME uses length-prefixed labels and a root terminator.
     let wire =
         b"\x04\x1d\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07Example\x03Org\x00\x00\x01\x00\x01";
     let message = pharos_proto::Message::parse(wire).unwrap();

@@ -1,5 +1,6 @@
 use pharos_proto::{Message, NameRef, Rdata};
 
+// RFC 1035 §4.1.2: A domain name uses length-prefixed labels terminated by the root octet.
 pub(crate) fn name_len(name: NameRef<'_>) -> usize {
     1 + name.labels().map(|label| label.len() + 1).sum::<usize>()
 }

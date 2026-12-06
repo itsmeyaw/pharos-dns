@@ -835,7 +835,7 @@ async fn a_zone_without_a_trailing_dot_is_made_absolute() {
     assert_eq!(got.answer.len(), 1);
 }
 
-// RFC 1035 §3.2.4: QCLASS CH is not served by an IN Zone, so the Query goes on.
+// RFC 1035 §3.2.5; RFC 1034 §4.2: CH is valid QCLASS; IN data do not answer CH.
 #[tokio::test]
 async fn a_query_for_another_class_goes_to_the_next_plugin() {
     let (plugin, _) = load(

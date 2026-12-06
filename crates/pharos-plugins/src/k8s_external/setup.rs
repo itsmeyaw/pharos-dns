@@ -27,6 +27,7 @@ pub fn parse(cursor: &mut Cursor<'_>, server_domains: &[&str]) -> Result<Config,
             let option = cursor.val().to_owned();
             let args = cursor.remaining_args();
             match option.as_str() {
+                // RFC 2181 §8: Keep generated TTL values within DNS's unsigned 31-bit range.
                 "ttl" => {
                     let value = args.first().ok_or_else(|| cursor.arg_err())?;
                     let ttl = value.parse::<i32>().map_err(|_| cursor.arg_err())?;

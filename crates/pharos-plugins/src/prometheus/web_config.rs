@@ -255,6 +255,7 @@ fn server_tls(tls: Tls, http: &Http, config: &Path) -> io::Result<ServerTls> {
         13 => Version::Tls13,
         _ => Version::Tls12,
     };
+    // RFC 9325 §3.1.1: The default maximum allows TLS 1.3 while retaining TLS 1.2 support.
     let max_version = match parse_version(tls.max_version.as_deref(), 13)? {
         13 => Version::Tls13,
         12 => Version::Tls12,

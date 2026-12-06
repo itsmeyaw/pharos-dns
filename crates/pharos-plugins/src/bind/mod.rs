@@ -49,6 +49,7 @@ fn expand(
                     let mut address = ip.to_string();
                     // RFC 4007 §11.2: interface names can identify scoped IPv6 zones.
                     // RFC 9844 §5: Interface selection supplies the IPv6 zone identifier.
+                    // RFC 4291 §2.4: Link-Local unicast addresses are FE80::/10.
                     if let IpAddr::V6(v6) = ip
                         && (v6.is_unicast_link_local()
                             // RFC 4291 §2.7: multicast scope value 2 denotes link-local scope.

@@ -118,6 +118,7 @@ async fn lease_ttl_is_the_remaining_time_or_minus_one() {
     assert_eq!(client.lease_ttl(7).await.unwrap(), -1);
 }
 
+// RFC 9113 §8.2.2: In an HTTP/2 request, TE contains only trailers.
 // PROTOCOL-HTTP2 "Request-Headers": a gRPC content-type, `te: trailers` and the deadline.
 #[tokio::test]
 async fn a_call_names_a_deadline_and_the_content_type() {
@@ -252,6 +253,7 @@ async fn without_credentials_an_auth_error_is_returned() {
     assert_eq!(stub.calls("Authenticate"), 0);
 }
 
+// RFC 5280 §6.1 and RFC 9525 §6.4, §6.6: Validate the certificate path and match the IP identity.
 // RFC 8446 §4.4.3: the server certificate must chain to the configured CA and match the host.
 #[tokio::test]
 async fn tls_with_the_right_ca_works() {
@@ -282,6 +284,7 @@ async fn tls_with_another_ca_fails() {
     assert_eq!(stub.calls("Range"), 0);
 }
 
+// RFC 9113 §3.2: Start HTTP/2 for an HTTPS endpoint with TLS, not cleartext TCP.
 // RFC 7301 §3.1: an endpoint that needs TLS and a server that speaks none cannot talk.
 #[tokio::test]
 async fn a_tls_endpoint_on_a_plain_server_fails() {

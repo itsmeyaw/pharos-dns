@@ -254,7 +254,8 @@ pub fn parse(cursor: &mut Cursor<'_>, server_domains: &[&str]) -> Result<Config,
     if config.zonal && !config.endpoints {
         return Err(cursor.error("zonal requires the endpoint cache; remove noendpoints"));
     }
-    // KEP-1645 §2.1: Multi-Cluster Services use the clusterset.local zone.
+    // KEP-1645 §ClusterSet DNS: Use clusterset.local as the standard multicluster zone.
+    // KEP-1645 §ClusterSet DNS: Use clusterset.local as the multicluster service zone.
     if config
         .multicluster_zones
         .iter()

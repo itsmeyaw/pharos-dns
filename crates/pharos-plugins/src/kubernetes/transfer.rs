@@ -152,8 +152,9 @@ impl Snapshot<'_> {
     ) -> Result<(), Error> {
         let mut scratch = [0; 1024];
         let mut wire = FixedBuffer::new(&mut scratch);
-        // RFC 5936 §2.2: AXFR Messages are authoritative and echo the Question.
+        // RFC 5936 §2.2.2: Copy the Query Question into each AXFR Response Message.
         // RFC 5936 §2: Normal AXFR Messages leave TC clear.
+        // RFC 5936 §2.2.1: Copy the query ID into every response.
         let mut builder = MessageBuilder::new(
             &mut wire,
             1024,
@@ -166,6 +167,7 @@ impl Snapshot<'_> {
             .question(self.zone, self.qtype, self.qclass)
             .map_err(Error::Build)?
             || !builder
+                // RFC 5936 §2.2.4: Leave the Authority section empty in AXFR responses.
                 .record_with(Section::Answer, owner, kind, Class::IN, ttl, write)
                 .map_err(Error::Build)?
         {
@@ -237,11 +239,12 @@ impl Snapshot<'_> {
             w.write_bytes(&0u16.to_be_bytes())?;
             w.write_bytes(&weight.to_be_bytes())?;
             w.write_bytes(&(port as u16).to_be_bytes())?;
+            // RFC 2782 §The format of the SRV RR: Do not compress the Target domain name.
             w.write_uncompressed_name(target)
         })
     }
 
-    // Kubernetes DNS spec 1.1.0 §2.4.2: Headless SRV records use named endpoint ports.
+    // KEP-1645 MCS DNS spec §2.4.2: Headless SRV records use each named endpoint port.
     fn ports(
         &mut self,
         base: NameRef<'_>,
@@ -305,6 +308,7 @@ impl Snapshot<'_> {
                 .count()
                 .max(1))
         .max(1) as u16;
+        // Kubernetes DNS spec 1.1.0 §2.4.1: Emit ready endpoint addresses for headless Services.
         for addr in &endpoints.addresses {
             if !addr.dns_eligible(tolerate_unready) {
                 continue;
@@ -346,6 +350,7 @@ impl Snapshot<'_> {
         ) else {
             return Ok(());
         };
+        // KEP-1645 MCS DNS spec §2.3.4: ClusterSetIP records use the Service owner name.
         if ips.first().is_some_and(|ip| ip.parse::<IpAddr>().is_ok()) {
             let mut valid = false;
             for ip in ips {
@@ -381,6 +386,7 @@ fn endpoint_name<'a>(
     base: NameRef<'_>,
     wire: &'a mut [u8; 255],
 ) -> Option<NameRef<'a>> {
+    // KEP-1645 MCS DNS spec §§2.4.1–2.4.2: Put the hostname before the source-cluster ID.
     if let Some(cluster_id) = cluster_id {
         // KEP-1645 §2.4.1: encode each source-cluster ID label as a separate DNS label.
         let (first, second) = super::cluster_id_parts(cluster_id.as_bytes())?;
@@ -408,12 +414,14 @@ fn generate(
     if soa_only && snapshot.protocol == Protocol::Tcp {
         snapshot.authoritative = false;
     }
+    // RFC 1995 §4: Bracket the full IXFR response with the current SOA.
     snapshot.soa(current)?;
     // RFC 1995 §2: UDP IXFR returns the current SOA to trigger TCP fallback.
     if soa_only {
         return Ok(());
     }
 
+    // RFC 1995 §6: An unknown IXFR version falls back to a full zone transfer.
     let mut n = 0usize;
     let mut err = None;
     visit_ns(
@@ -522,6 +530,7 @@ fn generate(
                 ) {
                     // RFC 1034 §3.6.2: ExternalName is represented by a CNAME.
                     // Kubernetes DNS spec 1.1.0 §2.5: ExternalName transfers use CNAME records.
+                    // RFC 1035 §3.3.1: CNAME RDATA contains the canonical domain name.
                     snapshot.record(base, Type::CNAME, snapshot.ttl, |w| w.write_name(target))?;
                 }
             } else if matches!(
@@ -539,6 +548,7 @@ fn generate(
             }
         }
     }
+    // RFC 9103 §7.9.1: The final AXoT response repeats the opening SOA.
     snapshot.soa(current)
 }
 
@@ -557,7 +567,7 @@ impl crate::transfer::Transferer for Kubernetes {
             qtype,
             qclass,
         } = request;
-        // RFC 1035 §3.7.1: this transfer contains only Internet-class records.
+        // Kubernetes DNS spec 1.1.0 §2.3: Kubernetes Service records use the Internet class.
         if qclass != Class::IN {
             return Ok(None);
         }
@@ -594,6 +604,7 @@ impl crate::transfer::Transferer for Kubernetes {
                 bytes: None,
                 size: 0,
             };
+            // RFC 5936 §3.1: Generate AXFR Answer records from this immutable Store snapshot.
             generate(&mut snapshot, index, self, serial, current, multi)?;
             // shortcut: snapshot the whole Zone synchronously; stream incrementally when the store retains immutable snapshots.
             let mut bytes = Vec::new();
@@ -639,6 +650,7 @@ fn stream_snapshot(bytes: Vec<u8>) -> Stream {
             let record = message.answers().next().ok_or(Error::InvalidQuery)?;
             let data = record.data().map_err(|_| Error::InvalidQuery)?;
             let size = transfer_record_len(record.name, &data)?;
+            // RFC 5936 §2.2: Batch Answer RRs up to the Message limit to amortize overhead.
             if batch_size > 0 && batch_size + size > 63000 {
                 break;
             }
@@ -658,6 +670,7 @@ fn stream_snapshot(bytes: Vec<u8>) -> Stream {
             batch_size += size;
             offset += len + 2;
         }
+        // RFC 5936 §2.2.1: Header counts match the Questions and RRs in each Message section.
         let _ = builder.finish();
         Ok(true)
     })

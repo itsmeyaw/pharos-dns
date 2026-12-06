@@ -272,6 +272,7 @@ impl External {
                                 return;
                             }
                             // RFC 1035 §3.4.1 and RFC 3596 §2.2: address records use network byte order.
+                            // KEP-563 §Motivation > Goals: Encode ExternalIPs as A/AAAA by family.
                             let result = match ip {
                                 std::net::IpAddr::V4(ip) if q.qtype == Type::A => b.record(
                                     Section::Answer,
@@ -307,7 +308,7 @@ impl External {
                     crate::dns::copy_authorities(&mut b, message)?;
                 }
             }
-            // RFC 3596 §3: SRV answers include available target addresses in Additional.
+            // RFC 2782 §The format of the SRV RR: Add target addresses to Additional.
             if let Some(request) = request
                 && q.qtype == Type::SRV
             {
@@ -1126,6 +1127,7 @@ fn write_soa(
     section: Section,
 ) -> Result<(), pharos_proto::BuildError> {
     // RFC 1035 §3.3.13: SOA RDATA holds the names, serial, and timers.
+    // RFC 2181 §7.3: SOA MNAME names the primary server for the zone.
     b.record_with(section, zone, Type::SOA, Class::IN, ttl, |w| {
         w.write_name(NameRef::parse(ns.as_wire(), 0).unwrap())?;
         w.write_name(NameRef::parse(host.as_wire(), 0).unwrap())?;

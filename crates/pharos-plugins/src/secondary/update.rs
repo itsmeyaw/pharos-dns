@@ -66,6 +66,7 @@ pub(super) fn primary_address(address: &str, client: SocketAddr) -> Option<Socke
     } else {
         address.rsplit_once(':')?.1.parse().ok()?
     };
+    // RFC 4007 §7: Keep the NOTIFY sender's scope ID when querying the primary.
     let mut primary = client;
     primary.set_port(port);
     Some(primary)
@@ -88,7 +89,7 @@ fn random_delay(_: u16) -> u16 {
     0
 }
 
-// RFC 1034 §2.4: name servers periodically refresh zones from master copies.
+// RFC 1034 §4.3.5: A secondary obtains a new Zone copy from its primary by zone transfer.
 pub(super) async fn transfer(shared: &Arc<Shared>, zone: &SecondaryZone) -> io::Result<()> {
     let transfer = zone.transfer_lock.lock().await;
     transfer_inner(shared, zone, None, None, transfer).await
@@ -248,6 +249,7 @@ async fn transfer_inner(
             }
             Ok(())
         };
+        // RFC 5936 §2.1.1: The AXFR client selects the request Message ID.
         let id = random_id();
         // Bound the whole transfer: the per-frame deadline lets a slow Primary Server hold it open.
         let result = tokio::time::timeout(limits.timeout, async {
@@ -299,11 +301,13 @@ async fn transfer_inner(
                 let apex = zone.config.apex.clone();
                 let want_catalog = zone.config.catalog.is_some();
                 // Sorting and indexing a large Zone would stall the async worker's other tasks.
+                // RFC 1035 §6.1.1: Build refreshed Zone snapshots away from query-serving tasks.
                 let built = tokio::task::spawn_blocking(move || build(apex, records, want_catalog))
                     .await
                     .map_err(io::Error::other);
                 let (next, catalog) = match built {
                     Ok(Ok(built)) => built,
+                    // RFC 9432 §4.1: Invalidate a broken catalog to block member changes.
                     Ok(Err(err)) => {
                         if want_catalog {
                             super::catalog::invalidate(shared, zone);
@@ -316,6 +320,7 @@ async fn transfer_inner(
                         continue;
                     }
                 };
+                // RFC 1035 §6.1.2: Publish a complete refreshed Zone snapshot atomically.
                 zone.current.store(Some(Arc::new(next)));
                 zone.expired.store(false, Ordering::Relaxed);
                 if let Some(catalog) = catalog {
@@ -427,6 +432,7 @@ async fn should_transfer_at(
                     .as_ref()
                     .and_then(|zone| zone.serial())
                     // RFC 1982 §3.2: transfer only when the Primary's serial is newer.
+                    // RFC 1996 §3.11: Compare the master SOA serial after NOTIFY.
                     .is_none_or(|local| !serial_at_least(local, serial));
                 return Ok((changed, socket));
             }
@@ -456,6 +462,7 @@ pub(super) fn timers(zone: &SecondaryZone) -> (Duration, Duration, Duration) {
             .max(1)
     };
     (
+        // RFC 1035 §6.1.3: Use 32-bit second counts for Zone refresh, retry and expire timers.
         Duration::from_secs(u64::from(value(4))),
         Duration::from_secs(u64::from(value(8))),
         Duration::from_secs(u64::from(value(12))),
@@ -483,6 +490,7 @@ pub(super) async fn run(shared: Arc<Shared>, zone: Arc<SecondaryZone>) {
             // RFC 1996 §4.4: Defer duplicate NOTIFY work until current check completes.
             // RFC 1996 §3.11: Query and transfer from the master that sent NOTIFY.
             let transfer = notify_zone.transfer_lock.lock().await;
+            // RFC 1996 §3.7: Query the NOTIFY source's SOA before deciding whether to transfer.
             let failed = match should_transfer_from(&notify_zone, source).await {
                 Ok(Some(socket)) => transfer_on_connection(
                     &notify_shared,
@@ -543,6 +551,7 @@ pub(super) async fn run(shared: Arc<Shared>, zone: Arc<SecondaryZone>) {
         let expire_at = tokio::time::Instant::now() + expire;
         let mut retry_active = false;
         loop {
+            // RFC 9432 §5.1: Expired catalog zones lose catalog meaning until refreshed.
             let jitter = tokio::select! {
                 _ = refresh.tick(), if !retry_active => 5000,
                 _ = retry.tick(), if retry_active => 2000,

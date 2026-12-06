@@ -91,6 +91,7 @@ async fn routed_compressed_cname_shuffle_has_no_allocations() {
                 .await,
             Action::Respond
         );
+        // RFC 1035 §4.1.4: Compression pointers refer to prior occurrences of a name.
         let message = Message::parse(&output).unwrap();
         let address = message.answers().nth(1).unwrap().rdata[3];
         first_addresses |= 1 << address;

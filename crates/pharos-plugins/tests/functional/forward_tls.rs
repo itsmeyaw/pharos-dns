@@ -91,6 +91,7 @@ async fn run(chain: &Chain) -> (Outcome, Vec<u8>) {
     (outcome, response)
 }
 
+// RFC 7858 §3.4: clients SHOULD reuse TLS connections for subsequent queries.
 #[tokio::test]
 async fn forwards_over_tls_and_reuses_the_connection() {
     let (address, accepted) = dot_server().await;
@@ -109,6 +110,7 @@ async fn forwards_over_tls_and_reuses_the_connection() {
 }
 
 // CoreDNS v1.15.0 plugin/forward/README: `tls_servername` is the name the certificate must match.
+// RFC 9525 §§6.1.1, 6.3, 6.6: verify the DNS reference identifier against the certificate.
 #[tokio::test]
 async fn tls_servername_selects_the_verified_name() {
     let (address, _) = dot_server().await;
@@ -148,6 +150,7 @@ async fn endpoint_zone_selects_the_verified_name() {
 }
 
 // RFC 6125 §6.4.1: without a name the IP address is verified, and the fixture certificate has it as a SAN.
+// RFC 9525 §§6.1.1, 6.4: without a DNS name, match the peer IP to an iPAddress SAN.
 #[tokio::test]
 async fn ip_address_is_verified_when_no_name_is_given() {
     let (address, _) = dot_server().await;
@@ -158,6 +161,7 @@ async fn ip_address_is_verified_when_no_name_is_given() {
     assert_eq!(outcome, Outcome::Response);
 }
 
+// RFC 5280 §6.1, RFC 8310 §8.1: reject a certificate path not valid to the trust anchor.
 #[tokio::test]
 async fn an_untrusted_certificate_is_rejected() {
     let (address, _) = dot_server().await;

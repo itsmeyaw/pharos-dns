@@ -9,6 +9,7 @@ use aws_lc_rs::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 
+// RFC 4648 §5: URL and filename safe alphabet; padding omitted per RFC 4648 §3.2, RFC 7515 §2.
 /// RFC 7515 §2: base64url without padding.
 pub(crate) fn b64(bytes: impl AsRef<[u8]>) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
@@ -18,7 +19,9 @@ pub(crate) fn b64(bytes: impl AsRef<[u8]>) -> String {
 pub(crate) struct AccountKey(EcdsaKeyPair);
 
 impl AccountKey {
+    // RFC 7518 §3.4: ES256 uses ECDSA with P-256 and SHA-256.
     pub(crate) fn generate() -> Result<(Self, Vec<u8>), Unspecified> {
+        // RFC 7515 §10.1: the account key pair is generated through aws-lc-rs SystemRandom.
         let pkcs8 =
             EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())?;
         let key = Self::from_pkcs8(pkcs8.as_ref()).map_err(|_| Unspecified)?;
@@ -31,13 +34,16 @@ impl AccountKey {
 
     // RFC 7518 §6.2.1: an EC public key is "crv", "x" and "y"; RFC 5480 §2.2: the point is 0x04 || X || Y.
     fn coordinates(&self) -> (String, String) {
+        // RFC 7638 §3.5: a PKCS#8 key has no JWK; derive its members from the public point.
         let point = self.0.public_key().as_ref();
+        // RFC 7518 §§6.2.1.1–6.2.1.3: x and y are full-size base64url coordinates.
         (b64(&point[1..33]), b64(&point[33..65]))
     }
 
     /// The JWK carried by the header of a newAccount request (RFC 8555 §6.2).
     pub(crate) fn jwk(&self) -> Value {
         let (x, y) = self.coordinates();
+        // RFC 7518 §§6.1, 6.2.1.1: kty "EC" with crv "P-256", a case-sensitive curve name.
         json!({"crv": "P-256", "kty": "EC", "x": x, "y": y})
     }
 
@@ -45,7 +51,9 @@ impl AccountKey {
     pub(crate) fn thumbprint(&self) -> String {
         let (x, y) = self.coordinates();
         // RFC 7638 §3.2: required members in lexicographic order without whitespace.
+        // RFC 7638 §4: base64url and fixed-literal members need no escaping in the hash input.
         let json = format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#);
+        // RFC 7638 §3.4: SHA-256 is the hash function selected for this thumbprint.
         b64(digest(&SHA256, json.as_bytes()))
     }
 
@@ -63,19 +71,27 @@ impl AccountKey {
         payload: Option<&Value>,
     ) -> Result<String, Unspecified> {
         // RFC 8555 §6.2: "alg", "nonce" and "url" are required, and exactly one of "jwk" and "kid".
+        // RFC 7518 §3.1: "alg" ES256 names ECDSA using P-256 and SHA-256.
         let mut protected = json!({"alg": "ES256", "nonce": nonce, "url": url});
+        // RFC 7515 §6: "jwk" or "kid" identifies the signing key, in the protected header.
         match identity {
+            // RFC 7515 §4.1.3: "jwk" carries the public key that matches the signing key.
             Identity::Jwk => protected["jwk"] = self.jwk(),
+            // RFC 7515 §4.1.4: "kid" is a case-sensitive string hint naming the signing key.
             Identity::Kid(kid) => protected["kid"] = Value::from(kid),
         }
+        // RFC 8555 §5: the JWS JSON text is UTF-8 before it is base64url-encoded.
         let protected = b64(protected.to_string());
+        // RFC 8555 §6.3: a POST-as-GET carries the "payload" field as the empty string.
         let payload = payload.map_or_else(String::new, |payload| b64(payload.to_string()));
         // RFC 7515 §5.1: the signing input is ASCII(protected "." payload).
+        // RFC 7515 §10.9: ECDSA signing is delegated to aws-lc-rs.
         let signature = self.0.sign(
             &SystemRandom::new(),
             format!("{protected}.{payload}").as_bytes(),
         )?;
         Ok(
+            // RFC 7515 §7.2.2: flattened JWS has top-level "protected", "payload" and "signature".
             json!({"protected": protected, "payload": payload, "signature": b64(signature)})
                 .to_string(),
         )

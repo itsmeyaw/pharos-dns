@@ -28,6 +28,7 @@ fn warmed_tcp_exchange_does_not_allocate() {
             .unwrap();
         let mut wire = [0; 512];
         for _ in 0..20 {
+            // RFC 1035 §4.2.2: Prefix each TCP DNS message with its two-octet length.
             let mut length = [0; 2];
             stream.read_exact(&mut length).unwrap();
             let len = usize::from(u16::from_be_bytes(length));

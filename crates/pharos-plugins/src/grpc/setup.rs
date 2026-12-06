@@ -114,6 +114,7 @@ pub(super) fn parse(cursor: &mut Cursor<'_>, root: Option<&Path>) -> Result<Grpc
         };
         // RFC 7301 §3.1: gRPC runs on HTTP/2, so only `h2` is offered.
         let mut config = (*config).clone();
+        // RFC 9113 §3.2: Offer "h2" through rustls ALPN for HTTP/2 over TLS.
         config.alpn_protocols = grpc::ALPN
             .iter()
             .map(|protocol| protocol.to_vec())
@@ -129,10 +130,12 @@ pub(super) fn parse(cursor: &mut Cursor<'_>, root: Option<&Path>) -> Result<Grpc
             Target::Host { host, .. } => strip_zone(host).to_owned(),
             Target::Unix(_) | Target::Invalid(_) => "localhost".to_owned(),
         };
-        // RFC 6125 §6.4.1: verify the name the Corefile gives, else the Upstream's address.
+        // RFC 9525 §6.1.1: Reference ID is TLS name/host or localhost, not certificate.
         let mut tls = None;
         if let Some(config) = &config {
+            // RFC 9525 §6.3: Use the configured DNS name as the certificate reference identity.
             let name = tls_servername.clone().unwrap_or(host);
+            // RFC 9525 §6.4: Use an IP target as the certificate IP reference identity.
             match ServerName::try_from(name.clone()) {
                 Ok(server_name) => {
                     tls = Some(Tls {
@@ -230,6 +233,7 @@ fn split_host_port(value: &str) -> Option<(&str, &str)> {
 /// Go net.JoinHostPort.
 fn join_host_port(host: &str, port: u16) -> String {
     if host.contains(':') {
+        // RFC 5952 §6: Bracket a host containing a colon when combining it with a port number.
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
@@ -250,7 +254,7 @@ fn dial(host: &str, port: &str) -> Target {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Target::Tcp(SocketAddr::new(ip, port));
     }
-    // Go net: an IPv6 zone names an interface that is looked up when dialling, so it is kept for getaddrinfo.
+    // RFC 4007 §11.2: Keep the node-local zone identifier for socket address resolution.
     let zoned = host
         .split_once('%')
         .is_some_and(|(ip, _)| ip.parse::<Ipv6Addr>().is_ok());
@@ -284,6 +288,7 @@ fn file(host: &str) -> Result<Vec<Resolved>, String> {
 }
 
 // CoreDNS v1.15.0 plugin/pkg/parse/host.go HostPortOrFile: each TO is `[SCHEME://]IP`, `[SCHEME://]IP:PORT`, `unix://PATH` or a resolv.conf-style file.
+// RFC 9844 §5: Accept link-local IPv6 addresses with their zone identifiers in TO configuration.
 fn targets(to: &[String]) -> Result<Vec<Resolved>, String> {
     let mut targets = Vec::new();
     for entry in to {

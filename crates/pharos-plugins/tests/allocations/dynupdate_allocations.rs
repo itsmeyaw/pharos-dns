@@ -17,7 +17,7 @@ async fn warm_dynamic_and_unrelated_cached_queries_do_not_allocate() {
     std::fs::create_dir(&root).unwrap();
     let database = root.join("database");
     let external_zone = root.join("external.zone");
-    // RFC 6761 §6.5: keep this unrelated cache probe outside the newly special `.test` suffix.
+    // RFC 6761 §6.2: Keep this unrelated cache probe outside the special-use .test suffix.
     std::fs::write(
         &external_zone,
         "@ 60 IN SOA ns.external.example. hostmaster.external.example. 1 7200 3600 1209600 60\n@ 60 IN NS ns.external.example.\nleaf 60 IN A 192.0.2.88\n",

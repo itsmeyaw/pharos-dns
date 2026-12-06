@@ -89,6 +89,7 @@ fn local_ip() -> IpAddr {
 
 fn record(rr: Record<'_>) -> String {
     // RFC 1035 §3.2.1 and RFC 2782 §The format of the SRV RR: Check RR fields.
+    // RFC 1035 §3.2.4: IN denotes the Internet class.
     assert_eq!(rr.class, Class::IN);
     assert_eq!(rr.ttl, 5);
     let data = match rr.data().unwrap() {
@@ -103,6 +104,7 @@ fn record(rr: Record<'_>) -> String {
             port,
             target,
         } => format!("SRV {priority} {weight} {port} {target}"),
+        // RFC 1035 §3.3.13: SOA RDATA has MNAME, RNAME, SERIAL, REFRESH, RETRY, EXPIRE, MINIMUM.
         Rdata::Soa {
             mname,
             rname,
@@ -160,9 +162,11 @@ async fn check(server: &pharos_server::Server<std::sync::Arc<Chain>>, case: &Cas
         case.kind
     );
     let msg = Message::parse(&response).unwrap();
+    // RFC 2308 §2.1: NXDOMAIN indicates that the queried domain does not exist.
     assert_eq!(msg.rcode(), case.code, "{} {:?}", case.name, case.kind);
     // RFC 1035 §4.1.1: an authoritative response sets AA.
     assert!(msg.aa(), "{} {:?}", case.name, case.kind);
+    // RFC 1035 §4.1.1: Assert TC is clear for this complete Response.
     assert!(!msg.tc(), "{} {:?}", case.name, case.kind);
     let mut actual = [
         msg.answers().map(record).collect::<Vec<_>>(),
@@ -215,6 +219,7 @@ async fn coredns_scenario() {
     // RFC 2308 §3: authoritative NXDOMAIN and NODATA responses include the zone SOA in Authority.
     let cases = [
         // RFC 1035 §3.3.12: PTR RDATA identifies another domain name.
+        // RFC 1035 §3.5: IPv4 reverse names use reversed decimal address octets.
         case!(
             "4.3.2.1.in-addr.arpa.",
             PTR,
@@ -264,6 +269,7 @@ async fn coredns_scenario() {
             [],
             ["svc1.testns.example.com. A 1.2.3.4"]
         ),
+        // RFC 2308 §2.2: NODATA uses NOERROR with no relevant answer records.
         case!("svc1.testns.example.com.", AAAA, NOERROR, [], [SOA], []),
         case!("svc0.testns.example.com.", AAAA, NXDOMAIN, [], [SOA], []),
         case!("svc0.testns.example.com.", A, NXDOMAIN, [], [SOA], []),
@@ -336,6 +342,7 @@ async fn coredns_scenario() {
             []
         ),
         case!("svc12.testns.example.com.", SRV, NOERROR, [], [SOA], []),
+        // Kubernetes DNS spec 1.1.0 §2.4.1: Headless answers include ready endpoint A and AAAA.
         case!(
             "svc-headless.testns.example.com.",
             A,
@@ -347,6 +354,7 @@ async fn coredns_scenario() {
             [],
             []
         ),
+        // Kubernetes DNS spec 1.1.0 §2.4.2: Each ready endpoint with a named port has an SRV.
         case!(
             "svc-headless.testns.example.com.",
             SRV,
@@ -375,6 +383,7 @@ async fn coredns_scenario() {
                 "endpoint-svc-1.svc-headless.testns.example.com. A 1.2.3.5"
             ]
         ),
+        // Kubernetes DNS spec 1.1.0 §2.4.1: Endpoint hostnames resolve to ready endpoint IPs.
         case!(
             "endpoint-svc-0.svc-headless.testns.example.com.",
             SRV,
@@ -412,8 +421,10 @@ async fn coredns_scenario() {
             []
         ),
         // RFC 1035 §3.1: Apex is the Zone root; it is handled before relative-name parsing.
+        // RFC 1035 §3.2.2: SOA marks the start of a zone of authority.
         case!("example.com.", A, NOERROR, [], [SOA], []),
         case!("example.com.", SOA, NOERROR, [SOA], [], []),
+        // RFC 1035 §3.3.11: NS records trigger additional address lookup for the target.
         case!(
             "example.com.",
             NS,

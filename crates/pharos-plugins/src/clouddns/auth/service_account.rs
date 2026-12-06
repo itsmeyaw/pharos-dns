@@ -28,6 +28,7 @@ const SKEW_SECONDS: u64 = 10;
 const LIFETIME_SECONDS: u64 = 3600;
 
 /// RFC 7523 §2.1: the grant type of a JWT bearer assertion.
+// RFC 6749 §8.3: an extension grant type is an absolute URI in grant_type (the JWT bearer URN).
 const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 
 #[derive(Deserialize)]
@@ -80,11 +81,14 @@ impl ServiceAccount {
         })
     }
 
+    // RFC 7523 §2.1: Send one JWT in the assertion parameter for the jwt-bearer grant.
     pub(crate) async fn fetch(&self, http: &Http) -> Result<Fetched, AuthError> {
         let assertion = self.assertion(now_seconds())?;
+        // RFC 6749 §3.2: Send access-token requests with HTTP POST.
         let request = Request::post_form(
             &self.token_uri,
             &[
+                // RFC 6749 §A.10: grant_type is a URI-reference, the JWT bearer URN.
                 ("grant_type", GRANT_TYPE),
                 ("assertion", assertion.expose()),
             ],
@@ -97,7 +101,9 @@ impl ServiceAccount {
     // RFC 7523 §3: iss, aud and exp are required; the scope claim is Google's (Google ADC service account flow).
     fn assertion(&self, now: u64) -> Result<Secret, AuthError> {
         let issued = now.saturating_sub(SKEW_SECONDS);
+        // RFC 7518 §3.1: "alg" RS256 names RSASSA-PKCS1-v1_5 using SHA-256.
         let header = json!({"alg": "RS256", "typ": "JWT", "kid": self.private_key_id});
+        // RFC 7523 §7: the assertion contains only iss, scope, aud, iat, and exp claims.
         let claims = json!({
             "iss": self.client_email,
             "scope": self.scope,
@@ -111,16 +117,19 @@ impl ServiceAccount {
             URL_SAFE_NO_PAD.encode(header.to_string()),
             URL_SAFE_NO_PAD.encode(claims.to_string())
         );
+        // RFC 7523 §3: the issuer signs the JWT (RS256 with the service account key).
         let mut signature = vec![0; self.key.public_modulus_len()];
         // RFC 7518 §3.3: RS256 is RSASSA-PKCS1-v1_5 with SHA-256.
         self.key
             .sign(
+                // RFC 8017 §A.2.4: DigestInfo uses the id-sha256 OID with NULL parameters.
                 &RSA_PKCS1_SHA256,
                 &SystemRandom::new(),
                 input.as_bytes(),
                 &mut signature,
             )
             .map_err(|_| AuthError::new("cannot sign the JWT assertion"))?;
+        // RFC 7515 §7.1: compact form is header "." payload "." signature, each base64url.
         Ok(Secret::new(format!(
             "{input}.{}",
             URL_SAFE_NO_PAD.encode(signature)
@@ -136,10 +145,12 @@ fn now_seconds() -> u64 {
 
 // RFC 7468 §10 / RFC 5958: Google key files hold a PKCS#8 "PRIVATE KEY"; cloud.google.com/go/auth internal.ParseKey
 // also accepts a PKCS#1 "RSA PRIVATE KEY" (RFC 8017 Appendix A.1.2).
+// RFC 7518 §3.3: key must be 2048 bits or larger; aws-lc-rs rejects RSA sizes outside 2048-8192.
 fn parse_private_key(pem: &str) -> Result<RsaKeyPair, AuthError> {
     let invalid = || AuthError::new("service_account private_key is not a valid RSA key");
     let (label, der) = pem_decode(pem).ok_or_else(invalid)?;
     let key = match label {
+        // RFC 7518 §3.3: aws-lc-rs rejects RS256 keys smaller than 2048 bits.
         "PRIVATE KEY" => RsaKeyPair::from_pkcs8(&der),
         "RSA PRIVATE KEY" => RsaKeyPair::from_der(&der),
         _ => return Err(invalid()),
@@ -154,6 +165,7 @@ fn pem_decode(pem: &str) -> Option<(&str, Vec<u8>)> {
     let (label, rest) = rest.split_once("-----")?;
     let (body, _) = rest.split_once(&format!("-----END {label}-----"))?;
     let body: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    // RFC 4648 §4: decode the PEM body with the standard Base64 alphabet.
     Some((label, STANDARD.decode(body).ok()?))
 }
 

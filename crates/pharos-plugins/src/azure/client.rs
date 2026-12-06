@@ -112,7 +112,9 @@ impl Client {
             let next: Url = link
                 .parse()
                 .map_err(|()| "nextLink is not an absolute http(s) URL".to_owned())?;
+            // RFC 3986 §7.2: Follow nextLink only at the Resource Manager scheme, host and port.
             // The bearer token goes only to Resource Manager.
+            // RFC 9110 §17.1: Restrict the next page to the configured Resource Manager origin.
             if !next.same_origin(&self.base) {
                 return Err("nextLink points outside Resource Manager".to_owned());
             }
@@ -125,14 +127,17 @@ impl Client {
     }
 
     /// GET one page, retrying like go-autorest `DoRetryForStatusCodes`: transport errors and `RETRY_STATUS`, `Retry-After` first.
+    // RFC 9110 §9.2.2: Limit automatic retries to idempotent GET requests.
     async fn get(&self, url: &Url) -> Result<Vec<u8>, String> {
         let mut attempt = 0_u32;
         loop {
             // adal: the bearer token is refreshed per request, so a long listing never uses an expired one.
             let token = self.auth.token(&self.http).await?;
+            // RFC 6750 §2.1: The Bearer scheme carries the token in the Authorization header.
             let bearer = format!("Bearer {}", token.expose());
             let outcome = self
                 .http
+                // RFC 6750 §2.1: Send access tokens with the Bearer Authorization scheme.
                 .request(url, Call::get(&[("authorization", &bearer)]))
                 .await;
             let (retry_after, error) = match outcome {
@@ -150,6 +155,7 @@ impl Client {
                         response.status,
                         quote(&response.body)
                     );
+                    // RFC 9110 §15.5.4: A 403 is not in RETRY_STATUS, so it is never retried.
                     if !RETRY_STATUS.contains(&response.status) {
                         return Err(self.auth.scrub(error));
                     }
