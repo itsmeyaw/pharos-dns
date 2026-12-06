@@ -50,18 +50,22 @@ fn multisocket_serves_udp_and_tcp() {
         thread::sleep(Duration::from_millis(20));
     }
     // RFC 1035 §4.1.1: The query sets opcode QUERY and QDCOUNT to one.
+    // RFC 9619 §4: This standard Query carries exactly one Question.
     let query = [
         0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1,
     ];
     let address = ("127.0.0.1", port);
+    // RFC 7766 §5: General-purpose DNS implementations support both UDP and TCP.
     let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     udp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    // RFC 1035 §4.2.1: UDP carries standard DNS queries as datagrams.
     udp.send_to(&query, address).unwrap();
     let mut response = [0; 1024];
     let n = udp.recv(&mut response).unwrap();
     assert!(n > 12 && response[..n].windows(4).any(|w| w == b"_udp"));
     let mut tcp = TcpStream::connect(address).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    // RFC 1035 §4.2.2: TCP DNS messages use a two-octet length excluding the prefix.
     tcp.write_all(&(query.len() as u16).to_be_bytes()).unwrap();
     tcp.write_all(&query).unwrap();
     let mut len = [0; 2];
@@ -89,6 +93,7 @@ fn sigterm_lameduck_keeps_dns_and_health_while_ready_is_unavailable() {
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
         // RFC 9110 §7.2: HTTP/1.1 requests include Host to identify the target authority.
+        // RFC 9110 §9.3.1: GET requests the current representation of the target resource.
         write!(
             stream,
             "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
@@ -200,6 +205,7 @@ fn default_server_answers_udp_and_tcp_then_removes_pidfile() {
         assert!(Instant::now() < deadline, "server did not start");
         thread::sleep(Duration::from_millis(20));
     }
+    // RFC 1035 §3.2.2: TYPE value 1 denotes an A record.
     let query = [
         0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 7, b'e', b'x', b'a', b'm', b'p', b'l',
         b'e', 3, b'o', b'r', b'g', 0, 0, 1, 0, 1,
@@ -212,11 +218,14 @@ fn default_server_answers_udp_and_tcp_then_removes_pidfile() {
     let n = udp
         .recv(&mut response)
         .unwrap_or_else(|e| panic!("UDP port {port}: {e}"));
+    // RFC 1035 §4.1.1: QR marks a response and RCODE 0 means no error condition.
     assert!(n > 12 && response[2] & 0x80 != 0 && response[3] & 0x0f == 0);
     assert!(response[..n].windows(4).any(|w| w == b"_udp"));
+    // RFC 1035 §3.4.1: A RDATA is a 32-bit Internet address.
     assert!(response[..n].windows(4).any(|w| w == [127, 0, 0, 1]));
     let mut tcp = TcpStream::connect(&address).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    // RFC 1035 §4.2.2: TCP DNS messages use a two-octet length excluding the prefix.
     tcp.write_all(&(query.len() as u16).to_be_bytes()).unwrap();
     tcp.write_all(&query).unwrap();
     let mut len = [0; 2];
@@ -224,6 +233,7 @@ fn default_server_answers_udp_and_tcp_then_removes_pidfile() {
         .unwrap_or_else(|e| panic!("TCP port {port}: {e}"));
     let mut response = vec![0; u16::from_be_bytes(len) as usize];
     tcp.read_exact(&mut response).unwrap();
+    // RFC 1035 §4.1.1: QR marks a response and RCODE 0 means no error condition.
     assert!(response.len() > 12 && response[2] & 0x80 != 0 && response[3] & 0x0f == 0);
     assert!(response.windows(4).any(|w| w == b"_tcp"));
     drop(tcp);

@@ -120,6 +120,7 @@ fn prepare_blocks(
     for block in &blocks {
         for key in block.keys() {
             for address in &block.listen_addresses {
+                // RFC 5952 §6: Bracket IPv6 listen addresses when combining them with ports.
                 let address = if address.contains(':') {
                     format!("[{address}]")
                 } else {
@@ -206,6 +207,7 @@ fn corefile_hash(blocks: &[pharos_corefile::ServerBlock]) -> String {
         count(context, value.len());
         context.update(value.as_bytes());
     }
+    // RFC 6234 §6.4: SHA-512 digest comes from aws-lc-rs.
     let mut context = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA512);
     count(&mut context, blocks.len());
     for block in blocks {

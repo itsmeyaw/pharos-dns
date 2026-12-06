@@ -74,6 +74,7 @@ fn non_looping_whoami_keeps_serving() {
     socket
         .set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
+    // RFC 1035 §4.1.2: A Question is QNAME labels then two-octet QTYPE and QCLASS.
     let query = [0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1];
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -103,6 +104,7 @@ fn reload_starts_new_probe_on_installed_chain() {
     socket
         .set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
+    // RFC 1035 §4.1.2: A Question is QNAME labels then two-octet QTYPE and QCLASS.
     let query = [0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1];
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

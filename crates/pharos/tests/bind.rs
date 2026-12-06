@@ -69,6 +69,7 @@ fn unbound_listener_serves_both_address_families() {
         thread::sleep(Duration::from_millis(20));
     }
     assert!(answers(format!("127.0.0.1:{port}").parse().unwrap()));
+    // RFC 7766 §5: The authoritative DNS listener accepts TCP connections.
     assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
     if ipv6 {
         assert!(answers(format!("[::1]:{port}").parse().unwrap()));

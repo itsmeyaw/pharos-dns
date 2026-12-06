@@ -82,7 +82,7 @@ fn unsigned_listener_matches_pre_tsig_udp_and_tcp_wire() {
         query.extend_from_slice(label);
         query.extend_from_slice(b"\x07example\0\0\x01\0\x01");
         if edns {
-            // RFC 6891 §6.1.3: OPT TTL carries the extended RCODE, EDNS version, and flags.
+            // RFC 6891 §6.1.2: OPT uses TYPE 41 and carries EDNS metadata in CLASS and TTL.
             query.extend_from_slice(&[0, 0, 41, 2, 0, 0, 0, 0x80, 0, 0, 0]);
         }
         let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
@@ -91,6 +91,7 @@ fn unsigned_listener_matches_pre_tsig_udp_and_tcp_wire() {
             .iter()
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect();
+        // RFC 7766 §5: General-purpose DNS implementations support both UDP and TCP.
         // RFC 1035 §4.2.2: TCP DNS messages use a two-octet length excluding the prefix.
         let actual = if tcp {
             let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();

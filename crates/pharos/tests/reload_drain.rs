@@ -113,6 +113,7 @@ impl Fixture {
     }
 
     fn continue_to_second_upstream(&self) {
+        // RFC 1035 §4.1.1: QR marks a response and RCODE 2 denotes server failure.
         let mut response = self.upstream_query.clone();
         response[2] |= 0x80;
         response[3] = (response[3] & 0xf0) | 2;
@@ -134,6 +135,7 @@ impl Fixture {
                     .unwrap();
                 let mut length = [0; 2];
                 if stream
+                    // RFC 1035 §4.2.2: TCP DNS messages use a two-octet length excluding itself.
                     .write_all(&(QUERY.len() as u16).to_be_bytes())
                     .is_ok()
                     && stream.write_all(QUERY).is_ok()

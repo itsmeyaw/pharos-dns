@@ -176,6 +176,7 @@ fn missing_kubernetes_on_reload_keeps_old_dns_configuration() {
     socket
         .set_read_timeout(Some(Duration::from_secs(1)))
         .unwrap();
+    // RFC 1035 §4.1.2: A Question is QNAME labels then two-octet QTYPE and QCLASS.
     let query = [
         0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1,
     ];

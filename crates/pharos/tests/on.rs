@@ -159,6 +159,7 @@ fn bad_commands_do_not_block_serving_or_reload() {
     let server = Server::start("bad", |_| {
         " on startup sh -c 'exec sleep 20 >/dev/null 2>&1'\n on startup false\n on startup pharos-no-such-binary".to_owned()
     });
+    // RFC 1035 §4.1.1: RCODE 0 is NOERROR.
     assert_eq!(server.rcode(), 0);
     fs::write(
         &server.corefile,

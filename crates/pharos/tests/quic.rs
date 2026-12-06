@@ -45,11 +45,13 @@ async fn connect(port: u16) -> Option<(Endpoint, Connection)> {
     for cert in CertificateDer::pem_file_iter(fixture("ca.pem")).unwrap() {
         roots.add(cert.unwrap()).unwrap();
     }
+    // RFC 9001 §4.2: QUIC connections use TLS 1.3 or newer.
     let mut tls = TlsConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
+    // RFC 9250 §4.1: DoQ negotiates the ALPN token "doq".
     tls.alpn_protocols = vec![b"doq".to_vec()];
     let mut endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     endpoint.set_default_client_config(ClientConfig::new(Arc::new(
@@ -66,6 +68,7 @@ async fn connect(port: u16) -> Option<(Endpoint, Connection)> {
 
 // RFC 9250 §4.2: one length-prefixed Query per stream, Message ID zero.
 async fn exchange(connection: &Connection, id: u16) -> Option<Vec<u8>> {
+    // RFC 1035 §4.1.2: A Question is QNAME labels then two-octet QTYPE and QCLASS.
     let wire = [
         (id >> 8) as u8,
         id as u8,
@@ -148,6 +151,7 @@ fn quic_listener_answers_and_reload_serves_the_renewed_certificate() {
         };
         let (_endpoint, connection) = connect(port).await.expect("DoQ connection");
         let before = certificate(&connection);
+        // RFC 9250 §4.2.1: The successful DoQ Query uses Message ID zero.
         let response = exchange(&connection, 0).await.expect("DoQ response");
         // RFC 1035 §4.1.1: QR marks a response and RCODE 0 means no error condition.
         assert!(response[2] & 0x80 != 0 && response[3] & 15 == 0);

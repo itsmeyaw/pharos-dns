@@ -58,6 +58,7 @@ fn unicode_corefile_key_routes_raw_utf8_query_name() {
         &[r"m\195\188nich.example.".to_owned()]
     );
     let (_, server) = servers.iter().next().unwrap();
+    // RFC 1035 §4.1.2: QNAME is encoded as length-prefixed labels of octets.
     let wire = [
         0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, b'm', 0xc3, 0xbc, b'n', b'i', b'c', b'h', 7, b'e',
         b'x', b'a', b'm', b'p', b'l', b'e', 0, 0, 1, 0, 1,

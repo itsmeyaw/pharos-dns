@@ -45,11 +45,13 @@ fn query(port: u16) -> Option<(Vec<u8>, CertificateDer<'static>)> {
         .with_root_certificates(roots)
         .with_no_client_auth();
     let connection =
+        // RFC 7858 §3.2: The client authenticates the server after TLS negotiation when required.
         ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap())
             .unwrap();
     let tcp = TcpStream::connect(("127.0.0.1", port)).ok()?;
     tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let mut stream = StreamOwned::new(connection, tcp);
+    // RFC 1035 §4.1.2: A DNS Question encodes QNAME, QTYPE, and QCLASS.
     let wire = [
         0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1,
     ];

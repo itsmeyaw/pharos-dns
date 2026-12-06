@@ -37,6 +37,7 @@ fn try_scrape(port: u16) -> Option<String> {
     stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
     stream
         // RFC 9110 §7.2: HTTP/1.1 request includes Host to identify the target authority.
+        // RFC 9110 §9.3.1: GET requests the current representation of the target resource.
         .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .ok()?;
     let mut response = String::new();
@@ -147,9 +148,11 @@ fn sigusr1_reloads_without_reload_directive() {
         0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1,
     ];
     let ask = || {
+        // RFC 1035 §4.2.1: UDP carries standard DNS queries as datagrams.
         socket.send_to(&query, ("127.0.0.1", port)).unwrap();
         let mut response = [0; 1024];
         socket.recv(&mut response).unwrap();
+        // RFC 1035 §4.1.1: RCODE in a response reports the query-processing status.
         response[3] & 15
     };
     assert_eq!(ask(), 0);
@@ -214,6 +217,7 @@ fn invalid_reload_restores_http_and_keeps_dns() {
                 .set_read_timeout(Some(Duration::from_secs(1)))
                 .unwrap();
             if stream
+                // RFC 9110 §7.2: Host identifies the target authority in an HTTP/1.1 request.
                 .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                 .is_err()
             {
@@ -234,6 +238,7 @@ fn invalid_reload_restores_http_and_keeps_dns() {
         .unwrap();
     socket
         .send_to(
+            // RFC 1035 §4.1.2: A DNS Question contains QNAME, QTYPE, and QCLASS.
             &[
                 0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1,
             ],
@@ -242,6 +247,7 @@ fn invalid_reload_restores_http_and_keeps_dns() {
         .unwrap();
     let mut response = [0; 1024];
     let len = socket.recv(&mut response).unwrap();
+    // RFC 1035 §4.1.1: RCODE 0 means no error condition.
     assert!(len > 12 && response[3] & 15 == 0);
     assert!(reload_version(metrics).is_some());
     thread::sleep(Duration::from_millis(2500));
@@ -305,6 +311,7 @@ fn failed_sigusr1_does_not_increment_reload_metrics() {
     loop {
         if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", metrics))
             && stream
+                // RFC 9110 §7.2: Host identifies the target authority in an HTTP/1.1 request.
                 .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                 .is_ok()
         {
@@ -360,6 +367,7 @@ fn reload_directive_polls_for_changed_corefile() {
     let mut query = [
         0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1,
     ];
+    // RFC 7766 §6.2.1: This test reuses one TCP connection for Queries before and after Reload.
     let mut tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     assert_eq!(tcp_query(&mut tcp, &query)[3] & 15, 0);

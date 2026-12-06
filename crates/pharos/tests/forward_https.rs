@@ -52,6 +52,7 @@ fn start(dir: &Path, corefile: &str) -> Process {
 }
 
 fn query(port: u16) -> Option<Vec<u8>> {
+    // RFC 1035 §4.1.2: A Question is QNAME labels then two-octet QTYPE and QCLASS.
     let wire = [
         0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1,
     ];
@@ -82,6 +83,7 @@ fn forward_reaches_the_https_listener_with_either_method() {
     for (method, name, ok) in [
         ("POST", "localhost", true),
         ("GET", "localhost", true),
+        // RFC 9525 §6.6: Client terminates communication when no certificate identity matches.
         ("POST", "wrong.example", false),
     ] {
         let front = support::free_port();
@@ -93,6 +95,7 @@ fn forward_reaches_the_https_listener_with_either_method() {
             ),
         );
         let response = query(front).expect("front-end did not answer");
+        // RFC 1035 §4.1.1: A DNS response copies the client's Query ID.
         assert_eq!(&response[..2], &[0x12, 0x34], "{method} {name}");
         // RFC 1035 §4.1.1: QR marks a response; RCODE 0 is NOERROR, 2 is SERVFAIL.
         assert!(response[2] & 0x80 != 0, "{method} {name}");
