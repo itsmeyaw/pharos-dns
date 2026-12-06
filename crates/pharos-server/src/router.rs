@@ -188,10 +188,12 @@ impl<C> Router<C> {
             }
             return selected;
         }
+        // RFC 2136 §7.19: route cut queries to the child zone; RFC 4035 §3.1.4.1: DS to parent.
         let mut selected = None;
         let mut selected_labels = None;
         let mut child_at_cut = None;
         // RFC 4035 §3.1.4.1: route DS at a cut to the closest matching parent zone.
+        // RFC 6672 §3.2: Select the nearest ancestor Zone for QNAME.
         // RFC 1034 §4.3.2: Select the nearest ancestor zone for QNAME.
         for block in blocks
             .iter()

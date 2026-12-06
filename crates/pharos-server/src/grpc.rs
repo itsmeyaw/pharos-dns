@@ -20,6 +20,7 @@ pub fn is_content_type(value: &str) -> bool {
     let media = value.split(';').next().unwrap_or_default().trim();
     matches!(media, "application/grpc" | "application/grpc+proto")
 }
+// RFC 9113 §3.2: HTTP/2 over TLS uses ALPN protocol identifier "h2".
 /// RFC 7301 §3.1: gRPC runs on HTTP/2 only, as CoreDNS v1.15.0 `NewServergRPC` offers.
 pub const ALPN: &[&[u8]] = &[b"h2"];
 /// CoreDNS v1.15.0 core/dnsserver `DefaultGRPCMaxStreams`.

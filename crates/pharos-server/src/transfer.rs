@@ -49,6 +49,7 @@ pub async fn notify_from(
     // shortcut: one Query buffer allocation per NOTIFY; reuse it when callers batch Zones.
     let mut query = Vec::with_capacity(512);
     // RFC 1996 §4.5: NOTIFY has opcode 4, AA set, and an SOA Question.
+    // RFC 1996 §3.9: Leave NOTIFY Answer, Authority, and Additional sections empty.
     let mut builder = MessageBuilder::new(&mut query, 512, id, 0x2400).map_err(io::Error::other)?;
     builder
         .question(
@@ -59,7 +60,9 @@ pub async fn notify_from(
         .map_err(io::Error::other)?;
     let _ = builder.finish();
     let bind = SocketAddr::new(source_or_any(source, address), 0);
+    // RFC 1996 §3.4: Try UDP first and use TCP if UDP cannot complete NOTIFY.
     let socket = UdpSocket::bind(bind).await?;
+    // RFC 1996 §3.6: Accept UDP responses only from the notified server's address and port.
     socket.connect(address).await?;
     // A NOTIFY Response echoes one Question, so a 1232-octet buffer (RFC 6891 §6.2.5) is ample.
     let mut wire = [0; 1232];
@@ -84,6 +87,7 @@ pub async fn notify_from(
         })
         .await;
         match result {
+            // RFC 1996 §3.3: A matching NOTIFY Response completes this notification attempt.
             Ok(Ok(())) => return Ok(()),
             Ok(Err(error)) => last_error = error,
             Err(error) => last_error = io::Error::new(io::ErrorKind::TimedOut, error),
@@ -103,7 +107,7 @@ pub async fn notify_from(
 
 fn notify_response(wire: &[u8], id: u16, zone: &Name) -> io::Result<Rcode> {
     let response = Message::parse(wire).map_err(|_| invalid("invalid NOTIFY Response"))?;
-    // RFC 1996 §§3.6, 4.7: Match response ID, Question, and NOTIFY response flags.
+    // RFC 1996 §3.3: Verify that a NOTIFY Response has QR set.
     if response.id() != id
         || response.flags() & 0xf800 != 0xa000
         || response.question_count() != 1
@@ -125,6 +129,7 @@ async fn notify_tcp(
     query: &[u8],
 ) -> io::Result<()> {
     // RFC 1996 §3.4: Use TCP when UDP cannot complete the NOTIFY transaction.
+    // RFC 1996 §3.5: Send one TCP NOTIFY and time out if no Response arrives by the deadline.
     timeout(deadline, async {
         let socket = if address.is_ipv4() {
             TcpSocket::new_v4()?
@@ -169,6 +174,7 @@ pub async fn axfr(
 
 /// Receive an AXFR over an existing TCP connection.
 /// RFC 9103 §6.3.1: Reuse the connection that performed the SOA check.
+// RFC 5936 §4.1.1: Prefer an already open TCP connection when starting AXFR.
 pub async fn axfr_on_connection(
     socket: TcpStream,
     fallback_address: SocketAddr,
@@ -186,6 +192,7 @@ pub async fn axfr_on_connection(
     match axfr_inner(&mut connection, zone, id, deadline, None, &mut on_message).await {
         Err(error) if !connection.received_bytes && stale_connection(&error) => {
             // RFC 9103 §6.3.1: Retry once if the reused connection closed before AXFR data arrived.
+            // RFC 5936 §2.3: Keep recovery from a closed AXFR connection bounded.
             axfr_inner(&mut connection, zone, id, deadline, None, &mut on_message).await
         }
         result => result,
@@ -278,6 +285,7 @@ async fn axfr_inner(
     // shortcut: buffers are allocated once per Zone Transfer; reuse across transfers when needed.
     let mut query = Vec::with_capacity(512);
     // RFC 5936 §2.1.4: AXFR queries leave the Authority section empty.
+    // RFC 5936 §2.1.1: AXFR queries use zero flags and required header counts.
     let mut builder = MessageBuilder::new(&mut query, 512, id, 0).map_err(io::Error::other)?;
     // RFC 5936 §2.1.2: The AXFR Question names the zone and uses QTYPE AXFR and class IN.
     builder
@@ -316,12 +324,13 @@ async fn axfr_inner(
     let mut wire = Vec::new();
     let mut opening = None;
     loop {
-        // RFC 5936 §2.3: A closed TCP connection terminates this AXFR session.
+        // RFC 5936 §4.1.1: A remotely closed TCP connection cancels the client's AXFR session.
         timeout(
             deadline,
             read_axfr_frame(&mut socket, &mut wire, &mut connection.received_bytes),
         )
         .await??;
+        // RFC 8945 §5.4: Verify expected Response TSIGs before passing Messages to the callback.
         if let Some(verifier) = verifier.as_mut() {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -335,10 +344,12 @@ async fn axfr_inner(
         let message = Message::parse(&wire).map_err(|_| invalid("invalid AXFR Message"))?;
         // RFC 5936 §2.2: every Response belongs to the Query and carries its ID.
         // RFC 5936 §2: AXFR clients do not use the TC bit.
+        // RFC 5936 §2.2.1: Stop the AXFR when a Response indicates an error.
         if message.id() != id || message.flags() & 0x8000 == 0 || message.rcode() != Rcode::NOERROR
         {
             return Err(invalid("invalid AXFR Response header"));
         }
+        // RFC 5936 §2.2.2: Use a repeated response Question to verify the Zone when present.
         for question in message.questions() {
             if question.name != *zone
                 || question.qtype != Type::AXFR

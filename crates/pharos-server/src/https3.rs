@@ -64,7 +64,9 @@ pub(crate) async fn serve<H: Handler>(
         read: tcp.read,
     });
     // RFC 9114 §4.2.2: bound the field section a request may carry, as CoreDNS does.
+    // RFC 9204 §2.2: Pharos delegates HTTP/3 request field-line processing to h3.
     let Ok(mut http3) = h3::server::builder()
+        // RFC 9110 §17.5: bound the field section a request may carry.
         .max_field_section_size(MAX_HEADER_BYTES)
         .build::<_, Chunk>(h3_quinn::Connection::new(connection.clone()))
         .await
@@ -82,6 +84,7 @@ pub(crate) async fn serve<H: Handler>(
             _ = shutdown.changed(), if !draining => {
                 // RFC 9114 §5.2: GOAWAY stops new requests; accepted ones finish.
                 draining = true;
+                // RFC 9114 §7.2.6: GOAWAY goes on the control stream with a client stream ID.
                 if http3.shutdown(0).await.is_err() {
                     break;
                 }
@@ -103,6 +106,7 @@ pub(crate) async fn serve<H: Handler>(
         let grace = (connection.rtt() * 4).clamp(MIN_GRACE, tcp.write.max(MIN_GRACE));
         let _ = timeout(grace, connection.closed()).await;
     }
+    // RFC 9114 §5.2: a connection that finished its graceful shutdown closes with H3_NO_ERROR.
     connection.close(H3_NO_ERROR, b"");
 }
 
@@ -110,10 +114,12 @@ async fn request<H: Handler>(resolver: Resolver, context: Arc<Context<H>>) {
     let deadline = Instant::now() + context.read;
     let mut query = context.pool.take();
     // The read timeout bounds the headers and the body; a stream with no headers by then is dropped.
+    // RFC 9114 §4.1.2: The h3 resolver rejects malformed requests with H3_MESSAGE_ERROR.
     let Ok(Ok((request, mut stream))) = timeout_at(deadline, resolver.resolve_request()).await
     else {
         return;
     };
+    // RFC 9114 §4.1.1: Send an HTTP error response when rejecting a parsed request.
     let result = match read_query(&request, &mut stream, &mut query, deadline).await {
         Ok(()) => {
             dispatch(
@@ -126,17 +132,21 @@ async fn request<H: Handler>(resolver: Resolver, context: Arc<Context<H>>) {
         }
         Err(status) => Err(status),
     };
+    // RFC 9114 §4.1.1: Answer a request the server cannot serve with an HTTP status.
     let (head, chunk) = reply(result);
     if let Some(counters) = &context.status {
         counters.count(head.status());
     }
     // RFC 9114 §4.1: a request rejected before its body ended need not be sent in full.
     if head.status() != StatusCode::OK {
+        // RFC 9000 §3.5: stop_sending asks the peer to abandon this stream with RESET_STREAM.
         stream.stop_sending(Code::H3_NO_ERROR);
     }
+    // RFC 9114 §4.3.2: send_response always emits the :status pseudo-header field.
     if stream.send_response(head).await.is_err() || stream.send_data(chunk).await.is_err() {
         return;
     }
+    // RFC 9114 §4.1: Finish the request stream after sending the final response.
     let _ = stream.finish().await;
 }
 

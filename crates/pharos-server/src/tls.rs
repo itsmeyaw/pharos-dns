@@ -85,6 +85,7 @@ pub struct Restrictions {
     pub max_version: Version,
     /// IANA names of the TLS 1.2 cipher suites to offer; none offers every suite. TLS 1.3 names are
     /// accepted but ignored, because TLS 1.3 suites are not configurable (RFC 8446 §9.1).
+    // RFC 9846 §9.1: TLS 1.3 requires TLS_AES_128_GCM_SHA256; TLS 1.3 suites stay unchanged.
     pub cipher_suites: Vec<String>,
     /// Key exchange groups to offer in order of preference; none offers every group.
     pub curves: Vec<Curve>,
@@ -142,10 +143,13 @@ impl ServerTls {
     ) -> io::Result<Self> {
         let provider = restricted_provider(restrictions)?;
         let versions = versions(restrictions, &provider)?;
+        // RFC 8446 §4.4.2: read_chain rejects an empty chain, so certificate_list is never empty.
         let chain = read_chain(&options.cert).map_err(load_error)?;
+        // RFC 7468 §10: The PEM reader recognizes PKCS #8 data under the PRIVATE KEY label.
         let key = PrivateKeyDer::from_pem_file(&options.key)
             .map_err(|error| load_error(io::Error::other(error)))?;
         // CoreDNS v1.15.0 plugin/pkg/tls/tls.go NewTLSConfigFromArgs: one CA pool serves every client-verifying mode.
+        // RFC 5280 §6.2: trust anchors for path validation are local: CA bundle or system roots.
         let roots = match (&options.ca, options.client_auth) {
             (Some(path), _) => Some(read_roots(path)?),
             (None, ClientAuth::VerifyIfGiven | ClientAuth::RequireAndVerify) => {
@@ -153,19 +157,25 @@ impl ServerTls {
             }
             (None, _) => None,
         };
+        // RFC 8446 §4.2.3: the provider's algorithms define signature_algorithms offered.
         let algorithms = provider.signature_verification_algorithms;
+        // RFC 9001 §4.4: the verifier is set at handshake; no post-handshake CertificateRequest.
         let verifier: Arc<dyn ClientCertVerifier> = match options.client_auth {
             ClientAuth::NoCert => WebPkiClientVerifier::no_client_auth(),
+            // RFC 9846 §4.4.2: the verifier makes rustls send CertificateRequest; none on resume.
             ClientAuth::Request | ClientAuth::Require => Arc::new(UnverifiedClientCert {
                 mandatory: options.client_auth == ClientAuth::Require,
+                // RFC 9846 §4.3.4: the CA pool subjects become certificate_authorities hints.
                 hints: roots
                     .as_ref()
                     .map(RootCertStore::subjects)
                     .unwrap_or_default(),
                 algorithms,
             }),
+            // RFC 5280 §6.1: Validate client certificate paths against the CA trust anchors.
             ClientAuth::VerifyIfGiven | ClientAuth::RequireAndVerify => {
                 let roots = Arc::new(roots.clone().expect("verifying modes load roots"));
+                // RFC 5280 §6: webpki validates client cert chains against the trust anchors.
                 let verifier = WebPkiClientVerifier::builder_with_provider(roots, provider.clone());
                 let verifier = if options.client_auth == ClientAuth::VerifyIfGiven {
                     verifier.allow_unauthenticated()
@@ -180,15 +190,22 @@ impl ServerTls {
             Some(path) => Some(Arc::new(KeyLogFile::open(path)?)),
             None => None,
         };
+        // RFC 5246 §D.4: rustls reassembles fragments; ClientHello may lack extensions.
+        // RFC 9846 §B: rustls encodes and parses TLS wire structures; aws-lc-rs does the crypto.
         let build =
             |versions: &[&'static rustls::SupportedProtocolVersion]| -> io::Result<ServerConfig> {
+                // RFC 9846 §4.7.3: rustls updates TLS 1.3 traffic keys with KeyUpdate.
                 let mut config = ServerConfig::builder_with_provider(Arc::clone(&provider))
+                    // RFC 8446 §5.2: rustls seals TLS 1.3 records with all provider AEAD suites.
                     .with_protocol_versions(versions)
                     .map_err(invalid)?
                     .with_client_cert_verifier(Arc::clone(&verifier))
+                    // RFC 8446 §4.4.4: rustls checks the peer Finished MAC; config sets cert.
                     .with_single_cert(chain.clone(), key.clone_key())
                     .map_err(|error| load_error(invalid(error)))?;
+                // RFC 9846 §4.7.1: rustls uses an encrypting ticket key; no server ticket state.
                 // RFC 8446 §4.6.1: stateless tickets let reconnecting clients resume without server state.
+                // RFC 8310 §9: Enable session resumption without server-side state.
                 config.ticketer = aws_lc_rs::Ticketer::new().map_err(invalid)?;
                 if let Some(log) = &key_log {
                     config.key_log = log.clone();
@@ -196,11 +213,15 @@ impl ServerTls {
                 Ok(config)
             };
         // RFC 7858 §3.2: DoT uses TLS; RFC 9325 §3.1.1 forbids versions below TLS 1.2.
+        // RFC 8310 §9: DoT TLS negotiates only TLS 1.2 or later.
         let config = build(&versions)?;
-        // RFC 9001 §4.2: QUIC requires TLS 1.3; RFC 9250 §4.1.1: DoQ negotiates ALPN "doq".
+        // RFC 9001 §4.2; RFC 9250 §4.1: Use TLS 1.3 and select DoQ by ALPN "doq".
+        // RFC 9852 §4: Use TLS 1.3 as the default for new TLS-based protocols.
         let mut quic = build(&[&TLS13])?;
+        // RFC 9250 §4.1: Advertise DoQ with ALPN "doq" during connection establishment.
         quic.alpn_protocols = vec![b"doq".to_vec()];
         let quic_tls = Arc::new(quic);
+        // RFC 9001 §8.2, §8.3: Quinn's QUIC TLS carries transport parameters; no EndOfEarlyData.
         let quic = QuicServerConfig::try_from(Arc::clone(&quic_tls)).map_err(invalid)?;
         let mut client_cas = roots.map(|roots| {
             roots
@@ -239,24 +260,31 @@ impl ServerTls {
     /// `identity` names the slot's configuration: Server Blocks may share a Listener only when it is equal.
     pub fn from_slot(slot: &Arc<CertSlot>, identity: &str) -> io::Result<Self> {
         let provider = provider();
+        // RFC 8446 §8: rustls defaults max_early_data_size to zero, so the server refuses 0-RTT.
         let build =
             |versions: &[&'static rustls::SupportedProtocolVersion]| -> io::Result<ServerConfig> {
+                // RFC 9325 §3.6: rustls has no TLS 1.3 post-handshake client authentication.
                 let mut config = ServerConfig::builder_with_provider(Arc::clone(&provider))
                     .with_protocol_versions(versions)
                     .map_err(invalid)?
                     .with_no_client_auth()
                     .with_cert_resolver(Arc::clone(slot) as Arc<dyn ResolvesServerCert>);
+                // RFC 9846 §4.7.1: rustls uses an encrypting ticket key; no server ticket state.
                 // RFC 8446 §4.6.1: stateless tickets let reconnecting clients resume without server state.
+                // RFC 7858 §5: Stateless TLS tickets let DoT clients resume without server state.
                 config.ticketer = aws_lc_rs::Ticketer::new().map_err(invalid)?;
                 Ok(config)
             };
         // RFC 7858 §3.2: DoT uses TLS; RFC 9325 §3.1.1 forbids versions below TLS 1.2.
         let config = build(&[&TLS13, &TLS12])?;
-        // RFC 9001 §4.2: QUIC requires TLS 1.3; RFC 9250 §4.1.1: DoQ negotiates ALPN "doq".
+        // RFC 9001 §4.2; RFC 9250 §4.1: Use TLS 1.3 and select DoQ by ALPN "doq".
+        // RFC 9001 §9.2: max_early_data_size stays 0, so the Listener accepts no 0-RTT.
         let mut quic = build(&[&TLS13])?;
+        // RFC 9001 §8.1: ALPN "doq" is mandatory; no match gives no_application_protocol 0x0178.
         quic.alpn_protocols = vec![b"doq".to_vec()];
         // Every derived config (`with_alpn`, `with_quic_alpn`) clones one of these, so all keep the slot's resolver.
         let quic_tls = Arc::new(quic);
+        // RFC 9001 §5: quinn derives Initial keys from version and DCID, later keys from TLS.
         let quic = QuicServerConfig::try_from(Arc::clone(&quic_tls)).map_err(invalid)?;
         Ok(Self {
             config: Arc::new(config),
@@ -284,10 +312,11 @@ impl ServerTls {
     }
 
     /// The same identity advertising `protocols` through ALPN, in server preference order.
-    // RFC 7301 §3.1: the server selects an application protocol from the client's list.
+    // RFC 7301 §3.2: The server selects its highest-preference protocol that the client supports.
     #[must_use]
     pub fn with_alpn(&self, protocols: &[&[u8]]) -> Self {
         let mut config = (*self.config).clone();
+        // RFC 7301 §3.2: Order ALPN protocols by server preference.
         config.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
         Self {
             config: Arc::new(config),
@@ -298,9 +327,10 @@ impl ServerTls {
     }
 
     /// The same identity advertising `protocols` through ALPN on QUIC connections.
-    // RFC 9114 §3.1: HTTP/3 over QUIC is selected by ALPN "h3" instead of DoQ's "doq".
+    // RFC 9114 §3.2: HTTP/3 over QUIC uses the ALPN token "h3".
     pub fn with_quic_alpn(&self, protocols: &[&[u8]]) -> io::Result<Self> {
         let mut config = (*self.quic_tls).clone();
+        // RFC 9001 §8.1: ALPN "h3" is required; no match gives no_application_protocol (0x0178).
         config.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
         let quic_tls = Arc::new(config);
         let quic = QuicServerConfig::try_from(Arc::clone(&quic_tls)).map_err(invalid)?;
@@ -363,6 +393,7 @@ impl CertSlot {
         let chain = read_chain(cert).map_err(load_error)?;
         let key = PrivateKeyDer::from_pem_file(key)
             .map_err(|error| load_error(io::Error::other(error)))?;
+        // RFC 9325 §4.5: aws-lc-rs rejects RSA signing keys below a 2048-bit modulus.
         let signing = aws_lc_rs::sign::any_supported_type(&key)
             .map_err(|error| load_error(invalid(error)))?;
         let certified = CertifiedKey::new(chain, signing);
@@ -383,8 +414,11 @@ impl CertSlot {
     }
 }
 
+// RFC 8484 §10: Select a preloaded certificate with no DNS-based lookups in the handshake.
 impl ResolvesServerCert for CertSlot {
+    // RFC 8446 §9.2: server_name selects the certificate; a ClientHello without it gets slot one.
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        // RFC 5246 §7.4.2: the server_name extension guides certificate selection.
         let slot = match hello.server_name() {
             Some(server_name) => {
                 let server_name = server_name.trim_end_matches('.');
@@ -399,6 +433,7 @@ impl ResolvesServerCert for CertSlot {
 }
 
 // RFC 6125 §6.4.3: a wildcard stands for exactly one leftmost label; DNS names compare case-insensitively (RFC 4343 §3).
+// RFC 9525 §6.3: DNS names compare case-insensitively, and a wildcard matches one leftmost label.
 fn matches_name(pattern: &str, server_name: &str) -> bool {
     match pattern.strip_prefix("*.") {
         Some(suffix) => server_name
@@ -417,17 +452,23 @@ pub struct ClientOptions {
     pub identity: Option<(PathBuf, PathBuf)>,
 }
 
+// RFC 5280 §6.1: Validate the server certificate path from the configured CA roots.
 /// Build a client configuration that verifies servers and offers TLS 1.2 or later.
+// RFC 9110 §4.3.4: Load configured or system trust anchors for verified TLS clients.
 pub fn client_config(options: &ClientOptions) -> io::Result<Arc<ClientConfig>> {
     let roots = match &options.ca {
         Some(path) => read_roots(path)?,
         None => system_roots()?,
     };
     // RFC 9325 §3.1.1: TLS 1.2 is the oldest version in use.
+    // RFC 9113 §9.2: HTTP/2 over TLS needs TLS 1.2 or later.
     let builder = ClientConfig::builder_with_provider(provider())
+        // RFC 8310 §9: DoT TLS negotiates only TLS 1.2 or later.
         .with_protocol_versions(&[&TLS13, &TLS12])
         .map_err(invalid)?
+        // RFC 6125 §6.4.4: rustls's default verifier does not use a Common Name as fallback.
         .with_root_certificates(roots);
+    // RFC 5246 §7.4.6, §D.4: with no suitable identity, rustls sends an empty Certificate.
     let config = match &options.identity {
         None => builder.with_no_client_auth(),
         Some((cert, key)) => {
@@ -439,11 +480,13 @@ pub fn client_config(options: &ClientOptions) -> io::Result<Arc<ClientConfig>> {
                 .map_err(|error| load_error(invalid(error)))?
         }
     };
+    // RFC 8310 §9: The client config keeps rustls's default in-memory session-resumption cache.
     Ok(Arc::new(config))
 }
 
 /// A client configuration that accepts any server certificate, like Go's `InsecureSkipVerify`;
 /// the handshake signature is still checked against the certificate's key.
+// RFC 8446 §C.5: server authentication is skipped only by explicit configuration (skipverify).
 pub fn client_config_unverified() -> io::Result<Arc<ClientConfig>> {
     let provider = provider();
     let verifier = Arc::new(UnverifiedServerCert(
@@ -478,11 +521,14 @@ pub fn client_config_with_roots(extra: Option<&Path>) -> io::Result<Arc<ClientCo
     Ok(Arc::new(config))
 }
 
+// RFC 9846 §4.3.8.2: aws-lc-rs validates peer ECDHE public values.
 fn provider() -> Arc<CryptoProvider> {
+    // RFC 9325 §4.5: the client advertises SHA-256 signature schemes and excludes SHA-1 and MD5.
     Arc::new(aws_lc_rs::default_provider())
 }
 
 // RFC 8446 §9.1: TLS 1.3 suites are always on; the restricted names narrow only TLS 1.2 (RFC 5246 §7.4.1.2).
+// RFC 9846 §9.1: TLS 1.3 requires TLS_AES_128_GCM_SHA256; restrictions filter only TLS 1.2.
 fn restricted_provider(restrictions: &Restrictions) -> io::Result<Arc<CryptoProvider>> {
     const TLS13_NAMES: [&str; 3] = [
         "TLS_AES_128_GCM_SHA256",
@@ -495,6 +541,7 @@ fn restricted_provider(restrictions: &Restrictions) -> io::Result<Arc<CryptoProv
         "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
         "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
     ];
+    // RFC 8446 §B.4: the aws-lc-rs provider offers all three TLS 1.3 suites; all kept.
     let mut provider = aws_lc_rs::default_provider();
     if !restrictions.cipher_suites.is_empty() {
         let offered = |name: &str| {
@@ -518,6 +565,7 @@ fn restricted_provider(restrictions: &Restrictions) -> io::Result<Arc<CryptoProv
             }
             return Err(invalid(format!("unknown cipher: {name}")));
         }
+        // RFC 8446 §5.2: the retain keeps every TLS 1.3 AEAD suite and narrows only TLS 1.2.
         provider.cipher_suites.retain(|suite| match suite {
             SupportedCipherSuite::Tls13(_) => true,
             SupportedCipherSuite::Tls12(_) => suite.suite().as_str().is_some_and(|name| {
@@ -528,6 +576,7 @@ fn restricted_provider(restrictions: &Restrictions) -> io::Result<Arc<CryptoProv
             }),
         });
     }
+    // RFC 8446 §B.3.1.4: only NamedGroups the provider supports are offered; obsolete ones never.
     if !restrictions.curves.is_empty() {
         let mut groups = Vec::new();
         for curve in &restrictions.curves {
@@ -552,14 +601,18 @@ fn restricted_provider(restrictions: &Restrictions) -> io::Result<Arc<CryptoProv
             }
         }
         if groups.is_empty() {
+            // RFC 8446 §2.1: with no usable key exchange group nothing negotiates; refuse.
             return Err(invalid("no supported key exchange group configured"));
         }
+        // RFC 9846 §4.2.1: configured key exchange groups limit the groups the server selects.
         provider.kx_groups = groups;
     }
     Ok(Arc::new(provider))
 }
 
+// RFC 9846 §4.3.1: the server negotiates only configured versions with an available cipher suite.
 // RFC 8446 §4.2.1: the versions between the configured bounds that still have a cipher suite.
+// RFC 9846 §E.5: Pharos's server version selector offers only TLS 1.2 or TLS 1.3.
 fn versions(
     restrictions: &Restrictions,
     provider: &CryptoProvider,
@@ -573,10 +626,13 @@ fn versions(
             .iter()
             .any(|suite| matches!(suite, SupportedCipherSuite::Tls13(_)) == tls13)
     };
+    // RFC 9325 §3.1.1: offer TLS 1.3 before TLS 1.2 when allowed, and never an older version.
     let mut versions = Vec::new();
+    // RFC 9325 §3.1.1: Prefer TLS 1.3 over earlier versions when available.
     if restrictions.max_version >= Version::Tls13 && has(true) {
         versions.push(&TLS13);
     }
+    // RFC 5246 §6.3, §7: rustls runs the TLS 1.2 handshake; no renegotiation (§7.4.1.1).
     if restrictions.min_version <= Version::Tls12 && has(false) {
         versions.push(&TLS12);
     }
@@ -596,6 +652,7 @@ fn load_error(error: io::Error) -> io::Error {
 }
 
 fn read_chain(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
+    // RFC 7468 §5.1: rustls-pki-types reads only exact "CERTIFICATE" sections; skips other text.
     let chain = CertificateDer::pem_file_iter(path)
         .map_err(io::Error::other)?
         .collect::<Result<Vec<_>, _>>()
@@ -660,6 +717,7 @@ impl ClientCertVerifier for UnverifiedClientCert {
         self.mandatory
     }
 
+    // RFC 8446 §4.2.4: these CA subjects become certificate_authorities hints in the request.
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
         &self.hints
     }
@@ -673,6 +731,7 @@ impl ClientCertVerifier for UnverifiedClientCert {
         Ok(ClientCertVerified::assertion())
     }
 
+    // RFC 5246 §7.4.8: the client CertificateVerify is checked against supported_verify_schemes.
     fn verify_tls12_signature(
         &self,
         message: &[u8],
@@ -682,6 +741,7 @@ impl ClientCertVerifier for UnverifiedClientCert {
         verify_tls12_signature(message, cert, dss, &self.algorithms)
     }
 
+    // RFC 8446 §4.4.3: the client CertificateVerify is still checked with TLS 1.3 algorithms.
     fn verify_tls13_signature(
         &self,
         message: &[u8],
@@ -691,6 +751,7 @@ impl ClientCertVerifier for UnverifiedClientCert {
         verify_tls13_signature(message, cert, dss, &self.algorithms)
     }
 
+    // RFC 9846 §B.3.1.3: signature_algorithms offered are exactly those aws-lc-rs can verify.
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.algorithms.supported_schemes()
     }
@@ -721,6 +782,7 @@ impl ServerCertVerifier for UnverifiedServerCert {
         verify_tls12_signature(message, cert, dss, &self.0)
     }
 
+    // RFC 8446 §4.4.3: the server CertificateVerify is still checked with TLS 1.3 algorithms.
     fn verify_tls13_signature(
         &self,
         message: &[u8],

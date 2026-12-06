@@ -221,7 +221,7 @@ async fn answers_queries_on_separate_streams() {
     listeners.shutdown().await.unwrap();
 }
 
-// RFC 9250 §4.1.1: the ALPN token is "doq".
+// RFC 9250 §4.1: DoQ support is indicated by selecting ALPN "doq" at connection establishment.
 #[tokio::test]
 async fn other_alpn_is_rejected() {
     let (listeners, address) = listening(Doq::new(&Registry::default())).await;
@@ -239,7 +239,7 @@ async fn other_alpn_is_rejected() {
 // RFC 9250 §4.3.3: these Messages are protocol errors that abort the connection with code 2.
 #[tokio::test]
 async fn protocol_errors_close_the_connection_with_code_two() {
-    // RFC 7828 §3.2.1 edns-tcp-keepalive is option code 11.
+    // RFC 7828 §3.1: edns-tcp-keepalive is option code 11, zero-length when TIMEOUT is omitted.
     let keepalive = query(0, &[0, 11, 0, 0]);
     for (name, wire) in [
         ("non-zero ID", frame(&query(7, &[]))),
@@ -320,6 +320,7 @@ async fn peer_reset_stream_does_not_close_the_connection() {
 }
 
 // quic { max_streams N }: the peer may not open more concurrent streams than the limit.
+// RFC 9000 §19.11: An endpoint MUST NOT open streams beyond the limit set by its peer.
 #[tokio::test]
 async fn stream_limit_blocks_extra_streams() {
     let mut handler = Doq::new(&Registry::default());
@@ -417,6 +418,7 @@ async fn worker_pool_exhaustion_delays_later_streams_until_a_worker_frees() {
 }
 
 // RFC 8446 §4.6.1 via Reload: new connections use the renewed identity on the same Listener.
+// RFC 9846 §4.5.1: The server sends its certificate chain during certificate authentication.
 #[tokio::test]
 async fn reload_serves_a_renewed_certificate() {
     let registry = Registry::default();

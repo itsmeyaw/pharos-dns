@@ -276,6 +276,7 @@ async fn operational_routes_apply_method_target_and_precondition_semantics() {
     let response = operational_request(address, "If-Match: *\r\n").await;
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
 
+    // RFC 9110 §14.2: Servers may ignore Range and return the full representation.
     let response = operational_request(address, "Range: bytes=0-0\r\n").await;
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     assert!(response.ends_with("\r\n\r\nready"), "{response}");

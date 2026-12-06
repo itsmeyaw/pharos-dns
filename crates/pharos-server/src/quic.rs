@@ -35,10 +35,11 @@ use crate::{
     tls::ServerTls,
 };
 
-// RFC 9250 §4.1.1: the ALPN token of DoQ is "doq".
+// RFC 9250 §4.1: the ALPN token of DoQ is "doq".
 pub(crate) const ALPN: &[u8] = b"doq";
 
-// RFC 9250 §8.4: DOQ_NO_ERROR, DOQ_INTERNAL_ERROR and DOQ_PROTOCOL_ERROR.
+// RFC 9250 §4.3: DOQ_NO_ERROR, DOQ_INTERNAL_ERROR and DOQ_PROTOCOL_ERROR are DoQ error codes.
+// RFC 9000 §20.2: application error codes are 62-bit integers; DoQ uses 0, 1 and 2.
 pub(crate) const NO_ERROR: VarInt = VarInt::from_u32(0);
 const INTERNAL_ERROR: VarInt = VarInt::from_u32(1);
 pub(crate) const PROTOCOL_ERROR: VarInt = VarInt::from_u32(2);
@@ -155,27 +156,37 @@ fn server_config(
     options: &QuicOptions,
     idle: Duration,
 ) -> ServerConfig {
+    // RFC 9000 §9.6.3: quinn keeps server migration enabled and validates a client's new address.
     let mut config = ServerConfig::with_crypto(tls.quic());
+    // RFC 9000 §13.2: the default TransportConfig keeps quinn's ACK generation unchanged.
     let mut transport = TransportConfig::default();
+    // RFC 9250 §4.4: Advertise the configured QUIC idle timeout.
     transport.max_idle_timeout(IdleTimeout::try_from(idle).ok());
     // Zero keeps quinn's own stream credit (100), which CoreDNS calls the QUIC transport default.
+    // RFC 9114 §6.1: permit at least 100 request streams, as a zero limit would leave none.
     let streams = if options.max_streams == 0 {
         100
     } else {
         options.max_streams as u64
     };
+    // RFC 9114 §10.5: bound the state a connection commits with stream credit and flow control.
     // RFC 9250 §5.8: bound what a connection can make the server buffer to its stream credit times one Message.
+    // RFC 9000 §4.1: advertise stream and connection receive limits (MAX_STREAM_DATA, MAX_DATA).
     let window = u64::from(STREAM_WINDOW) * streams;
+    // RFC 9000 §21.7: cap stream and aggregate receive credit at one 66 KiB Message per stream.
     transport.stream_receive_window(VarInt::from_u32(STREAM_WINDOW));
+    // RFC 9000 §16: VarInt tops out at 2^62-1; larger values fall back to VarInt::MAX.
     transport.receive_window(VarInt::from_u64(window).unwrap_or(VarInt::MAX));
     transport.send_window(window);
     // RFC 9250 §4.2, RFC 9114 §6.1: each Query or request uses its own client-initiated bidirectional stream.
+    // RFC 9000 §4.6: MAX_STREAMS credit limits incoming bidirectional streams.
     transport.max_concurrent_bidi_streams(VarInt::from_u64(streams).unwrap_or(VarInt::MAX));
     match kind {
         Kind::Doq => {
             // RFC 9250 §4.2: DoQ does not use unidirectional streams.
             transport.max_concurrent_uni_streams(VarInt::from_u32(0));
             // RFC 9250 §5.4: pad QUIC packets to the MTU against traffic analysis; quinn exposes this policy.
+            // RFC 9000 §19.1: pad datagrams to the MTU with PADDING frames.
             transport.pad_to_mtu(true);
         }
         Kind::Doh3 => {
@@ -186,6 +197,7 @@ fn server_config(
             );
         }
     }
+    // RFC 9000 §7.4: quinn sends and validates transport parameters from this config.
     config.transport_config(Arc::new(transport));
     config
 }
@@ -196,6 +208,7 @@ pub(crate) fn endpoint<H: Handler>(
     address: SocketAddr,
     handler: &Arc<H>,
 ) -> io::Result<(Endpoint, SocketAddr, Arc<Socket<H>>)> {
+    // RFC 9250 §5.1: Require a TLS identity for each DoQ server.
     let tls = handler.tls().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -210,10 +223,13 @@ pub(crate) fn endpoint<H: Handler>(
     );
     // PROXY protocol: the wrapper strips headers from datagrams before quinn reads them.
     let socket = Socket::new(
+        // RFC 9114 §2: HTTP/3 maps HTTP semantics over QUIC, not TCP.
         TokioRuntime.wrap_udp_socket(bind(address)?)?,
         Arc::clone(handler),
     );
+    // RFC 9000 §19.7: quinn rejects a client-sent NEW_TOKEN frame as a PROTOCOL_VIOLATION.
     let endpoint = Endpoint::new_with_abstract_socket(
+        // RFC 9114 §3.2: HTTP/3 runs over QUIC version 1, which quinn's endpoint offers.
         EndpointConfig::default(),
         Some(config),
         Arc::clone(&socket) as Arc<dyn AsyncUdpSocket>,
@@ -350,15 +366,19 @@ pub(crate) fn spawn<H: Handler>(
                     if current.options.max_connections != 0
                         && state.pending.load(Ordering::Relaxed) >= current.options.max_connections
                     {
+                        // RFC 9001 §4.7: use QUIC Retry, not TLS HelloRetryRequest.
                         if incoming.may_retry() {
+                            // RFC 9000 §8.1.1: Retry tokens are marked, unlike NEW_TOKEN.
                             let _ = incoming.retry();
                         } else {
+                            // RFC 9000 §5.2.2: refuse() closes with CONNECTION_REFUSED.
                             incoming.refuse();
                         }
                         continue;
                     }
                     let handshake = Pending::new(&state.pending);
                     // The identity is chosen per connection so a Reload applies to new connections.
+                    // RFC 9250 §4.1: accept DoQ connections through QUIC.
                     let Ok(connecting) = incoming.accept_with(Arc::new(current.config.clone())) else {
                         continue;
                     };
@@ -404,11 +424,13 @@ async fn serve_connection<H: Handler>(
     // CoreDNS server_https3.go limitQUICListener.Accept: HTTP/3 closes it with H3_EXCESSIVE_LOAD instead.
     let count = state.active.fetch_add(1, Ordering::Relaxed) + 1;
     let _active = ActiveGuard(&state.active);
+    // RFC 9250 §5.5.2: Limit concurrent connections to manage server resources.
     if shared.options.max_connections != 0 && count > shared.options.max_connections {
         let code = match kind {
             Kind::Doq => NO_ERROR,
             Kind::Doh3 => H3_EXCESSIVE_LOAD,
         };
+        // RFC 9114 §5.3: an immediate close is a CONNECTION_CLOSE with an HTTP/3 code, no GOAWAY.
         connection.close(code, b"too many connections");
         return;
     }
@@ -432,6 +454,7 @@ async fn serve_connection<H: Handler>(
             biased;
             _ = shutdown.changed() => break,
             _ = streams.join_next(), if !streams.is_empty() => {},
+            // RFC 9250 §5.5.1: Keep accepting Query streams on the persistent QUIC connection.
             accepted = connection.accept_bi() => {
                 // A closed connection has nothing left to answer.
                 let Ok((send, recv)) = accepted else { break };
@@ -442,6 +465,7 @@ async fn serve_connection<H: Handler>(
                     _ = connection.closed() => break,
                     permit = Arc::clone(&shared.pool).acquire_owned() => permit.expect("pool is never closed"),
                 };
+                // RFC 9250 §4.2: Process each Query as it arrives to avoid unnecessary delays.
                 streams.spawn(serve_stream(Stream {
                     handler: Arc::clone(&handler),
                     connection: connection.clone(),
@@ -459,6 +483,7 @@ async fn serve_connection<H: Handler>(
         }
     }
     while streams.join_next().await.is_some() {}
+    // RFC 9000 §10.2: CONNECTION_CLOSE ends the connection; quinn then drains for at least 3 PTO.
     connection.close(NO_ERROR, b"");
 }
 
@@ -486,8 +511,10 @@ enum Failure {
 }
 
 fn classify(error: &ReadError) -> Failure {
+    // RFC 9250 §4.3.4: Treat unknown DoQ reset codes like any other stream reset.
     match error {
         // RFC 9250 §4.3.1: a peer RESET_STREAM abandons only that transaction.
+        // RFC 9000 §19.4: a peer RESET_STREAM surfaces as ReadError::Reset; only that stream ends.
         ReadError::Reset(_) => Failure::Stream,
         _ => Failure::Lost,
     }
@@ -509,8 +536,10 @@ async fn read_query(recv: &mut RecvStream, query: &mut Vec<u8>) -> Result<(), Fa
     }
     query.resize(size, 0);
     recv.read_exact(query).await.map_err(early)?;
+    // RFC 9000 §19.5: reading the stream to its end keeps quinn from sending STOP_SENDING.
     // RFC 9250 §4.2: the client indicates STREAM FIN after its Query; more data is a protocol error.
     // Reading to the end also keeps quinn from sending STOP_SENDING, which RFC 9250 §4.3.3 treats as a client error.
+    // RFC 9000 §3.2: reading to the final size moves the receive stream to Data Read.
     match recv.read(&mut [0]).await {
         Ok(None) => Ok(()),
         Ok(Some(_)) => Err(Failure::Protocol),
@@ -540,12 +569,14 @@ fn count(metrics: Option<&QuicMetrics>, code: VarInt) {
 
 fn abort(connection: &Connection, metrics: Option<&QuicMetrics>) {
     // RFC 9250 §4.3.3: a protocol error SHOULD close the connection with DOQ_PROTOCOL_ERROR.
+    // RFC 9000 §11.1: a connection-wide error is a CONNECTION_CLOSE with an error code.
     connection.close(PROTOCOL_ERROR, b"");
     count(metrics, PROTOCOL_ERROR);
 }
 
 fn fail(send: &mut SendStream, metrics: Option<&QuicMetrics>) {
     // RFC 9250 §4.3.2: DOQ_INTERNAL_ERROR abandons the transaction with RESET_STREAM.
+    // RFC 9000 §19.4: send.reset sends RESET_STREAM with the application error code.
     let _ = send.reset(INTERNAL_ERROR);
     count(metrics, INTERNAL_ERROR);
 }
@@ -578,7 +609,7 @@ async fn answer<H: Handler>(stream: &mut Stream<H>, buffers: &mut (Vec<u8>, Vec<
     }
     let (query, response) = buffers;
     response.clear();
-    // RFC 9250 §4.2: DoQ Messages follow DNS over TCP rules, with no UDP size limit.
+    // RFC 9250 §4.6: EDNS UDP message size is ignored; DoQ messages allow up to 65,535 octets.
     let action = crate::conn::handle(
         &stream.handler,
         stream.tlv.as_deref(),
@@ -595,9 +626,11 @@ async fn answer<H: Handler>(stream: &mut Stream<H>, buffers: &mut (Vec<u8>, Vec<
     response.extend_from_slice(&[0, 0]);
     response.rotate_right(2);
     response[..2].copy_from_slice(&length.to_be_bytes());
+    // RFC 9000 §2.4: write the Response, then finish the send stream to signal FIN.
     let written = timeout(stream.tcp.write, async {
         stream.send.write_all(response).await.ok()?;
         // RFC 9250 §4.2: the server indicates STREAM FIN after the Response.
+        // RFC 9000 §3.1: finish queues STREAM FIN, moving the send stream to Data Sent.
         stream.send.finish().ok()
     })
     .await;
@@ -615,7 +648,7 @@ async fn answer<H: Handler>(stream: &mut Stream<H>, buffers: &mut (Vec<u8>, Vec<
 mod tests {
     use super::*;
 
-    // RFC 9250 §4.2: a Query and Response of 65,535 octets must not allocate again on the next stream.
+    // RFC 9250 §4.6: A DoQ DNS Message is at most 65,535 octets.
     #[test]
     fn buffers_keep_the_pair_of_a_maximum_size_message() {
         let buffers = Buffers::new();

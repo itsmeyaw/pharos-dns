@@ -21,7 +21,7 @@ use crate::{
     tls::ClientConfig as TlsConfig,
 };
 
-// RFC 9250 §8.4: DOQ_REQUEST_CANCELLED tells the server a client abandoned its Query.
+// RFC 9250 §4.3.1: DOQ_REQUEST_CANCELLED tells the server a client abandoned its Query.
 const REQUEST_CANCELLED: VarInt = VarInt::from_u32(3);
 
 /// Why a DoQ exchange failed.
@@ -64,18 +64,25 @@ impl DoqClient {
         remote: SocketAddr,
         idle: Duration,
     ) -> io::Result<Self> {
-        // RFC 9250 §4.1.1: DoQ negotiates ALPN "doq"; RFC 9001 §4.2 requires TLS 1.3, which QUIC enforces.
+        // RFC 9250 §4.1: DoQ negotiates ALPN "doq"; RFC 9001 §4.2 requires TLS 1.3 for QUIC.
         let mut tls = TlsConfig::clone(tls);
+        // RFC 9001 §8.1: Offer only ALPN "doq"; quinn/rustls abort with 0x0178 if none is chosen.
         tls.alpn_protocols = vec![ALPN.to_vec()];
+        // RFC 9001 §4.1.3: quinn runs the TLS handshake over CRYPTO frames; Pharos gives config.
         let crypto = QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
+        // RFC 9000 §8.1.3: quinn's default token cache hands each NEW_TOKEN to one attempt only.
         let mut config = ClientConfig::new(Arc::new(crypto));
+        // RFC 9001 §9.3: Quinn pads client Initial datagrams to at least 1200 bytes.
         let mut transport = TransportConfig::default();
         // RFC 9250 §4.2: only the client opens streams; a server may not open any.
+        // RFC 9000 §19.11: A zero MAX_STREAMS credit stops the server from opening streams.
         transport.max_concurrent_bidi_streams(VarInt::from_u32(0));
         transport.max_concurrent_uni_streams(VarInt::from_u32(0));
         transport.datagram_receive_buffer_size(None);
+        // RFC 9250 §4.4: Configure an idle timeout for DoQ connections.
         transport.max_idle_timeout(IdleTimeout::try_from(idle).ok());
         // RFC 9250 §5.8: one Response, at most 65535 octets plus its length, may be buffered per stream.
+        // RFC 9000 §4.1: Cap the receive window of each stream to one Response.
         transport.stream_receive_window(VarInt::from_u32(STREAM_WINDOW));
         config.transport_config(Arc::new(transport));
         let any = if remote.is_ipv4() {
@@ -84,6 +91,7 @@ impl DoqClient {
             IpAddr::V6(Ipv6Addr::UNSPECIFIED)
         };
         let socket = bind(SocketAddr::new(source.unwrap_or(any), 0))?;
+        // RFC 9000 §9: The client never migrates; quinn drops packets from unknown addresses.
         let endpoint = Endpoint::new(
             EndpointConfig::default(),
             None,
@@ -100,7 +108,8 @@ impl DoqClient {
     /// Complete a handshake with the Upstream, verifying its certificate for `server_name`.
     /// The caller bounds the handshake with its own timeout.
     pub async fn connect(&self, server_name: &str) -> io::Result<DoqConnection> {
-        // RFC 9250 §4.1.2: the client authenticates the server by its certificate for `server_name` (RFC 6125 §6.4.1).
+        // RFC 9250 §5.1: Authenticate the DoQ server for server_name (RFC 9525 §§6.3–6.4).
+        // RFC 9001 §5.6: connect_with awaits the handshake and never calls into_0rtt: no 0-RTT.
         let connection = self
             .endpoint
             .connect_with(self.config.clone(), self.remote, server_name)
@@ -116,11 +125,12 @@ impl DoqClient {
 
     /// Close every connection and the socket.
     pub fn close(&self) {
-        // RFC 9250 §5.3: DOQ_NO_ERROR closes a connection that did nothing wrong.
+        // RFC 9250 §4.3: DOQ_NO_ERROR closes a connection that did nothing wrong.
         self.endpoint.close(NO_ERROR, b"");
     }
 }
 
+// RFC 9250 §5.5.1: Reuse one QUIC connection for multiple DNS transactions.
 /// One QUIC connection that carries many Queries, each on its own stream.
 pub struct DoqConnection {
     connection: Connection,
@@ -142,17 +152,21 @@ impl DoqConnection {
 
     /// Close the connection without error.
     pub fn close(&self) {
-        // RFC 9250 §5.3: DOQ_NO_ERROR closes a connection that did nothing wrong.
+        // RFC 9250 §4.3: DOQ_NO_ERROR signals closing a connection without an error.
+        // RFC 9250 §4.4: Close a discarded DoQ connection with DOQ_NO_ERROR.
         self.connection.close(NO_ERROR, b"");
     }
 
+    // RFC 9250 §5.5.1: Send Queries concurrently on separate QUIC streams.
     /// Send `wire[..query_len]` on a new stream and read the Response back into `wire`.
     ///
     /// The Query ID must be zero; the Response ID is zero too (RFC 9250 §4.2.1).
     /// Dropping the returned future abandons the stream with `DOQ_REQUEST_CANCELLED`.
     pub async fn exchange(&self, wire: &mut [u8], query_len: usize) -> Result<usize, DoqError> {
+        // RFC 9250 §4.2: Each Query uses a new client-initiated bidirectional stream.
         let (send, recv) = self
             .connection
+            // RFC 9000 §2.1: open_bi takes the next client bidi stream ID; quinn never reuses it.
             .open_bi()
             .await
             .map_err(|error| DoqError::Open(connection_error(error)))?;
@@ -249,7 +263,7 @@ struct Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         if !self.done {
-            // RFC 9250 §4.3.2: DOQ_REQUEST_CANCELLED abandons a transaction in both directions.
+            // RFC 9250 §4.3.1: DOQ_REQUEST_CANCELLED abandons a transaction in both directions.
             let _ = self.send.reset(REQUEST_CANCELLED);
             let _ = self.recv.stop(REQUEST_CANCELLED);
         }

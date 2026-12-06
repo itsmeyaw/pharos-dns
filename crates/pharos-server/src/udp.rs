@@ -156,16 +156,19 @@ async fn serve_slot<H: Handler>(
         let body = response.data.as_mut().unwrap();
         body.clear();
         let action = if tlv.is_empty() {
+            // RFC 2136 §2.1: Accept UPDATE requests over UDP when they fit the datagram.
             H::handle_shared(&handler, &query, client, Protocol::Udp, body).await
         } else {
             H::handle_proxied(&handler, &query, client, Protocol::Udp, &tlv, body).await
         };
         // RFC 2136 §3.8: Send the UDP response to the requestor's source port.
         if action == Action::Respond {
+            // RFC 2181 §4.2: Preserve the Query's source port for the queued UDP reply.
             if let Some(stack) = response.stack {
                 stack.push(response.data.take().unwrap(), peer);
             } else {
                 // RFC 2181 §4.2: Send each UDP reply to the Query's source port.
+                // RFC 7766 §5: Send DNS responses over UDP when queries arrive over UDP.
                 #[cfg(target_os = "linux")]
                 let result = socket
                     .async_io(tokio::io::Interest::WRITABLE, || {
@@ -197,6 +200,7 @@ async fn serve_slot<H: Handler>(
     }
 }
 
+// RFC 7766 §7: Process UDP Queries concurrently and send each Response as soon as it is ready.
 // Rust Future::poll: ready Queries reuse the coroutine; waiting Queries transfer it to a task.
 pub(crate) async fn dispatch<H: Handler>(
     slot: &mut Option<Slot>,
@@ -266,6 +270,7 @@ async fn receive_probe<H: Handler>(
     stack: Option<&Arc<crate::shed::ShedStack>>,
     scratch: &mut Option<Vec<u8>>,
 ) -> io::Result<()> {
+    // RFC 5625 §4.4.3: Receive up to 65,535 octets, exceeding the 4,096-octet requirement.
     let buffer = scratch.get_or_insert_with(|| vec![0; 65535]);
     let (length, peer) = socket.recv_from(buffer).await?;
     if let Some(cancelled) = handler.parallel_query(&buffer[..length], crate::canonical_peer(peer))
@@ -408,6 +413,7 @@ pub(crate) fn spawn_parallel<H: Handler>(
                 }) => Some(result),
             }
         };
+        // RFC 2181 §4.2: Send parallel UDP replies to the Query's source port.
         match action {
             Some(Ok(Action::Respond)) => {
                 if let Some(stack) = &response.stack {
@@ -428,6 +434,7 @@ pub(crate) fn spawn_parallel<H: Handler>(
     });
 }
 
+// RFC 1995 §2: Use the normal UDP socket path, which leaves datagram checksums to the system.
 pub(crate) fn bind(address: SocketAddr) -> io::Result<StdUdpSocket> {
     let socket = Socket::new(
         Domain::for_address(address),
@@ -488,6 +495,7 @@ fn spawn_shed<H: Handler>(
         let stack = crate::shed::ShedStack::for_socket(metrics);
         let mut writer = AbortOnDrop(tokio::spawn(Arc::clone(&stack).writer(Arc::clone(&socket))));
         // RFC 3226 §3: DNSSEC-aware entities handle fragmented IPv4 and IPv6 UDP packets.
+        // RFC 5625 §4.4.3: Receive UDP packets with payloads of at least 4,096 octets.
         let mut query = vec![0; 65535];
         let mut slot = None;
         let mut pending = JoinSet::new();
@@ -597,8 +605,10 @@ fn spawn_plain<H: Handler>(
     handler: Arc<H>,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<io::Result<()>> {
+    // RFC 1035 §6.1.1: Run UDP requests independently so TCP work cannot block the UDP service.
     tokio::spawn(async move {
         let socket = Arc::new(socket);
+        // RFC 5625 §4.4.3: Receive UDP packets with payloads of at least 4,096 octets.
         let mut query = vec![0; 65535];
         let mut slot = None;
         let mut pending = JoinSet::new();

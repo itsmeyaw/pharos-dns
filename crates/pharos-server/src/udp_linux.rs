@@ -37,6 +37,7 @@ fn receive(
         .map_err(io::Error::from)?;
         let mut count = 0;
         for message in messages {
+            // RFC 4007 §8: Keep the sockaddr_in6 scope ID of the arrival interface with the peer.
             let address = message.address.and_then(|address| {
                 address
                     .as_sockaddr_in()

@@ -69,7 +69,9 @@ fn add(
 }
 
 fn query(name: &str, qtype: Type) -> Vec<u8> {
+    // RFC 1035 §4.1.1: Construct a standard DNS query header with one question.
     let mut wire = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    // RFC 1035 §4.1.2: Encode QNAME, QTYPE, and QCLASS in the question section.
     wire.extend_from_slice(name.parse::<Name>().unwrap().as_wire());
     wire.extend_from_slice(&qtype.0.to_be_bytes());
     wire.extend_from_slice(&1_u16.to_be_bytes());

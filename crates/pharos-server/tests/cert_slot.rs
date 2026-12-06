@@ -89,6 +89,7 @@ async fn handshake_fails_until_a_certificate_is_loaded() {
 }
 
 // RFC 8555 §7.1.3: a renewed certificate replaces the old one for new connections on the same Listener.
+// RFC 5246 §7.4.2; RFC 9846 §4.5.1: A certificate-authenticated handshake presents the chain.
 #[tokio::test]
 async fn renewed_certificate_is_served_without_restarting_the_listener() {
     let slot = CertSlot::new(&["localhost".to_owned()]);
@@ -193,6 +194,7 @@ async fn quic_handshake(address: SocketAddr, alpn: &[u8]) -> Option<CertificateD
 }
 
 // RFC 9250 §4.1.1, RFC 9114 §3.1: one slot feeds DoT (TCP), DoQ and HTTP/3 (QUIC) configs, so a renewal reaches all of them.
+// RFC 7858 §3.2; RFC 9250 §4.1; RFC 9114 §3.2: handshakes for DoT, DoQ ("doq"), HTTP/3 ("h3").
 #[tokio::test]
 async fn renewed_certificate_is_served_over_tls_and_quic() {
     let slot = CertSlot::new(&["localhost".to_owned()]);

@@ -155,6 +155,7 @@ async fn plaintext_client_is_disconnected_without_a_response() {
 }
 
 // RFC 7766 §6.2.4: the query limit and timeouts of TCP apply to DNS over TLS as well.
+// RFC 7858 §3.4: A DNS-over-TLS server may close a connection under local resource policy.
 #[tokio::test]
 async fn max_queries_closes_the_tls_connection() {
     let mut handler = Echo::new("server");
@@ -206,6 +207,7 @@ async fn reload_serves_a_renewed_certificate_on_the_same_listener() {
     registry.shutdown().await.unwrap();
 }
 
+// RFC 7858 §3.4: DNS servers should use TLS close_notify when closing a DNS-over-TLS connection.
 #[tokio::test]
 async fn shutdown_sends_close_notify() {
     let (registry, address) = listening(Echo::new("server")).await;

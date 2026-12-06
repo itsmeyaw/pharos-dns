@@ -218,6 +218,7 @@ impl<H: Handler> AsyncUdpSocket for Socket<H> {
         Arc::clone(&self.inner).create_io_poller()
     }
 
+    // RFC 9000 §13.4: pass the Transmit through with its ECN codepoint intact.
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
         if self.used.load(Ordering::Relaxed) {
             let ttl = self.route_ttl();
@@ -237,6 +238,7 @@ impl<H: Handler> AsyncUdpSocket for Socket<H> {
         self.inner.try_send(transmit)
     }
 
+    // RFC 9000 §12.2: each datagram stays whole, so coalesced QUIC packets reach quinn intact.
     fn poll_recv(
         &self,
         cx: &mut Context<'_>,
@@ -285,6 +287,7 @@ impl<H: Handler> AsyncUdpSocket for Socket<H> {
         self.inner.max_receive_segments()
     }
 
+    // RFC 9000 §14: report the inner socket's may_fragment so quinn knows DF is set.
     fn may_fragment(&self) -> bool {
         self.inner.may_fragment()
     }

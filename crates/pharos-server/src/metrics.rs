@@ -1720,6 +1720,7 @@ fn record(
         usize::from(rcode) < RESPONSE_CODES,
         "DNS RCODE must fit in 12 bits"
     );
+    // RFC 1035 §3.2.3: Every RR type is a valid QTYPE; unlisted metric types use the other bucket.
     let typ = TYPES
         .iter()
         .position(|(code, _)| *code == qtype)
@@ -1727,6 +1728,7 @@ fn record(
     let proto = usize::from(tcp);
     block.requests[(usize::from(ipv6) * 2 + proto) * (TYPES.len() + 1) + typ]
         .fetch_add(1, Ordering::Relaxed);
+    // RFC 6891 §6.1.4, RFC 3225 §3: The DO bit shows a resolver accepts DNSSEC RRs.
     if dnssec_ok {
         block.do_requests.fetch_add(1, Ordering::Relaxed);
     }
@@ -1884,6 +1886,7 @@ fn encode_histogram(
     writeln!(out, "}} {}", float(count as f64)).unwrap();
 }
 
+// RFC 1035 §4.1.1: RCODE 0 is NOERROR and RCODE 3 is NXDOMAIN.
 fn rcode(code: u16) -> String {
     match code {
         0 => "NOERROR",
@@ -1907,6 +1910,7 @@ fn rcode(code: u16) -> String {
         20 => "BADNAME",
         21 => "BADALG",
         22 => "BADTRUNC",
+        // RFC 7873 §8: RCODE 23 is BADCOOKIE.
         23 => "BADCOOKIE",
         _ => return format!("RCODE{code}"),
     }

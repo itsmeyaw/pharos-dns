@@ -149,6 +149,7 @@ fn write_line(
             let _ = writeln!(line, "{message}");
         }
         LogFormat::Json => {
+            // RFC 8259 §4: Each JSON log line is one object with its members.
             let _ = line.write_str("{\"timestamp\":\"");
             write_timestamp(line, time);
             let _ = line.write_str("\",\"level\":");
@@ -162,6 +163,7 @@ fn write_line(
     }
 }
 
+// RFC 8259 §7: JSON strings escape quotation marks, reverse solidus, and control characters.
 fn json_string(out: &mut impl fmt::Write, value: &str) {
     let _ = out.write_char('"');
     for c in value.chars() {
@@ -212,7 +214,7 @@ fn write_timestamp(out: &mut impl fmt::Write, time: SystemTime) {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = mp + if mp < 10 { 3 } else { -9 };
     year += i64::from(month <= 2);
-    // RFC 3339 §5.6 requires four-digit years; saturate here instead of emitting an invalid timestamp.
+    // RFC 3339 §3: Generate a four-digit year; saturate out-of-range years.
     let (year, month, day, day_seconds) = if year > 9999 {
         (9999, 12, 31, 86_399)
     } else if year < 0 {
@@ -222,6 +224,7 @@ fn write_timestamp(out: &mut impl fmt::Write, time: SystemTime) {
     };
     // RFC 3339 §4.1: Emit timestamps in UTC to avoid local time-zone rules.
     // RFC 3339 §5.7: Emit ordinary UTC seconds and hours from 00 through 23.
+    // RFC 3339 §5.6: Generate timestamps with uppercase T and Z.
     let _ = write!(
         out,
         "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",

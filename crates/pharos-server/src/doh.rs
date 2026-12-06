@@ -21,8 +21,11 @@ use crate::metrics::{Registry, TransportStatus};
 
 /// RFC 8484 §4.1: the URI Template's path; CoreDNS v1.15.0 plugin/pkg/doh `Path`.
 pub const PATH: &str = "/dns-query";
+// RFC 8484 §5.4: Both DoH clients and servers support application/dns-message.
+// RFC 9110 §8.3.1: application/dns-message is a type/subtype pair of tokens.
 /// RFC 8484 §6: the media type of a DNS Message.
 pub const MEDIA_TYPE: &str = "application/dns-message";
+// RFC 9113 §3.1: Identify HTTP/2 over TLS with ALPN "h2".
 /// RFC 8484 §5.2: HTTP/2 is the recommended minimum, HTTP/1.1 stays available.
 pub const ALPN: &[&[u8]] = &[b"h2", b"http/1.1"];
 /// RFC 9114 §3.1: HTTP/3 is identified by the ALPN token "h3".
@@ -47,6 +50,7 @@ const MAXIMUM_TTL: u32 = 3600;
 
 // RFC 8484 §6: base64url without padding. Go's RawURLEncoding, which CoreDNS uses, tolerates
 // non-zero trailing bits.
+// RFC 4648 §5: Use the URL-safe Base64 alphabet for the DoH dns variable.
 const BASE64URL: GeneralPurpose = GeneralPurpose::new(
     &URL_SAFE,
     GeneralPurposeConfig::new()
@@ -66,14 +70,19 @@ pub enum Source<'a> {
 
 /// Select the DNS Message source of a request, or the status that rejects it.
 // CoreDNS v1.15.0 core/dnsserver/server_https.go ServeHTTP: path first (404), then the method and parameters (400).
+// RFC 9110 §17.4: Compare the target with a fixed path; base64-decode the dns value only.
 pub fn locate<'a>(method: &Method, uri: &'a Uri) -> Result<Source<'a>, StatusCode> {
+    // RFC 9110 §15.5.5: Return 404 when the DoH resource path is not served.
     if uri.path() != PATH {
+        // RFC 9110 §15.5.5: A path other than /dns-query has no representation and gets 404.
         return Err(StatusCode::NOT_FOUND);
     }
     if method == Method::POST {
+        // RFC 9110 §9.3.3: POST asks the resource to process the DNS Message in the request.
         // RFC 8484 §4.1: POST carries the Message as the body.
         return Ok(Source::Post);
     }
+    // RFC 9110 §15.5.1: A method DoH does not serve is a client error and gets 400.
     if method != Method::GET {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -85,6 +94,7 @@ pub fn locate<'a>(method: &Method, uri: &'a Uri) -> Result<Source<'a>, StatusCod
             continue;
         }
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        // RFC 9110 §15.5.1: Reject malformed DoH request parameters with 400.
         if key == "dns" && found.replace(value).is_some() {
             return Err(StatusCode::BAD_REQUEST);
         }
@@ -99,6 +109,7 @@ pub fn decode_get(value: &str, out: &mut Vec<u8>) -> Result<(), StatusCode> {
         return Err(StatusCode::BAD_REQUEST);
     }
     BASE64URL
+        // RFC 4648 §3.3: Reject non-alphabet characters in DoH base64url values.
         .decode_vec(value, out)
         .map_err(|_| StatusCode::BAD_REQUEST)
 }
@@ -120,7 +131,9 @@ impl Endpoint {
     pub fn new(authority: &str) -> Option<Self> {
         Some(Self {
             authority: authority.to_owned(),
+            // RFC 8484 §5: Build the absolute DoH request target with the required https scheme.
             absolute: format!("https://{authority}{PATH}").parse().ok()?,
+            // RFC 9112 §3.2.1: HTTP/1.1 sends only path and query as origin-form request-target.
             origin: Uri::from_static(PATH),
             host: HeaderValue::from_str(authority).ok()?,
         })
@@ -144,6 +157,7 @@ impl Endpoint {
         let uri = match *method {
             // RFC 8484 §4.1: POST carries the Message as the body.
             Method::POST => {
+                // RFC 8484 §6: POST carries the DNS wire payload directly, without encoding.
                 body.extend_from_slice(wire);
                 if absolute {
                     self.absolute.clone()
@@ -161,6 +175,7 @@ impl Endpoint {
                 body.extend_from_slice(b"?dns=");
                 let at = body.len();
                 body.resize(at + base64::encoded_len(wire.len(), false)?, 0);
+                // RFC 4648 §3.5: Encode canonical zero pad bits in DoH base64url values.
                 BASE64URL.encode_slice(wire, &mut body[at..]).ok()?;
                 let uri = Uri::try_from(body.as_slice()).ok();
                 body.clear();
@@ -168,11 +183,16 @@ impl Endpoint {
             }
             _ => return None,
         };
+        // RFC 9110 §10.1.3: A DoH upstream request carries no Referer field.
         let mut builder = Request::builder()
             .method(method)
+            // RFC 9113 §8.3.1: Build HTTP/2 requests with method, scheme, authority, path fields.
             .uri(uri)
+            // RFC 8484 §4.1: Advertise application/dns-message and label POST request bodies.
             .header(CONTENT_TYPE, HeaderValue::from_static(MEDIA_TYPE))
+            // RFC 8484 §4.1: Use Accept to indicate the response media type the client accepts.
             .header(ACCEPT, HeaderValue::from_static(MEDIA_TYPE));
+        // RFC 9113 §8.3.1: The HTTP/2 URI supplies :authority; Host is added only for HTTP/1.1.
         if !absolute {
             // RFC 9112 §3.2: HTTP/1.1 requests name the host in a Host field.
             builder = builder.header(HOST, self.host.clone());
@@ -183,6 +203,7 @@ impl Endpoint {
 
 /// Whether a DNS Message is a Query the Listener should answer.
 // miekg/dns v1.1.73 acceptfunc.go defaultMsgAcceptFunc, then the parse CoreDNS dnsutil.UnpackRequest performs.
+// RFC 8484 §4.2: Parse application/dns-message requests as DNS wire messages.
 #[must_use]
 pub fn accept(wire: &[u8]) -> bool {
     let Some(header) = wire.get(..12) else {
@@ -198,6 +219,7 @@ pub fn accept(wire: &[u8]) -> bool {
         && count(6) <= 1
         && count(8) <= 1
         && count(10) <= 2
+        // RFC 8484 §6: Parse each payload as one DNS wire message, with no TCP length prefix.
         && Message::parse(wire).is_ok()
 }
 

@@ -227,7 +227,7 @@ async fn tls_serves_http2_when_enabled_and_http1_otherwise() {
         )
         .await
         .unwrap();
-        // RFC 7301 §3.1: the server picks from the client's offer, in its own order.
+        // RFC 7301 §3.2: The server SHOULD select its most-preferred protocol the client offered.
         assert_eq!(reply.alpn.as_deref(), Some(alpn));
         assert_eq!(reply.status, StatusCode::OK);
         assert_eq!(reply.body, "metric 1\n");
@@ -302,6 +302,7 @@ async fn client_certificate_policy_is_enforced() {
     .await
     .unwrap();
     let address = listener.local_addr();
+    // RFC 9846 §4.5.1.3: A server may abort when a client sends an empty Certificate message.
     // RFC 8446 §4.4.2: a server that requires a certificate aborts without one.
     assert!(
         https(address, trusting(&[b"http/1.1"]), "/metrics")

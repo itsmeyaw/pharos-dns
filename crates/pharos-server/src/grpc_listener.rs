@@ -76,6 +76,7 @@ impl Body for Reply {
         _: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Infallible>>> {
         let reply = &mut *self;
+        // RFC 9113 §8.1: A gRPC response sends its message as DATA, then trailer HEADERS.
         // PROTOCOL-HTTP2: a Response is its message, if any, then the trailers carrying grpc-status.
         Poll::Ready(
             reply
@@ -132,6 +133,7 @@ async fn serve<H: Handler>(accepted: Accepted<H>) {
         return;
     };
     // RFC 7301 §3.2: gRPC needs HTTP/2; grpc-go v1.84 refuses a handshake that did not select "h2".
+    // RFC 9113 §3.2: Reject TLS connections that did not negotiate ALPN "h2".
     if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
         return;
     }
@@ -148,10 +150,13 @@ async fn serve<H: Handler>(accepted: Accepted<H>) {
         let connection = Arc::clone(&connection);
         async move { Ok::<_, Infallible>(respond(&connection, request).await) }
     });
+    // RFC 9110 §6.6.1: Hyper adds a Date field to every HTTP/2 response.
     let mut builder = http2::Builder::new(TokioExecutor::new());
     // RFC 9113 §6.5.2: SETTINGS_MAX_CONCURRENT_STREAMS bounds the peer's open streams; none means unbounded.
     builder.max_concurrent_streams((options.max_streams != 0).then_some(options.max_streams));
+    // RFC 9113 §6.5.2: Bound the HTTP/2 header-list size accepted by this Listener.
     builder.max_header_list_size(MAX_HEADER_LIST);
+    // RFC 9113 §6.9: hyper's h2 keeps default flow-control windows, rejects bad WINDOW_UPDATE.
     let connection = builder.serve_connection(TokioIo::new(stream), service);
     tokio::pin!(connection);
     drive(
@@ -208,6 +213,7 @@ fn check_headers(parts: &Parts) -> Result<Option<Duration>, (StatusCode, Status)
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
+    // RFC 9110 §15.5.16: Return 415 for unsupported request media types.
     if !grpc::is_content_type(content_type) {
         return Err((
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -361,6 +367,7 @@ async fn read_message(mut body: Incoming, out: &mut Vec<u8>) -> Result<(), Statu
     }
 }
 
+// RFC 9113 §8.1: Trailers carry no pseudo-header fields.
 fn ok_trailers() -> HeaderMap {
     // Built once: a Response clones the map instead of rebuilding it.
     static TRAILERS: OnceLock<HeaderMap> = OnceLock::new();

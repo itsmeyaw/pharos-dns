@@ -309,7 +309,7 @@ async fn alpn_does_not_change_the_shared_listener_policy() {
     assert_eq!(plain.conflict(&plain.with_alpn(&[b"h2"])), None);
 }
 
-// RFC 9114 §3.1: the QUIC ALPN changes with the Transport, the identity and shared-Listener policy do not.
+// RFC 9114 §3.2: HTTP/3 over QUIC uses the ALPN token "h3".
 #[tokio::test]
 async fn quic_alpn_does_not_change_the_shared_listener_policy() {
     let plain = ServerTls::load(&options(ClientAuth::NoCert)).unwrap();

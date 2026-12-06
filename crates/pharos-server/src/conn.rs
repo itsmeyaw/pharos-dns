@@ -176,6 +176,7 @@ where
             if *shutdown.borrow() {
                 break Ok(());
             }
+            // RFC 9112 §9.4: A server limits open connections because each consumes resources.
             let limit = max_connections(&handler);
             // CoreDNS v1.15.0 server_https.go and server_grpc.go Serve: netutil.LimitListener takes a
             // slot before Accept, so connections over the limit wait in the kernel backlog.
@@ -248,6 +249,7 @@ pub(crate) async fn handshake<H: Handler>(
     stopped: &mut watch::Receiver<bool>,
 ) -> Option<Secured> {
     crate::tcp::disable_nagle(&stream);
+    // RFC 9113 §10.2: HTTP Listeners require TLS, so there is no cleartext HTTP/2.
     let Some(tls) = handler.tls() else {
         crate::logging::log("ERROR", "server", "HTTP Listener has no TLS identity");
         return None;
@@ -268,9 +270,11 @@ pub(crate) async fn handshake<H: Handler>(
         None => (Prefixed::new(stream), peer, None),
     };
     // CoreDNS v1.15.0 server_https.go: net/http's ReadTimeout bounds the handshake as well.
+    // RFC 9112 §9.7: Complete TLS handshake before HTTP application data is exchanged.
     let stream = tokio::select! {
         biased;
         _ = stopped.changed() => return None,
+        // RFC 9112 §9.7: HTTP data travels as TLS application data after the handshake.
         result = timeout(limits.read, tls.acceptor().accept(stream)) => result.ok()?.ok()?,
     };
     Some(Secured { stream, peer, tlv })
@@ -284,6 +288,7 @@ pub(crate) async fn handle<H: Handler>(
     peer: SocketAddr,
     response: &mut Vec<u8>,
 ) -> Action {
+    // RFC 8484 §6: Handle DoH requests with TCP response semantics, not EDNS UDP payload size.
     match tlv {
         Some(tlv) => H::handle_proxied(handler, query, peer, Protocol::Tcp, tlv, response).await,
         None => H::handle_shared(handler, query, peer, Protocol::Tcp, response).await,
@@ -291,7 +296,7 @@ pub(crate) async fn handle<H: Handler>(
 }
 
 /// Run a connection until it ends, goes idle for `limits.idle` or the Listener stops.
-// RFC 9112 §9.8, RFC 9113 §6.8: graceful shutdown lets in-flight requests finish before the close.
+// RFC 9113 §8.7: GOAWAY from graceful shutdown covers every stream already passed to the app.
 pub(crate) async fn drive<C: Future<Output = hyper::Result<()>>>(
     mut connection: Pin<&mut C>,
     graceful: impl Fn(Pin<&mut C>),
@@ -302,9 +307,11 @@ pub(crate) async fn drive<C: Future<Output = hyper::Result<()>>>(
     let mut closing: Option<Instant> = None;
     loop {
         let wake = closing.unwrap_or_else(|| activity.idle_deadline(limits.idle));
+        // RFC 9113 §5.2.2: Poll the connection every pass so WINDOW_UPDATE is read at once.
         tokio::select! {
             _ = connection.as_mut() => return,
             _ = stopped.changed(), if closing.is_none() => {
+                // RFC 9113 §9.1: Graceful shutdown sends GOAWAY before the TCP connection closes.
                 graceful(connection.as_mut());
                 closing = Some(Instant::now() + limits.write);
             }
@@ -315,6 +322,7 @@ pub(crate) async fn drive<C: Future<Output = hyper::Result<()>>>(
                 }
                 // A request that started after `wake` was computed keeps the connection open.
                 if activity.idle_deadline(limits.idle) <= Instant::now() {
+                    // RFC 9112 §9.5: Start graceful shutdown when the idle timeout expires.
                     graceful(connection.as_mut());
                     closing = Some(Instant::now() + limits.write);
                 }

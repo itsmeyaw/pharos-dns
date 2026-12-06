@@ -29,11 +29,13 @@ pub fn admit_with_update<'a>(
     if wire[2] & 0x80 != 0 {
         return Admission::Drop;
     }
+    // RFC 8490 §5.4.1: Ignore the Z bits in received DSO messages.
     let flags = u16::from_be_bytes([wire[2], wire[3]]);
     // RFC 6895 §2.1: Do not reject the reserved DNS header Z bit.
     let opcode = Opcode(((flags >> 11) & 15) as u8);
     let count = |i| u16::from_be_bytes([wire[i], wire[i + 1]]);
     // RFC 8490 §§5.4.1, 5.4.3: DSO unidirectional Messages have ID zero and no Response.
+    // RFC 8490 §9.4: Reject DSO messages at admission instead of forwarding them.
     if opcode == Opcode::STATEFUL {
         if is_dso_unidirectional(wire) {
             return Admission::Drop;
@@ -43,7 +45,7 @@ pub fn admit_with_update<'a>(
             header_error(wire, response, Rcode::FORMERR);
             return Admission::Respond;
         }
-        // RFC 8490 §5.4.1: DSO-not-supported Responses use NOTIMP.
+        // RFC 8490 §5.5.3: Return an error code for an unsuccessful DSO request.
         header_error(wire, response, Rcode::NOTIMP);
         return Admission::Respond;
     }
@@ -58,6 +60,7 @@ pub fn admit_with_update<'a>(
     }
     let update_query = if opcode == Opcode::UPDATE {
         // RFC 2136 §2.3: The UPDATE Zone Section contains exactly one record.
+        // RFC 6895 §2: UPDATE uses QDCOUNT as ZOCOUNT, the count of Zone Section records.
         if count(4) != 1 {
             header_error(wire, response, Rcode::FORMERR);
             return Admission::Respond;
@@ -86,6 +89,7 @@ pub fn admit_with_update<'a>(
         return Admission::Respond;
     }
     // RFC 6891 §6.1.1: Message parsing rejects duplicate OPT records.
+    // RFC 5625 §6.3: Reply with FORMERR to malformed DNS bodies instead of dropping them.
     let Some(query) = update_query.or_else(|| Message::parse(wire).ok()) else {
         header_error(wire, response, Rcode::FORMERR);
         return Admission::Respond;
@@ -107,6 +111,7 @@ pub fn admit_with_update<'a>(
     // RFC 1996 §3.9: hide ignored Authority and Additional records from handlers.
     let query = query.ignore_notify_sections();
     // RFC 1035 §4.1.1: RCODE 5 refuses an operation for policy reasons.
+    // RFC 5625 §4.3: Allow non-IN QCLASS queries when forwarding is enabled.
     if !allow_non_in
         && query
             .questions()
@@ -127,7 +132,8 @@ pub fn admit_with_update<'a>(
     Admission::Query(query)
 }
 
-// RFC 8490 §5.4.1; shortcut: skip Primary-TLV parsing for ID-zero DSO until support lands.
+// RFC 8490 §5.4.3: Do not send a response to ID-zero DSO requests.
+// shortcut: skip Primary-TLV parsing for ID-zero DSO until support lands.
 pub(crate) fn is_dso_unidirectional(wire: &[u8]) -> bool {
     if wire.len() < 12 {
         return false;
@@ -156,6 +162,7 @@ fn header_error(wire: &[u8], response: &mut Vec<u8>, rcode: Rcode) {
         None
     };
     // RFC 1035 §4.1.1: construct a Response with the Query ID and selected RCODE.
+    // RFC 8490 §5.4.1: DSO error responses set QR=1 and copy the request's nonzero MESSAGE ID.
     let Some(mut builder) = MessageBuilder::new(
         response,
         usize::from(u16::MAX),
@@ -266,6 +273,7 @@ fn raw_opt(wire: &[u8], pointer_budget: &mut usize) -> Option<u16> {
 }
 
 // RFC 5936 §2.2: AXFR errors end with one Response carrying the applicable RCODE.
+// RFC 5936 §2.2.1: Copy the AXFR ID, opcode, and error RCODE into error Responses.
 pub fn write_error(query: Message<'_>, response: &mut Vec<u8>, rcode: Rcode) {
     // RFC 1035 §4.1.1: QR marks a response; the opcode and RD are copied from the query.
     let flags = 0x8000
@@ -278,6 +286,7 @@ pub fn write_error(query: Message<'_>, response: &mut Vec<u8>, rcode: Rcode) {
         }
         | (rcode.0 & 15);
     // RFC 1035 §4.1.1: Copy the Query ID into the Response.
+    // RFC 5936 §2.2.4: Leave the Authority section empty in AXFR error responses.
     let mut builder = MessageBuilder::new(response, usize::from(u16::MAX), query.id(), flags)
         .expect("valid maximum");
     // RFC 5936 §2.2.2: Copy the AXFR Query's Question into an error Response.

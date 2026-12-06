@@ -97,6 +97,7 @@ impl Body for Reply {
         self.0.is_none()
     }
 
+    // RFC 9110 §8.6: An exact size hint lets hyper send Content-Length for a known size.
     fn size_hint(&self) -> SizeHint {
         SizeHint::with_exact(self.0.as_ref().map_or(0, |chunk| chunk.remaining() as u64))
     }
@@ -143,6 +144,7 @@ async fn serve<H: Handler>(accepted: Accepted<H>) {
         return;
     };
     // RFC 7301 §3.2: the protocol the handshake selected decides the HTTP version.
+    // RFC 9113 §3.2: HTTP/2 over TLS uses the ALPN identifier "h2".
     let http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
     let activity = Arc::new(Activity::new());
     let connection = Arc::new(Connection {
@@ -159,14 +161,19 @@ async fn serve<H: Handler>(accepted: Accepted<H>) {
         async move { Ok::<_, Infallible>(respond(&connection, request).await) }
     });
     let io = TokioIo::new(stream);
+    // RFC 8484 §5.2: Serve DoH over HTTP/2 when ALPN selects it.
     if http2 {
+        // RFC 9110 §6.6.1: Hyper adds a Date field to every HTTP/2 response.
         let mut builder = http2::Builder::new(TokioExecutor::new());
-        // RFC 9113 §6.5.2: SETTINGS_MAX_CONCURRENT_STREAMS bounds the peer's open streams.
+        // RFC 9113 §5.1.2: SETTINGS_MAX_CONCURRENT_STREAMS limits peer-created streams.
+        // RFC 9113 §5.1.2: h2 refuses a stream beyond advertised MAX_CONCURRENT_STREAMS.
         if options.max_streams != 0 {
             builder.max_concurrent_streams(options.max_streams);
         }
         // RFC 9113 §6.5.2: a GET target of up to the 64 KiB URI limit must fit in the header list.
+        // RFC 9110 §17.5: Bound the field section so an oversized target or headers are refused.
         builder.max_header_list_size(doh::MAX_HEADER_LIST);
+        // RFC 9113 §6.10: hyper's h2 joins CONTINUATION frames; a stray one is PROTOCOL_ERROR.
         let connection = builder.serve_connection(io, service);
         tokio::pin!(connection);
         drive(
@@ -178,11 +185,14 @@ async fn serve<H: Handler>(accepted: Accepted<H>) {
         )
         .await;
     } else {
+        // RFC 9110 §6.6.1: Hyper adds a Date field to every HTTP/1 response.
         let mut builder = http1::Builder::new();
         // RFC 9112 §2.2: a request line and headers that never complete must not hold the connection.
         builder
             .timer(TokioTimer::new())
+            // RFC 9110 §17.5: a slow or stalled header section is cut off by the read timeout.
             .header_read_timeout(limits.read);
+        // RFC 9112 §2.2: Hyper parses HTTP/1.1 messages as wire octets.
         let connection = builder.serve_connection(io, service);
         tokio::pin!(connection);
         drive(
@@ -196,11 +206,13 @@ async fn serve<H: Handler>(accepted: Accepted<H>) {
     }
 }
 
+// RFC 9110 §5.3: hyper (HTTP/1, HTTP/2) hands a request over only after its whole header section.
 async fn respond<H: Handler>(
     connection: &Connection<H>,
     request: Request<Incoming>,
 ) -> Response<Reply> {
     let _active = InFlight::new(&connection.activity);
+    // RFC 8484 §4.2: Map each DNS request to one HTTP exchange.
     let (parts, body) = request.into_parts();
     let mut query = connection.pool.take();
     let result = answer(connection, &parts, body, &mut query).await;
@@ -211,25 +223,30 @@ async fn respond<H: Handler>(
     head.map(|()| Reply(Some(chunk)))
 }
 
+// RFC 9114 §4.5: HTTP/3 has no Upgrade, so a Response never uses 101 and Upgrade is ignored.
 /// The status, header fields and body of the HTTP response to a DoH request, shared by every HTTP Transport.
 pub(crate) fn reply(result: Result<Pooled, StatusCode>) -> (Response<()>, Chunk) {
     let status = result
         .as_ref()
+        // RFC 9110 §15.3: A DoH request answered with a DNS Message succeeds with 200.
         .map_or_else(|status| *status, |_| StatusCode::OK);
+    // RFC 9114 §10.6: the HTTP/3 response body is sent without a content-coding.
     let mut response = Response::new(());
     *response.status_mut() = status;
     let headers = response.headers_mut();
     let chunk = match result {
         Ok(message) => {
-            // RFC 8484 §4.2.2: a DNS Response is application/dns-message with an explicit freshness lifetime.
+            // RFC 8484 §5.1: Give DoH responses an explicit freshness lifetime from DNS TTLs.
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_secs() as i64);
+            // RFC 8484 §5.4: Return the application/dns-message media type.
             headers.insert(CONTENT_TYPE, HeaderValue::from_static(doh::MEDIA_TYPE));
             headers.insert(
                 CACHE_CONTROL,
                 doh::cache_control(doh::max_age(&message, now)),
             );
+            // RFC 9113 §10.6: the DoH body carries the DNS Message without a content coding.
             Chunk::Message(message)
         }
         Err(status) => {
@@ -250,16 +267,19 @@ pub(crate) fn reply(result: Result<Pooled, StatusCode>) -> (Response<()>, Chunk)
     (response, chunk)
 }
 
+// RFC 9110 §8.7: A request Content-Location is never read.
 async fn answer<H: Handler>(
     connection: &Connection<H>,
     parts: &Parts,
     body: Incoming,
     query: &mut Pooled,
 ) -> Result<Pooled, StatusCode> {
+    // RFC 8484 §8.2: Ignore HTTP request headers when parsing DoH requests.
     match doh::locate(&parts.method, &parts.uri)? {
         Source::Get(value) => doh::decode_get(value, query)?,
         Source::Post => read_body(body, query, connection.read).await?,
     }
+    // RFC 8484 §4.2: Map each DNS request-response pair to one HTTP exchange.
     dispatch(
         &connection.handler,
         (connection.peer, connection.tlv.as_deref()),
@@ -277,6 +297,7 @@ pub(crate) async fn dispatch<H: Handler>(
     query: &[u8],
 ) -> Result<Pooled, StatusCode> {
     // CoreDNS v1.15.0 server_https.go ServeHTTP: an unparsable or rejected Message is a 400.
+    // RFC 8484 §4.2: Process DNS messages carried as application/dns-message requests.
     if !doh::accept(query) {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -284,10 +305,12 @@ pub(crate) async fn dispatch<H: Handler>(
     // RFC 8484 §4.2.1: every DNS Response, including SERVFAIL, travels in a 2xx response; no Response is a 500.
     match crate::conn::handle(handler, tlv, query, peer, &mut response).await {
         Action::Respond => Ok(response),
+        // RFC 9110 §15.6.1: A Query left unanswered by the Plugin Chain is a 500.
         Action::Drop | Action::Stream(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
 
+// RFC 9110 §2.3: Bound the buffered request content; a DNS Message is at most 64 KiB.
 /// Append a POST body to `out`, failing when it exceeds the Message limit or arrives too slowly.
 async fn read_body(
     mut body: Incoming,
@@ -295,10 +318,12 @@ async fn read_body(
     limit: Duration,
 ) -> Result<(), StatusCode> {
     let read = async {
+        // RFC 9110 §6.1: A request body cut short by the peer fails the read and answers 400.
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
             if let Some(data) = frame.data_ref() {
                 // CoreDNS v1.15.0 plugin/pkg/doh requestToMsgPost: http.MaxBytesReader(65536).
+                // RFC 9110 §10.1.1: An oversized body gets a 400 before it is read in full.
                 if out.len() + data.len() > doh::MAX_QUERY_LEN {
                     return Err(StatusCode::BAD_REQUEST);
                 }

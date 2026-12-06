@@ -771,6 +771,7 @@ impl<'q, 'a> Context<'q, 'a> {
             .self_lookup
             .as_ref()
             .ok_or(Error::SelfLookupUnavailable)?;
+        // RFC 6672 §2.2: Cap nested lookups at ten levels to bound DNAME and CNAME chain work.
         if state.depth >= 10 {
             return Err(Error::SelfLookupDepth);
         }
@@ -820,6 +821,7 @@ pub struct ListenerKey {
 }
 
 fn canonical_peer(mut peer: SocketAddr) -> SocketAddr {
+    // RFC 4291 §2.5.5.2: IPv4-mapped IPv6 peers are canonicalized to the embedded IPv4 address.
     let ip = peer.ip().to_canonical();
     if ip != peer.ip() {
         peer.set_ip(ip);
@@ -967,7 +969,7 @@ impl Listener {
         let mut ipv4_only = false;
         // Port 0 picks a free TCP port; the same UDP port may be taken, so retry.
         let mut attempts = if address.port() == 0 { 16 } else { 1 };
-        // RFC 1035 §§4.2.1–4.2.2 and RFC 7766 §5: DNS servers support UDP and TCP.
+        // RFC 1035 §§4.2.1–4.2.2 and RFC 7766 §1: DNS servers support UDP and TCP.
         // RFC 5625 §4.4.1: Accept DNS Queries over TCP as well as UDP.
         let (tcp, address, sockets) = loop {
             let tcp = if wildcard && !ipv4_only {
@@ -1029,6 +1031,8 @@ impl Listener {
         })
     }
 
+    // RFC 8310 §4: a privacy-enabling DNS server MUST implement DNS over TLS (RFC 7858).
+    // RFC 7858 §3.1: Use a TLS-only TCP Listener for DNS over TLS.
     /// Bind a TCP Listener that serves DNS over TLS (RFC 7858); it has no UDP sockets.
     pub async fn bind_tls<H: Handler>(address: SocketAddr, handler: H) -> io::Result<Self> {
         let tcp = bind_tcp(address).await?;
@@ -1046,6 +1050,7 @@ impl Listener {
         })
     }
 
+    // RFC 8484 §4: Serve DNS Queries and Responses through the HTTP exchange.
     /// Bind a TCP Listener that serves DNS over HTTPS (RFC 8484); it has no UDP sockets.
     pub async fn bind_https<H: Handler>(address: SocketAddr, handler: H) -> io::Result<Self> {
         let tcp = bind_tcp(address).await?;
@@ -1080,11 +1085,13 @@ impl Listener {
         })
     }
 
+    // RFC 9250 §4.1: Bind a QUIC endpoint that negotiates the DoQ protocol.
     /// Bind a QUIC Listener that serves DNS over QUIC (RFC 9250); it has no TCP or plain UDP sockets.
     pub async fn bind_quic<H: Handler>(address: SocketAddr, handler: H) -> io::Result<Self> {
         Self::bind_quic_kind(quic::Kind::Doq, address, handler)
     }
 
+    // RFC 8484 §4 and RFC 9114 §3.2: Serve DNS HTTP exchanges over HTTP/3.
     /// Bind a QUIC Listener that serves DNS over HTTPS over HTTP/3 (RFC 8484, RFC 9114); it has no TCP or plain UDP sockets.
     pub async fn bind_https3<H: Handler>(address: SocketAddr, handler: H) -> io::Result<Self> {
         Self::bind_quic_kind(quic::Kind::Doh3, address, handler)

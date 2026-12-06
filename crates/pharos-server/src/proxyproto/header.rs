@@ -129,6 +129,7 @@ fn parse_v1(input: &[u8]) -> Result<Parse<'_>, Error> {
         "TCP4" => v1_endpoints(&mut fields, |text| {
             text.parse::<Ipv4Addr>().map(IpAddr::V4).ok()
         })?,
+        // RFC 4007 §12: Reject PROXY v1 addresses with a %zone suffix instead of trusting it.
         "TCP6" => v1_endpoints(&mut fields, |text| {
             text.parse::<Ipv6Addr>().map(IpAddr::V6).ok()
         })?,

@@ -22,7 +22,9 @@ use crate::{Action, Handler, Protocol, TcpOptions};
 
 // CoreDNS has no default connection limit; cap ours to bound resource use.
 // RFC 7766 §10: Bound concurrent connections and idle sessions to mitigate denial of service.
+// RFC 7858 §3.4: Bound concurrent DoT connections to manage server resources.
 const MAX_CONNECTIONS: usize = 1024;
+// RFC 7766 §10: Control request queues to mitigate denial-of-service risk.
 const MAX_IN_FLIGHT_PER_CONNECTION: usize = 16;
 
 // RFC 1034 §2.4: Name servers concurrently process resolver queries.
@@ -45,6 +47,7 @@ pub(crate) fn spawn<H: Handler>(
                 biased;
                 _ = shutdown.changed() => break Ok(()),
                 _ = connections.join_next(), if !connections.is_empty() => {},
+                // RFC 8490 §9.3: accept several connections from one client IP on different ports.
                 accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
                     match accepted {
                         Ok((stream, peer)) => {
@@ -98,6 +101,7 @@ pub async fn write_tcp_frame(
         })?
         .to_be_bytes();
     let mut written = 0;
+    // RFC 7858 §3.3: offer the two-octet length and DNS Message together in a vectored write.
     while written < length.len() + wire.len() {
         let buffers = [
             IoSlice::new(&length[written.min(length.len())..]),
@@ -109,12 +113,14 @@ pub async fn write_tcp_frame(
         }
         written += n;
     }
+    // RFC 9846 §5.1: TLS may split Application Data across records or coalesce it into one.
     // RFC 8446 §5.1: a TLS stream may hold the written record until flushed.
     stream.flush().await
 }
 
 async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
     // RFC 1035 §4.2.2: TCP DNS messages have a two-octet length prefix.
+    // RFC 7858 §3.3: Read each DoT DNS Message using its two-octet length.
     let mut length = [0; 2];
     reader.read_exact(&mut length).await?;
     let mut query = vec![0; usize::from(u16::from_be_bytes(length))];
@@ -211,6 +217,7 @@ async fn serve_tls_stream<H: Handler>(
         return;
     };
     // RFC 7858 §3.4: a server bounds the handshake like any idle connection phase; the read timeout covers it.
+    // RFC 7858 §3.1: A DNS-over-TLS connection starts with a TLS handshake.
     let handshake = timeout(options.read, tls.acceptor().accept(stream));
     let stream = tokio::select! {
         biased;
@@ -220,7 +227,9 @@ async fn serve_tls_stream<H: Handler>(
             _ => return,
         },
     };
+    // RFC 5246 §10: DNS messages on this TLS stream use the record layer as application data.
     let (reader, writer) = tokio::io::split(stream);
+    // RFC 8490 §11: Do not process DNS messages before the TLS handshake completes.
     serve(reader, writer, peer, handler, (stop, stopped), options, tlv).await;
 }
 
@@ -247,7 +256,9 @@ async fn serve<H, R, W>(
     let idle = tokio::time::sleep(options.read);
     tokio::pin!(idle);
 
+    // RFC 5936 §4.1: AXFR sessions and other DNS transactions may share a TCP connection.
     // RFC 7766 §6.2.1: Serve multiple queries on one TCP connection.
+    // RFC 9103 §7.6: XoT connections use the persistent TCP query handler.
     'read: loop {
         while let Some(result) = queries.try_join_next() {
             if let Ok(response) = result {
@@ -259,6 +270,7 @@ async fn serve<H, R, W>(
         }
         // RFC 7766 §6.2.3: a server may close a connection at any time and clients must cope.
         // RFC 7766 §6.2.4: A server may close a connection after its query limit.
+        // RFC 5936 §4.1.2: Close connections in response to configured limits.
         if options.max_queries.is_some_and(|max| count >= max) {
             break;
         }
@@ -275,7 +287,9 @@ async fn serve<H, R, W>(
         }
         // RFC 7766 §6.2.3: servers close idle connections after a timeout; idle starts once no Query is in flight.
         // RFC 7828 §3: Idle time resets when session activity resumes.
+        // RFC 7858 §3.4: Close idle DoT connections after the configured timeout.
         let query = {
+            // RFC 7766 §6.2.3: a partial read does not renew the idle timeout.
             let frame = read_frame(&mut reader);
             tokio::pin!(frame);
             let mut deadline = None;
@@ -347,7 +361,9 @@ async fn serve<H, R, W>(
         }
 
         // A complete frame is accepted work and must finish even during shutdown.
+        // RFC 9103 §6.1: Process concurrent IXFR requests on one TCP connection.
         // RFC 7766 §6.2.1.1: servers should process pipelined TCP queries concurrently.
+        // RFC 9103 §6.1: Send IXFR responses as soon as they are available.
         // RFC 7766 §7: Prepare responses in parallel and send them as soon as available.
         let handler = Arc::clone(&handler);
         let writer = Arc::clone(&writer);
@@ -357,8 +373,10 @@ async fn serve<H, R, W>(
         let mut response = responses.pop().unwrap_or_default();
         response.clear();
         let mut task = Box::pin(async move {
+            // RFC 9103 §6.4: Handle regular queries and zone transfers on the same TCP connection.
             let action = match &tlv {
                 Some(tlv) => {
+                    // RFC 2136 §2.1: Accept UPDATE requests over TCP using DNS length framing.
                     H::handle_proxied(&handler, &query, peer, Protocol::Tcp, tlv, &mut response)
                         .await
                 }
@@ -415,7 +433,7 @@ async fn serve<H, R, W>(
                 }
                 if let (Some(signer), Some(signing)) = (signer.as_mut(), signing.as_ref()) {
                     // RFC 8945 §5.3.1: sign every stream Message with the preceding MAC.
-                    // RFC 5936 §2.2.5: Include TSIG under transaction-security rules.
+                    // RFC 5936 §2.2.1: Include appended TSIG records in ARCOUNT.
                     let signing_failed =
                         match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
                             Ok(now) => signer
@@ -444,11 +462,13 @@ async fn serve<H, R, W>(
                     }
                     break;
                 }
+                // RFC 1035 §4.2.2: Prefix each DNS Message over TCP with a two-octet length.
                 // RFC 5936 §2.2: every Transfer Message is separately framed on the connection.
                 // RFC 2136 §3.8: Send the TCP response on the requestor's open connection.
                 // RFC 2181 §4.2: Send each TCP reply on the Query's connection.
                 if let Some(stream) = writer.as_mut() {
                     // RFC 7766 §5: Send responses on the same TCP connection as queries.
+                    // RFC 9103 §6.1: Send IXFR responses as soon as they are available.
                     let result = timeout(options.write, write_tcp_frame(stream, &response)).await;
                     if !matches!(result, Ok(Ok(()))) {
                         *writer = None;
@@ -472,6 +492,7 @@ async fn serve<H, R, W>(
         match poll.await {
             Ok(Poll::Ready(response)) => responses.push(response),
             Ok(Poll::Pending) => {
+                // RFC 9103 §6.1: Handle multiple concurrent IXFR requests on one TCP connection.
                 queries.spawn(task);
             }
             Err(_) => {}
@@ -493,8 +514,10 @@ async fn serve<H, R, W>(
     } else {
         drain.await;
     }
+    // RFC 9846 §6.1: the listener sends close_notify on normal TLS shutdown.
     // RFC 8446 §6.1: send close_notify before closing a TLS connection.
     if let Some(mut writer) = writer.lock().await.take() {
+        // RFC 7858 §3.4: Use rustls shutdown so DoT connections send TLS close_notify.
         let _ = timeout(options.write, writer.shutdown()).await;
     }
 }

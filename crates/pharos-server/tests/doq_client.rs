@@ -167,7 +167,7 @@ async fn exchanges_a_query_over_a_doq_stream() {
     assert_ne!(connection.local_addr().port(), 0);
 }
 
-// RFC 9250 §4.1.1: the connection negotiates the ALPN token "doq".
+// RFC 9250 §4.1: A DoQ connection selects the "doq" ALPN token.
 #[tokio::test]
 async fn negotiates_the_doq_alpn_on_tls_13() {
     let (sender, mut receiver) = mpsc::unbounded_channel();
@@ -188,6 +188,7 @@ async fn negotiates_the_doq_alpn_on_tls_13() {
     exchanged.await.unwrap().unwrap();
 }
 
+// RFC 9525 §6.3: The client rejects a certificate whose DNS identity mismatches the reference.
 // RFC 6125 §6.4.1: a certificate for another name is refused.
 #[tokio::test]
 async fn rejects_a_certificate_for_another_name() {
@@ -326,7 +327,7 @@ async fn a_reset_stream_leaves_the_connection_usable() {
     assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
 }
 
-// RFC 9250 §4.3.2: abandoning a Query resets the stream with DOQ_REQUEST_CANCELLED, not the connection.
+// RFC 9250 §4.3.1: An abandoned transaction uses STOP_SENDING with DOQ_REQUEST_CANCELLED.
 #[tokio::test]
 async fn dropping_an_exchange_cancels_only_its_stream() {
     let (sender, mut receiver) = mpsc::unbounded_channel();
@@ -377,7 +378,7 @@ async fn a_closed_connection_fails_to_open_a_stream() {
     assert!(matches!(result, Err(DoqError::Open(_))), "{result:?}");
 }
 
-// RFC 9250 §5.3: a Listener of Pharos itself answers a DoQ client.
+// RFC 9250 §4.2: The Listener exchanges a length-prefixed DNS Message per bidirectional stream.
 struct Echo(ServerTls);
 
 impl Handler for Echo {

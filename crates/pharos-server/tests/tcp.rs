@@ -582,6 +582,7 @@ impl Handler for StuckAfterFin {
 }
 
 // RFC 7766 §6.2.4: Post-FIN draining of accepted Queries is bounded.
+// RFC 9293 §3.6.1: A half-closed connection remains writable in the open direction.
 #[tokio::test]
 async fn half_closed_connection_aborts_stuck_query_after_deadline() {
     let (cancelled, mut cancelled_rx) = async_mpsc::unbounded_channel();
@@ -604,7 +605,7 @@ async fn pending_query_does_not_block_ready_query() {
         release: Arc::clone(&release),
     })
     .await;
-    // RFC 7766 §6.2.1.1: pipelined Queries may complete out of order.
+    // RFC 7766 §7: Servers are RECOMMENDED to prepare pipelined responses in parallel, unordered.
     send(&mut stream, b"warm").await;
     timeout(TEST_TIMEOUT, observed.recv())
         .await

@@ -357,6 +357,7 @@ impl<C: Chain> Handler for Server<C> {
             .and_then(|chain| chain.parallel_query(&query))
     }
     // RFC 1034 §2.2: DNS query handling accepts transport-independent messages.
+    // RFC 2136 §2.1: Handle UPDATE messages through the shared UDP and TCP request path.
     async fn handle(
         &self,
         wire: &[u8],
@@ -619,7 +620,9 @@ impl<C: Chain> Server<C> {
                 // RFC 2136 §3.1.1: UPDATE outside server authority gets NOTAUTH.
                 Outcome::Unanswered(Rcode::NOTAUTH)
             } else {
+                // RFC 5936 §4.1.2: Reply to AXFR for an unavailable zone without closing TCP.
                 // RFC 1035 §4.1.1: REFUSED means the server declines the requested operation.
+                // RFC 9520 §2.2: a query outside every configured zone is refused.
                 Outcome::Unanswered(Rcode::REFUSED)
             }
         };

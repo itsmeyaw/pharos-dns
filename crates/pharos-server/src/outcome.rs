@@ -24,6 +24,7 @@ pub enum TsigSigning {
     },
 }
 
+// RFC 6891 §6.2.6: Allow EDNS UDP payloads above 512 octets up to responder capacity.
 /// Maximum Response size allowed for this Query and protocol.
 // RFC 4033 §9: Honor the requester's EDNS UDP payload size for DNSSEC responses.
 pub fn response_limit(query: Message<'_>, protocol: Protocol) -> usize {
@@ -32,6 +33,7 @@ pub fn response_limit(query: Message<'_>, protocol: Protocol) -> usize {
         usize::from(u16::MAX)
     } else {
         // RFC 6891 §§6.2.3–6.2.5: cap UDP Responses at requester size and responder capacity.
+        // RFC 1035 §4.2.1: Limit UDP responses without EDNS to 512 octets.
         usize::from(query.opt().map_or(512, Opt::response_udp_payload_size))
     }
 }
@@ -47,6 +49,7 @@ pub fn finish_outcome(
     finish_outcome_signed(query, protocol, outcome, response, None, log)
 }
 
+// RFC 5001 §5: NSID is outside DNSSEC; the TSIG appended last covers the Response.
 /// Finish the Response and append any requested TSIG as the last operation.
 pub fn finish_outcome_signed(
     query: Message<'_>,
@@ -81,6 +84,7 @@ pub fn finish_outcome_signed(
                 write_error(query, response, Rcode::REFUSED);
             }
         }
+        // RFC 1035 §4.1.1: Return an accepted response RCODE in the DNS header.
         Outcome::Unanswered(code) => {
             // RFC 2136 §3.1.1: NOTAUTH reports an UPDATE outside server authority.
             if !matches!(
@@ -92,6 +96,7 @@ pub fn finish_outcome_signed(
             write_error(query, response, code);
         }
         // RFC 1035 §4.1.1: Encode a processing error as RCODE 2 (SERVFAIL).
+        // RFC 9250 §4.3.2: Return DNS errors, including SERVFAIL, in DNS Responses.
         Outcome::Error(error) => {
             log(error);
             write_error(query, response, Rcode::SERVFAIL);
@@ -225,9 +230,11 @@ fn scrub(
     let rcode = message.rcode();
     // RFC 6891 §6.1.1: an EDNS request requires an OPT record in the response.
     // RFC 7828 §3.3.1: UDP keepalive has no effect; only registered options are echoed.
+    // RFC 6891 §6.2.6: Process EDNS options when forming the forwarder's client response.
     let response_opt = query
         .opt()
         .map(|opt| opt.response_registered(existing, rcode));
+    // RFC 5001 §3.4: Count NSID option bytes in the OPT length of the size budget.
     let opt_len = response_opt.map_or(0, |opt| opt.wire_len());
     // RFC 6891 §7: a truncated EDNS response must retain the question and OPT record.
     let budget = limit
@@ -541,6 +548,7 @@ fn append_tsig(
                 .sum::<usize>()
                 + 1;
             // RFC 8945 §5.3.2: BADKEY and BADSIG carry an empty MAC.
+            // RFC 8945 §4.2: Encode the TSIG error record fields in network byte order.
             for label in record.owner.labels() {
                 wire.push(label.len() as u8);
                 wire.extend_from_slice(label);

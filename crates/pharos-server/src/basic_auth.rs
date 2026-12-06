@@ -18,6 +18,7 @@ const FAKE_HASH: &str = "$2y$10$QOauhQNbBCuQDKes6eFzPeMqBSjb7Mr5DUmpZ/VcEd00UAV/
 
 /// Users and bcrypt hashes that a request must match.
 pub struct BasicAuth {
+    // RFC 7617 §4: Store password verifiers as bcrypt hashes, not plaintext.
     users: HashMap<String, String>,
     /// SHA-256 of (user, hash, password) to the bcrypt verdict, so repeated scrapes skip bcrypt.
     cache: Mutex<HashMap<[u8; 32], bool>>,
@@ -93,14 +94,18 @@ impl BasicAuth {
 }
 
 // Go net/http Request.BasicAuth: a case-insensitive "Basic" scheme and standard base64.
+// RFC 9110 §11.1: the authentication scheme name is a case-insensitive token.
 fn credentials(value: &[u8]) -> Option<(String, Vec<u8>)> {
+    // RFC 9110 §11.2: Basic credentials are a single token68 sequence of base64 characters.
     const SCHEME: &[u8] = b"Basic ";
     let encoded = value
         .get(..SCHEME.len())
         .filter(|prefix| prefix.eq_ignore_ascii_case(SCHEME))
         .map(|_| &value[SCHEME.len()..])?;
+    // RFC 4648 §4: Decode Basic credentials with the standard Base64 alphabet.
     let decoded = STANDARD.decode(encoded).ok()?;
     let split = decoded.iter().position(|byte| *byte == b':')?;
+    // RFC 7617 §2.1: Decode the user-id as UTF-8; the first colon separates it from the password.
     let user = String::from_utf8(decoded[..split].to_vec()).ok()?;
     Some((user, decoded[split + 1..].to_vec()))
 }
@@ -112,6 +117,7 @@ fn cache_key(user: &str, hash: &str, password: &[u8]) -> [u8; 32] {
         input.extend_from_slice(field);
     }
     let mut key = [0; 32];
+    // RFC 6234 §6.2: SHA-256 of the credential input is computed by aws-lc-rs.
     key.copy_from_slice(digest(&SHA256, &input).as_ref());
     key
 }

@@ -344,7 +344,7 @@ async fn update_is_rejected_before_the_handler() {
     let (registry, address) = listening(handler).await;
     let mut client = Client::new(address).await;
     let mut update = query(1);
-    // RFC 2136 §2.1: opcode 5 is UPDATE.
+    // RFC 2136 §1.3: UPDATE uses opcode 5.
     update[2] = 0x28;
     let (status, ..) = client.send(post(doh::PATH, update)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
