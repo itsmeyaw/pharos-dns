@@ -59,6 +59,7 @@ fn round_up(n: u64) -> u64 {
 }
 
 fn sha(parts: &[&[u8]]) -> Hash {
+    // RFC 6234 §6.2: SHA-256 context comes from aws-lc-rs.
     let mut context = Context::new(&SHA256);
     for part in parts {
         context.update(part);
