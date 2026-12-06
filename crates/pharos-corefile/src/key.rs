@@ -48,10 +48,14 @@ pub fn normalize_key(key: &str) -> Result<Vec<ServerBlockKey>, String> {
         None => vec![fqdn(host)],
     };
     // RFC 1035 §4.2.2: DNS messages sent over TCP use server port 53.
+    // RFC 7858 §3.1: DNS-over-TLS Server Block Keys default to TCP port 853.
     let port = if port.is_empty() {
         match transport {
+            // RFC 1035 §4.2.1: DNS messages sent over UDP use server port 53.
             "dns" => "53",
+            // RFC 7858 §3.1: DNS over TLS uses TCP port 853 by default.
             "tls" | "quic" => "853",
+            // RFC 9110 §4.2.2: HTTPS URIs without a port use TCP port 443.
             "grpc" | "https" | "https3" => "443",
             _ => "",
         }
@@ -108,6 +112,7 @@ fn ascii_presentation(domain: &str) -> String {
     escaped
 }
 
+// RFC 1034 §3.1: A complete domain name ends with the root label, printed as a trailing dot.
 fn fqdn(name: &str) -> String {
     let is_fqdn = name.strip_suffix('.').is_some_and(|prefix| {
         if !prefix.ends_with('\\') {
@@ -185,6 +190,7 @@ fn valid_domain(name: &str) -> bool {
     was_dot
 }
 
+// RFC 2373 §2.3: Parse IPv6 CIDR prefixes with decimal prefix lengths from 0 through 128.
 fn parse_cidr(host: &str) -> Option<(IpAddr, u32)> {
     let (address, prefix) = host.split_once('/')?;
     if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
@@ -203,7 +209,7 @@ fn reverse_domains(ip: IpAddr, prefix: u32) -> Vec<String> {
         IpAddr::V4(ip) => (u128::from(u32::from(ip)), 32, 8, "in-addr.arpa."),
         IpAddr::V6(ip) => (u128::from(ip), 128, 4, "ip6.arpa."),
     };
-    // RFC 4291 §2.3: CIDR prefixes identify the leftmost contiguous address bits.
+    // RFC 4632 §3.1: IPv4 prefixes count significant address bits from the left.
     let rounded = prefix.div_ceil(step) * step;
     let network = if prefix == 0 {
         0
