@@ -580,7 +580,7 @@ fn exchange_https(
     Ok(reply[split + 4..].to_vec())
 }
 
-// RFC 9114 §3.1, RFC 9250 §4.1.1: QUIC clients select their application protocol by ALPN over TLS 1.3.
+// RFC 9114 §3.1, RFC 9250 §4.1: Select h3 or doq by ALPN during the QUIC handshake.
 fn quic_client(alpn: &[u8]) -> Result<quinn::ClientConfig, String> {
     use quinn::{ClientConfig, crypto::rustls::QuicClientConfig};
     use rustls::{
@@ -1117,6 +1117,7 @@ fn scenario(
             let wire = query.wire()?;
             let key = query.axfr_key();
             let (proxy, key) = (query.proxy.as_ref(), key.as_ref());
+            // RFC 2136 §4.1: Send the request to the authoritative test-server endpoint.
             let presult = exchange_proxied(pp_num, query.transport, &wire, key, proxy);
             let cresult = exchange_proxied(cp_num, query.transport, &wire, key, proxy);
             // A Query listed as `unanswered` must be refused or dropped by both servers, as a PROXY `reject` policy does.

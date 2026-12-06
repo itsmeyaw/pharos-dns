@@ -56,6 +56,7 @@ pub(crate) fn validate_response(
                     .is_subdomain_of(&signer.to_name())
                 || key_tag != tag
                 || algorithm != key.algorithm
+                // RFC 4034 §3.1.5, RFC 1982 §3.2: RRSIG validity uses serial-number arithmetic.
                 || !signature_valid_at(inception, expiration, now)
             {
                 return Err("invalid RRSIG metadata or validity".into());
@@ -75,9 +76,10 @@ pub(crate) fn validate_response(
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
+            // RFC 4035 §5.3.2: Rebuild signed data from canonical RRSIG fields and the RRset.
             let input = signed_data(&data, &rrset).map_err(|e| e.to_string())?;
             let valid = if let Some(verifier) = &verifier {
-                // RFC 8032 §5.1.7: Verify Ed25519 signatures using the key and signed data.
+                // RFC 8032 §3.4: Reject on parse failure or if the group equation fails.
                 verifier.verify(&input, signature).is_ok()
             } else {
                 // RFC 6605 §4: Use the shared fixed-width P-256/P-384 verifier.

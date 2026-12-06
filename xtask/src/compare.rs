@@ -86,7 +86,7 @@ pub(crate) fn compare_with_soa_serial(
             true,
         ),
     ] {
-        // RFC 5936 §2.2: Compare AXFR records without depending on their order.
+        // RFC 1034 §3.6: RR order within an RRset is not significant and need not be preserved.
         let mut left_sorted = left.clone();
         let mut right_sorted = right.clone();
         if additional && dedupe_additional {

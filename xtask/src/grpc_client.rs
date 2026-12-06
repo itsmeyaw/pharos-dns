@@ -79,14 +79,17 @@ pub(crate) fn exchange(
         tcp.write_all(preface).await.map_err(|e| e.to_string())?;
         let name =
             rustls::pki_types::ServerName::try_from("localhost").map_err(|e| e.to_string())?;
+        // RFC 9113 §3.2: Use TLS with the HTTP/2 ALPN identifier "h2".
         let stream = tokio_rustls::TlsConnector::from(tls)
             .connect(name, tcp)
             .await
             .map_err(|e| e.to_string())?;
+        // RFC 9113 §3.4: The h2 client handshake exchanges the HTTP/2 connection preface.
         let (mut sender, connection) = h2::client::handshake(stream)
             .await
             .map_err(|e| e.to_string())?;
         tokio::spawn(connection);
+        // RFC 9113 §8.2.2: HTTP/2 requests may use TE only with value "trailers".
         let request = http::Request::post(PATH)
             .header("content-type", "application/grpc")
             .header("te", "trailers")
@@ -99,6 +102,7 @@ pub(crate) fn exchange(
             .send_data(Bytes::from(framed), true)
             .map_err(|e| e.to_string())?;
         let response = response.await.map_err(|e| e.to_string())?;
+        // RFC 9113 §8.3.2: Check the status in the response's required :status pseudo-header.
         if response.status() != http::StatusCode::OK {
             return Err(format!("HTTP status: {}", response.status()));
         }
@@ -106,11 +110,13 @@ pub(crate) fn exchange(
         let mut data = Vec::new();
         while let Some(chunk) = body.data().await {
             let chunk = chunk.map_err(|e| e.to_string())?;
+            // RFC 9113 §5.2: Release flow-control capacity after consuming each DATA chunk.
             body.flow_control()
                 .release_capacity(chunk.len())
                 .map_err(|e| e.to_string())?;
             data.extend_from_slice(&chunk);
         }
+        // RFC 9113 §8.1: A response can carry trailer fields in a trailing HEADERS frame.
         // gRPC over HTTP/2 §Responses: the status is in the trailers, or in the headers for Trailers-Only.
         let trailers = body.trailers().await.map_err(|e| e.to_string())?;
         let status = trailers

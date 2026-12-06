@@ -354,9 +354,10 @@ impl Query {
         }
         Ok(true)
     }
+    // RFC 2136 §4.4: Serialize the Zone Question and any Update records in the request.
     pub(crate) fn wire(&self) -> Result<Vec<u8>, String> {
         let dso = self.opcode == 6;
-        // RFC 8490 §5.4.1: DSO uses a nonzero ID, no Question or OPT/TSIG, and only OPCODE flags.
+        // RFC 8490 §5.4, §5.4.1: DSO uses OPCODE 6, no DNS sections, and a nonzero ID.
         if dso && (self.edns || self.tsig.is_some() || self.ixfr_serial.is_some()) {
             return Err("DSO builder does not support EDNS, TSIG, or IXFR data".into());
         }
@@ -372,6 +373,7 @@ impl Query {
                     0
                 }
         };
+        // RFC 8490 §5.4: DSO messages use a 12-byte DNS header with zero DNS section counts.
         let mut builder = MessageBuilder::new(&mut wire, 65535, u16::from(dso), flags)
             .map_err(|err| err.to_string())?;
         let name = NameRef::parse(self.name.as_wire(), 0).map_err(|err| err.to_string())?;

@@ -112,6 +112,7 @@ fn http(cluster: &Cluster, pod: &str, remote_port: u16, path: &str) -> Result<St
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .map_err(|e| e.to_string())?;
+            // RFC 9112 §3.2.1: Send an origin-form path and Host header over HTTP/1.1.
             write!(
                 stream,
                 "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
@@ -121,6 +122,7 @@ fn http(cluster: &Cluster, pod: &str, remote_port: u16, path: &str) -> Result<St
             stream
                 .read_to_string(&mut response)
                 .map_err(|e| e.to_string())?;
+            // RFC 9112 §4: Require an HTTP/1.1 status line with status code 200.
             if !response.starts_with("HTTP/1.1 200 ") {
                 return Err(format!("{pod} {path}: {response}"));
             }
@@ -254,6 +256,7 @@ fn cases(service_ip: &str, kube_ip: &str, pod_ip: &str) -> Result<Vec<Case>, Str
             &["endpoint.headless.pharos-e2e.svc.cluster.local.", "A"],
             &["NOERROR", &endpoint_record],
         ),
+        // Kubernetes DNS spec 1.1.0 §2.3.2: Each named Service port has an SRV record.
         make(
             "Service SRV and additional",
             &["_http._tcp.web.pharos-e2e.svc.cluster.local.", "SRV"],
@@ -263,6 +266,7 @@ fn cases(service_ip: &str, kube_ip: &str, pod_ip: &str) -> Result<Vec<Case>, Str
                 &web_extra,
             ],
         ),
+        // Kubernetes DNS spec 1.1.0 §2.4.2: Headless SRV records target ready endpoint hostnames.
         make(
             "headless SRV and additional",
             &["_http._tcp.headless.pharos-e2e.svc.cluster.local.", "SRV"],
@@ -272,16 +276,19 @@ fn cases(service_ip: &str, kube_ip: &str, pod_ip: &str) -> Result<Vec<Case>, Str
                 &headless_extra,
             ],
         ),
+        // Kubernetes DNS spec 1.1.0 §2.3.3: A Service ClusterIP has a reverse PTR.
         make(
             "Service PTR",
             &["-x", service_ip],
             &["NOERROR", "web.pharos-e2e.svc.cluster.local."],
         ),
+        // Kubernetes DNS spec 1.1.0 §2.4.3: A ready named headless endpoint has a PTR.
         make(
             "Pod PTR",
             &["-x", pod_ip],
             &["NOERROR", "endpoint.headless.pharos-e2e.svc.cluster.local."],
         ),
+        // Kubernetes DNS spec 1.1.0 §2.5: An ExternalName Service has a CNAME to its target.
         make(
             "ExternalName CNAME and target",
             &["external.pharos-e2e.svc.cluster.local.", "A"],
@@ -363,6 +370,7 @@ fn reload(cluster: &Cluster, pods: &[String]) -> Result<(), String> {
             "-o",
             "jsonpath={.status.podIP}",
         ])?;
+        // RFC 1035 §4.1.3: An A record carries the configured IPv4 address as RDATA.
         let case = Case {
             name: "Reload",
             arguments: vec![
@@ -690,6 +698,7 @@ fn normalize(input: &str) -> Result<String, String> {
             if fields.len() < 5 || fields[1].parse::<u32>().is_err() || section.is_empty() {
                 return Err(format!("invalid dig record: {line}"));
             }
+            // RFC 1035 §4.1.3: TTL is the cache lifetime for each resource record.
             // TTLs age and loadbalance can reorder RRsets.
             // Kubernetes DNS spec 1.1.0 §2.1: Compare query and Kubernetes data without case.
             records.push(
