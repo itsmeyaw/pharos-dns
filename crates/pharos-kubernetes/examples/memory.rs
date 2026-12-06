@@ -59,6 +59,7 @@ impl Resource {
                 let ip = format!("10.{}.{}.{}", i / 65536, i / 256 % 256, i % 256);
                 write!(out, r#"{{"apiVersion":"v1","kind":"Service","metadata":{{"name":"svc{i}","namespace":"bench","resourceVersion":"1"}},"spec":{{"type":"ClusterIP","clusterIP":"{ip}","clusterIPs":["{ip}"],"ports":[{{"port":80,"protocol":"TCP"}}]}}}}"#).unwrap();
             }
+            // KEP-752 §Proposal > EndpointSlice API: Each slice declares its address type.
             Self::EndpointSlice => {
                 write!(out, r#"{{"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice","metadata":{{"name":"slice{i}","namespace":"bench","resourceVersion":"1","labels":{{"kubernetes.io/service-name":"svc{i}"}}}},"addressType":"IPv4","endpoints":["#).unwrap();
                 for offset in 0..3 {
@@ -66,6 +67,7 @@ impl Resource {
                     let address = i * 3 + offset;
                     // KEP-1672 §Design Details: EndpointSlice readiness controls DNS eligibility.
                     let ready = endpoint_ready(address, unready_percent);
+                    // KEP-752 §Proposal > EndpointSlice API: Ready: endpoint can receive traffic.
                     write!(out, r#"{{"addresses":["192.{}.{}.{}"],"conditions":{{"ready":{ready}}}}}"#, address / 65536, address / 256 % 256, address % 256).unwrap();
                 }
                 out.push_str("]}");

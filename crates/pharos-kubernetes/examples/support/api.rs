@@ -28,6 +28,7 @@ pub async fn serve(
                 tokio::spawn(async move {
                     let service = service_fn(move |request: Request<Incoming>| async move {
                         eprintln!("{} {}", request.method(), request.uri());
+                        // RFC 9110 §9.1: General-purpose servers support GET and HEAD.
                         let result = match request.method().as_str() {
                             "GET" => response(request.uri().path(), request.uri().query()),
                             "HEAD" => {
@@ -41,6 +42,7 @@ pub async fn serve(
                                 // RFC 9110 §9.1: Known methods unsupported by fixtures receive 405.
                                 let mut result = Response::new(full("Method Not Allowed\n"));
                                 *result.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+                                // RFC 9110 §15.5.6: A 405 response lists supported methods.
                                 result.headers_mut().insert("allow", HeaderValue::from_static("GET, HEAD"));
                                 result.headers_mut().insert("content-type", HeaderValue::from_static("text/plain; charset=utf-8"));
                                 result

@@ -1162,7 +1162,7 @@ impl Index {
     fn apply_multicluster_endpoints(&mut self, slice: MultiClusterEndpoints) {
         self.delete_multicluster_endpoints(&slice.endpoints.namespace, &slice.endpoints.name);
         let slice = Arc::new(slice);
-        // KEP-1645 §Using EndpointSlice objects to track endpoints: Group slices by import.
+        // KEP-1645 §Proposal: Group slices from exporting clusters under one ServiceImport.
         self.multicluster_endpoints
             .entry(slice.endpoints.namespace.clone())
             .or_default()
@@ -1238,6 +1238,7 @@ impl Index {
         self.delete_endpoints(&slice.namespace, &slice.name);
         let slice = Arc::new(slice);
         // KEP-563 §Proposal > CoreDNS Operation: Index addresses of either IP family.
+        // Kubernetes DNS spec 1.1.0 §2.4.3: Index endpoint IPs for PTR; readers filter.
         for address in &slice.addresses {
             insert_reverse(&mut self.endpoint_ips, &address.ip, &slice);
         }
@@ -1663,6 +1664,7 @@ fn endpoints_changed(old: Option<&Endpoints>, new: &Endpoints) -> bool {
     old.is_none_or(|old| {
         old.version != new.version
             && (old.ports != new.ports
+                // KEP-752 §Proposal > Zone (Per Endpoint): Track zone changes for DNS selection.
                 || old.zones != new.zones
                 || old.addresses.len() != new.addresses.len()
                 || old

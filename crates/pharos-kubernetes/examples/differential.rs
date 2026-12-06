@@ -26,12 +26,14 @@ fn resources(name: &str) -> Option<(&'static str, &'static str, Vec<Value>)> {
             vec![
                 json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"web","namespace":"default","resourceVersion":"1","uid":"web","labels":{"app":"web"}},"spec":{"type":"ClusterIP","clusterIP":"10.96.0.10","clusterIPs":["10.96.0.10"],"externalIPs":["192.168.200.123"],"ports":[{"name":"http","protocol":"TCP","port":80}]}}),
                 json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"test","namespace":"default","resourceVersion":"1","uid":"test","labels":{"app":"web"}},"spec":{"type":"ClusterIP","clusterIP":"None","externalIPs":["192.168.200.123"]}}),
+                // KEP-563 §Proposal > Services: Dual-stack Services list both IP families.
                 json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"dual","namespace":"default","resourceVersion":"1","uid":"dual","labels":{"app":"db"}},"spec":{"type":"ClusterIP","clusterIP":"10.96.0.11","clusterIPs":["10.96.0.11","fd00::11"],"ipFamilies":["IPv4","IPv6"],"ports":[{"name":"http","protocol":"TCP","port":80}]}}),
                 json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"headless","namespace":"default","resourceVersion":"1","uid":"headless"},"spec":{"type":"ClusterIP","clusterIP":"None","clusterIPs":["None"],"ports":[{"name":"http","protocol":"TCP","port":8080}]}}),
                 json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"alias","namespace":"default","resourceVersion":"1","uid":"alias"},"spec":{"type":"ExternalName","externalName":"target.example.test","ports":[{"name":"http","protocol":"TCP","port":80}]},"status":{"loadBalancer":{"ingress":[{"hostname":"destination.test"}]}}}),
                 json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"hidden","namespace":"other","resourceVersion":"1","uid":"hidden","labels":{"app":"web","tier":"hidden"}},"spec":{"type":"ClusterIP","clusterIP":"10.96.0.12","clusterIPs":["10.96.0.12"]}}),
             ],
         ),
+        // KEP-1645 §Design Details > Importing Services: ServiceImport has type, IPs, ports.
         "serviceimports" => (
             "multicluster.x-k8s.io/v1alpha1",
             "ServiceImport",
@@ -44,6 +46,7 @@ fn resources(name: &str) -> Option<(&'static str, &'static str, Vec<Value>)> {
             "v1",
             "Pod",
             vec![
+                // KEP-563 §Proposal > Default Pod IP Selection: PodIPs[0] equals PodIP.
                 json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"web-pod","namespace":"default","resourceVersion":"1","uid":"web-pod","labels":{"app":"web"}},"spec":{"containers":[]},"status":{"phase":"Running","podIP":"10.2.0.5","podIPs":[{"ip":"10.2.0.5"}]}}),
                 json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"loopback-pod","namespace":"default","resourceVersion":"1","uid":"loopback-pod"},"spec":{"containers":[]},"status":{"phase":"Running","podIP":"127.0.0.1","podIPs":[{"ip":"127.0.0.1"}]}}),
                 json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"other-pod","namespace":"other","resourceVersion":"1","uid":"other-pod","labels":{"app":"web"}},"spec":{"containers":[]},"status":{"phase":"Running","podIP":"10.2.0.6","podIPs":[{"ip":"10.2.0.6"}]}}),
@@ -58,6 +61,7 @@ fn resources(name: &str) -> Option<(&'static str, &'static str, Vec<Value>)> {
                 json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":"other","resourceVersion":"1","uid":"other","labels":{"team":"other"}}}),
             ],
         ),
+        // KEP-752 §Proposal > EndpointSlice API: Each slice declares its address type.
         "endpointslices" => (
             "discovery.k8s.io/v1",
             "EndpointSlice",
@@ -68,6 +72,7 @@ fn resources(name: &str) -> Option<(&'static str, &'static str, Vec<Value>)> {
                     {"addresses":["10.2.0.9"],"conditions":{"ready":true}}
                 ]}),
                 json!({"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice","metadata":{"name":"web-1","namespace":"default","resourceVersion":"1","uid":"web-1","labels":{"kubernetes.io/service-name":"web","app":"web"}},"addressType":"IPv4","ports":[{"name":"http","protocol":"TCP","port":80}],"endpoints":[{"addresses":["10.2.0.10"],"conditions":{"ready":true}}]}),
+                // KEP-1645 §Design Details > Tracking Endpoints: Slices name import, cluster.
                 json!({"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice","metadata":{"name":"mc-web","namespace":"default","resourceVersion":"1","uid":"mc-web","labels":{"multicluster.kubernetes.io/service-name":"web","multicluster.kubernetes.io/source-cluster":"east"}},"addressType":"IPv4","ports":[{"name":"http","protocol":"TCP","port":80}],"endpoints":[{"addresses":["10.3.0.10"],"hostname":"web-0","conditions":{"ready":true}}]}),
                 json!({"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice","metadata":{"name":"mc-headless","namespace":"default","resourceVersion":"1","uid":"mc-headless","labels":{"multicluster.kubernetes.io/service-name":"headless","multicluster.kubernetes.io/source-cluster":"east"}},"addressType":"IPv4","ports":[{"name":"http","protocol":"TCP","port":8080}],"endpoints":[{"addresses":["10.3.0.11"],"hostname":"db-0","conditions":{"ready":true}}]}),
             ],
@@ -213,6 +218,7 @@ fn decode(input: &str) -> Result<String, ()> {
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
+            // RFC 3986 §2.1: A percent triplet represents one encoded data octet.
             b'%' => {
                 let hex = bytes.get(index + 1..index + 3).ok_or(())?;
                 result.push(

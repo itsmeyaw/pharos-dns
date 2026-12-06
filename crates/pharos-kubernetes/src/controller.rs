@@ -118,7 +118,9 @@ impl Controller {
             (|_| None, Into::into),
         );
         if config.endpoints {
+            // KEP-1672 §Scalability > new API calls: The existing watch receives extra writes.
             this.watch(
+                // KEP-1672 §Scalability > new API types: EndpointSlice stays the watched type.
                 Api::<EndpointSlice>::all(client.clone()),
                 labels.clone(),
                 Store::apply_endpoints,
@@ -157,6 +159,7 @@ impl Controller {
                 }
                 _ => "multicluster.kubernetes.io/service-name".into(),
             };
+            // KEP-1645 §Design Details > Tracking Endpoints: Watch EndpointSlices of imports.
             this.watch(
                 Api::<EndpointSlice>::all(client.clone()),
                 watcher::Config {
@@ -294,6 +297,7 @@ impl Controller {
                             );
                             synced.store(true, Ordering::Release);
                         }
+                        // KEP-1672 §Scalability > resource usage: Updates use the watch path.
                         Ok(Event::Apply(object)) => {
                             let latency = metrics.is_some().then(|| observe(&object)).flatten();
                             apply(&store, convert(object));
@@ -308,6 +312,7 @@ impl Controller {
                             );
                             record_latency(&store, metrics.as_ref(), latency);
                         }
+                        // KEP-1672 §Troubleshooting > API server unavailable: Keep last snapshot.
                         Err(error) => {
                             pharos_server::logging::log(
                                 "WARN",
@@ -338,6 +343,7 @@ impl Controller {
     pub fn sync_status(&self) -> Arc<dyn pharos_server::Readiness> {
         Arc::new(SyncStatus(self.synced.clone()))
     }
+    // KEP-752 §Implementation > Requirements: Reuse the cache while relisting after restart.
     /// Stop the previous watchers and start new ones against the existing cache.
     pub async fn restart(mut self) -> Self {
         self.stop().await;

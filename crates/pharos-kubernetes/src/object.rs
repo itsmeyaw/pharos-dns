@@ -13,6 +13,7 @@ pub struct Port {
 
 impl Port {
     // Kubernetes DNS spec 1.1.0 §2.3.2 and KEP-752: only named, non-nil ports create SRV records.
+    // KEP-1645 MCS DNS spec §§2.3.2, 2.4.2: Unnamed ports do not generate SRV records.
     pub fn has_srv(&self) -> bool {
         !self.name.is_empty() && self.port >= 0
     }
@@ -74,7 +75,7 @@ impl From<v1::Service> for Service {
                     .unwrap_or_default()
             }));
         }
-        // KEP-563 §Summary: Retain every configured Service IP.
+        // KEP-563 §Proposal > CoreDNS Operation: Retain every Service IP for A and AAAA.
         let cluster_ips = spec
             .cluster_ips
             .filter(|ips| !ips.is_empty())
@@ -117,6 +118,7 @@ pub struct ServiceImport {
 }
 
 impl ServiceImport {
+    // KEP-1645 §Design Details > Service Types: Type Headless is a headless Service.
     pub fn headless(&self) -> bool {
         self.service_type == "Headless"
     }
@@ -169,6 +171,7 @@ pub struct EndpointAddress {
 
 impl EndpointAddress {
     // Kubernetes DNS spec 1.1.0 §2.1: Service policy can make an unready endpoint DNS-visible.
+    // KEP-1672 §Design Details: Terminating endpoints are ready=false; DNS excludes them.
     pub fn dns_eligible(&self, tolerate_unready: bool) -> bool {
         self.ready || tolerate_unready
     }
@@ -198,6 +201,7 @@ impl Endpoints {
         Self::from_slice(input, true)
     }
 
+    // KEP-1672 §Scalability > object size: New condition fields arrive in the same slice.
     fn from_slice(input: EndpointSlice, with_zones: bool) -> Self {
         // KEP-752 §Proposal > EndpointSlice API: Associate the slice with its Service by label.
         let service_name = input
@@ -225,11 +229,14 @@ impl Endpoints {
         let mut zones: Option<Box<HashMap<String, String>>> = None;
         for endpoint in input.endpoints.unwrap_or_default() {
             // KEP-563 §Proposal: Accept IPv4 and IPv6 EndpointSlices.
+            // KEP-752 §Proposal > EndpointSlice API: Accept only address types supported by DNS.
             if input.address_type != "IPv4" && input.address_type != "IPv6" {
                 continue;
             }
             // KEP-1672 §Design Details: Treat unknown endpoint readiness as ready.
+            // KEP-752 §Proposal > EndpointSlice API: Treat unknown endpoint readiness as ready.
             let ready = endpoint.conditions.and_then(|condition| condition.ready) != Some(false);
+            // Kubernetes DNS spec 1.1.0 §2.1: Preserve an explicit slice hostname as identity.
             let hostname = endpoint.hostname.unwrap_or_default();
             let target_ref_name = endpoint
                 .target_ref
@@ -238,6 +245,7 @@ impl Endpoints {
                 .unwrap_or_default()
                 .into_boxed_str();
             // KEP-563 §Proposal: Retain every address of a dual-stack backend endpoint.
+            // KEP-752 §Proposal > EndpointSlice API: Retain every address of each endpoint.
             for ip in endpoint.addresses {
                 // KEP-752 §Proposal > Zone (Per Endpoint): Retain endpoint zones.
                 if let Some(zone) = endpoint.zone.as_ref().filter(|_| with_zones) {
@@ -283,8 +291,10 @@ impl From<EndpointSlice> for MultiClusterEndpoints {
                 .cloned()
                 .unwrap_or_default()
         };
+        // KEP-1645 §Design Details > Tracking Endpoints: Read service and cluster labels.
         let import_name = label("multicluster.kubernetes.io/service-name").into();
         // KEP-1645 MCS DNS spec §2.4.1: endpoint names include their source cluster ID.
+        // KEP-1645 §Design Details > Tracking Endpoints: Read source cluster from the label.
         let cluster_id = label("multicluster.kubernetes.io/source-cluster");
         Self {
             endpoints: Endpoints::from(input),

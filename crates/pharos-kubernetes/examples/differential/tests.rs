@@ -131,6 +131,7 @@ async fn normal_watch_stays_open_and_does_not_replay() {
     );
 }
 
+// KEP-752 §Proposal > Zone (Per Endpoint): The zone field names the endpoint's zone; optional.
 #[tokio::test]
 async fn endpoint_slice_has_distinct_and_unset_zones() {
     let slices = list("/apis/discovery.k8s.io/v1/endpointslices", None).await;
