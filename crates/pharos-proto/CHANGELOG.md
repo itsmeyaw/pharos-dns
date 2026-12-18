@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/itsmeyaw/pharos-dns/compare/pharos-proto-v0.4.0...pharos-proto-v0.4.1) - 2026-12-18
+
+### Other
+
+- *(proto)* cite standards in code comments
+
 ## [0.4.0](https://github.com/itsmeyaw/pharos-dns/compare/pharos-proto-v0.3.0...pharos-proto-v0.4.0) - 2026-11-24
 
 ### Other
