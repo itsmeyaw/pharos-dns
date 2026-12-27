@@ -36,6 +36,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
+  cargo-deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: cargo-deny@0.22.3
+      - run: cargo deny --locked --all-features check
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -53,7 +65,7 @@ jobs:
   # Publishes crates whose version is not yet on crates.io (i.e. after a release PR merges).
   release:
     if: github.event_name == 'push' && github.repository == 'itsmeyaw/pharos-dns' && github.ref == 'refs/heads/main'
-    needs: [fmt, clippy, test]
+    needs: [fmt, clippy, cargo-deny, test]
     runs-on: ubuntu-latest
     # Environment scopes CARGO_REGISTRY_TOKEN to main-only deployments.
     environment: release

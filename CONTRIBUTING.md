@@ -11,12 +11,16 @@ Use a Unix-like system with [rustup](https://rustup.rs/), a C toolchain and
 CMake. The repository pins Rust in [rust-toolchain.toml](rust-toolchain.toml).
 Install Go for the interoperability tests; CI uses the version in the
 [zone oracle module](crates/pharos-proto/tests/fixtures/zone-oracle/go.mod).
+Install [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) with
+`cargo install --locked cargo-deny --version 0.22.3` to check advisories,
+licenses, bans and sources against [deny.toml](deny.toml).
 
 Run these checks from the workspace root:
 
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo deny --locked --all-features check
 cargo test --locked --workspace
 ```
 
