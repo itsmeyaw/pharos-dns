@@ -1,18 +1,51 @@
 # Pharos
 
-Pharos is a performance-first Rust DNS server and a Corefile-compatible successor to CoreDNS v1.15.0.
+Pharos is a DNS server written in Rust. It reads CoreDNS Corefiles and targets
+compatibility with CoreDNS v1.15.0.
 
-Migrating from CoreDNS? See the [migration guide](MIGRATION.md) and
-[compatibility document](docs/compatibility.md).
+Moving from CoreDNS? Start with the [migration guide](https://github.com/itsmeyaw/pharos-dns/blob/main/MIGRATION.md)
+and check the [compatibility notes](https://github.com/itsmeyaw/pharos-dns/blob/main/crates/pharos/compatibility.md)
+for differences that affect your configuration.
+
+## Try it locally
+
+From a [source checkout](https://github.com/itsmeyaw/pharos-dns) with Rust
+installed, serve one record on loopback port 1053. This Corefile reads only the
+inline address and sends no queries upstream.
+
+```sh
+cargo run --locked -p pharos-dns -- --conf stdin <<'EOF'
+.:1053 {
+    bind 127.0.0.1
+    hosts /dev/null {
+        192.0.2.10 hello.example
+        reload 0
+    }
+}
+EOF
+```
+
+In a second terminal:
+
+```sh
+dig @127.0.0.1 -p 1053 hello.example. A +short
+# 192.0.2.10
+```
+
+Stop the server with `Ctrl-C`. The command above builds `target/debug/pharos`.
+To use your own Corefile, validate it before starting the server:
+
+```sh
+target/debug/pharos check --conf Corefile
+target/debug/pharos --conf Corefile
+```
 
 ## Transports
 
-Pharos serves UDP, TCP, DNS over TLS (`tls://`), DNS over HTTPS (`https://`), DNS over HTTP/3 (`https3://`), DNS over QUIC (`quic://`) and gRPC (`grpc://`) Listeners, and `proxyproto` accepts PROXY headers on all of them. `forward` reaches `tls://`, `quic://` and `https://` Upstreams, and `grpc` forwards over gRPC. `cargo xtask diff` compares each against CoreDNS v1.15.0; see [tests/differential](tests/differential/README.md).
-
-## Git hooks
-
-Run `git config core.hooksPath .githooks` once after cloning. The pre-commit hook runs
-`cargo fmt` and re-stages staged `.rs` files.
+Pharos accepts DNS over UDP, TCP, TLS (`tls://`), HTTPS (`https://`), HTTP/3
+(`https3://`), QUIC (`quic://`), and gRPC (`grpc://`). The `proxyproto` Plugin
+accepts PROXY headers on all of these Listeners. For encrypted Upstreams,
+`forward` supports TLS, QUIC, and HTTPS. The `grpc` Plugin forwards over gRPC.
 
 ## Container image
 
@@ -25,19 +58,25 @@ docker buildx build --load -t pharos:local \
   --build-arg VERSION="$version" --build-arg REVISION="$(git rev-parse HEAD)" .
 ```
 
-The image runs as UID/GID 65532 with a read-only root filesystem supported.
-For an example Kubernetes installation see `deploy/kubernetes/pharos.yaml`.
+The image runs as UID/GID 65532 and supports a read-only root filesystem.
+Use a trusted builder and keep its caches separate from untrusted builds.
 
-## Kubernetes end-to-end test
+## Kubernetes
 
-`cargo xtask e2e` needs Docker Buildx with Linux containers, kind and kubectl. It
-builds the host image, creates a `pharos-e2e` kind cluster, compares stock
-CoreDNS with an in-place Pharos migration, checks probes and Reload, and
-deletes the cluster on exit. It refuses to replace an existing cluster with
-that name. Use `cargo xtask e2e --keep` to retain it and its kubeconfig for
-debugging. Normalized baseline answers are saved in `target/e2e/coredns.txt`.
-The test requires access to public container registries and DNS.
-For a source snapshot without Git metadata, set `PHAROS_IMAGE_REVISION` to the
-source commit for the image's revision label.
-After an interrupted run, remove any remaining cluster with
-`kind delete cluster --name pharos-e2e`.
+The [example manifest](https://github.com/itsmeyaw/pharos-dns/blob/main/deploy/kubernetes/pharos.yaml)
+creates a `kube-dns` Service for a new installation. Set the cluster DNS IP and
+replace `pharos:local` with an image your nodes can pull. Pin its digest in
+production. The Service also exposes metrics on TCP port 9153; limit access to
+your monitoring clients.
+
+For an existing cluster, follow the [in-place migration steps](https://github.com/itsmeyaw/pharos-dns/blob/main/MIGRATION.md#deployment)
+to preserve your current Service and configuration.
+
+## Contributing
+
+See [Contributing](https://github.com/itsmeyaw/pharos-dns/blob/main/CONTRIBUTING.md)
+for prerequisites, checks, CoreDNS comparisons, and Kubernetes tests.
+[Report security issues privately](https://github.com/itsmeyaw/pharos-dns/security/advisories/new).
+
+Pharos is licensed under [Apache-2.0](https://github.com/itsmeyaw/pharos-dns/blob/main/LICENSE).
+See [third-party notices](https://github.com/itsmeyaw/pharos-dns/blob/main/THIRD_PARTY_NOTICES).
