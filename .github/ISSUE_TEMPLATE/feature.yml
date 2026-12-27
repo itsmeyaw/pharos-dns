@@ -1,0 +1,28 @@
+name: Feature request
+description: Propose a new capability or a change to existing behavior.
+labels: [enhancement, needs-triage]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [Report security issues privately](https://github.com/itsmeyaw/pharos-dns/security/advisories/new).
+        Use synthetic DNS examples and remove credentials and identifying data.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe your use case, the current limitation, and any workaround.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What behavior would solve the problem?
+      description: A small Corefile or an example query and desired response helps.
+    validations:
+      required: true
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: Compatibility considerations
+      description: Link relevant CoreDNS behavior or standards and describe any impact on existing deployments.

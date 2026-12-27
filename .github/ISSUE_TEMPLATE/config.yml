@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/itsmeyaw/pharos-dns/security/advisories/new
+    about: Share suspected vulnerabilities directly with the maintainers.
+  - name: Ask a configuration or usage question
+    url: https://github.com/itsmeyaw/pharos-dns/discussions
+    about: Discuss Corefiles, migration, and deployment with the community.

@@ -1,0 +1,40 @@
+name: Bug report
+description: Report unexpected DNS behavior, a crash, or a compatibility problem.
+labels: [bug, needs-triage]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report will be public. [Report security issues privately](https://github.com/itsmeyaw/pharos-dns/security/advisories/new).
+        Replace real domains, client addresses, and zone data with examples. Remove credentials, keys, and tokens from configuration and logs.
+  - type: input
+    id: version
+    attributes:
+      label: Pharos version or commit
+      description: Run `pharos --version` or provide the image digest.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the OS, architecture, deployment method, and Kubernetes version if relevant.
+  - type: textarea
+    id: corefile
+    attributes:
+      label: Minimal sanitized Corefile
+      render: text
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the exact query command, record type, and transport when relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+      description: Include sanitized output. For compatibility issues, give the CoreDNS version and its response to the same query.
+    validations:
+      required: true
