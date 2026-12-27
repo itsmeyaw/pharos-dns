@@ -1,2 +1,16 @@
-target/
-.git
+# Send workspace inputs to the builder. Keep local reports and test keys out.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!.cargo/config.toml
+!README.md
+!LICENSE
+!THIRD_PARTY_NOTICES
+!crates
+!xtask
+crates/*/tests
+crates/pharos-proto/fuzz
+**/target
+**/.git
+**/.env*

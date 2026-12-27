@@ -83,7 +83,10 @@ cmd_run() {
   name=$(basename "$root") # one remote dir + target dir per worktree
   cd "$root"
   # shortcut: .git is not synced (build scripts needing git history will fail), add it if one does
-  rsync -az --delete --exclude /target --exclude .git \
+  # Keep local reports and credentials off the shared builder.
+  rsync -az --delete --exclude .git --exclude-from=.gitignore \
+    --exclude '/crates/pharos-proto/fuzz/target/' --exclude '/crates/pharos-proto/fuzz/artifacts/' \
+    --exclude '/crates/pharos-proto/fuzz/corpus/' --exclude '/crates/pharos-proto/fuzz/coverage/' \
     -e "ssh ${SSH_OPTS[*]}" --rsync-path="mkdir -p wt/$name && rsync" \
     ./ "admin@$(host):wt/$name/"
   # tests write scratch files to <root>/target, which rsync excludes
