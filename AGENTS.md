@@ -13,7 +13,7 @@ Cargo workspace (`crates/*` + `xtask`, `crates/pharos-proto/fuzz` is excluded).
 - `xtask/` - dev automation, including `e2e/`.
 - `tests/` - `differential/` (vs CoreDNS) and `fixtures/`.
 - `deploy/kubernetes/` - Kubernetes manifests. `Dockerfile` at the root.
-- `docs/` - `adr/` (decisions), `agents/` (agent skill config), plus `benchmarks.md`, `compatibility.md`, `conformance.md`.
+- `docs/` - `adr/` (decisions), `agents/` (agent skill config), plus `benchmarks.md` and `compatibility.md`.
 - Root: `GLOSSARY.md` (domain terms), `CODING_STANDARDS.md`, `MIGRATION.md`, `deny.toml`, `rust-toolchain.toml`.
 
 Each crate follows `src/` (code), `tests/` (integration tests), and `CHANGELOG.md`.

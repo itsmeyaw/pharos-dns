@@ -6,6 +6,10 @@ Set `PHAROS_DIFF_SCENARIOS=name1,name2` to run only those scenarios.
 is `target/coredns/v1.15.0/coredns`. `cargo xtask diff --self-test` deliberately
 changes a Response and succeeds only when it detects that injected mismatch.
 
+When adapting a CoreDNS Plugin README example, replace external Upstreams
+and machine-specific paths with local fixtures. Record any skipped behavior
+and the reason here. Keep dated coverage inventories local.
+
 Each scenario is a directory containing:
 
 - `Corefile`: the same configuration for both processes; `{port}` is replaced

@@ -1,3 +1,11 @@
 /target
 .DS_Store
 AGENTS.local.md
+/.code-review-graph/
+.env
+.env.*
+/tests/fixtures/tls/*.key.tmp
+
+# Keep point-in-time audit results local.
+/docs/conformance.md
+/tests/differential/AUDIT.md
