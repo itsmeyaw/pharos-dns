@@ -5,23 +5,18 @@
 
 use std::{
     collections::BTreeMap,
-    fmt,
     io::{self, ErrorKind},
-    marker::PhantomData,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
+use noyalib::{DuplicateKeyPolicy, ParserConfig, Value};
 use pharos_server::{
     basic_auth::BasicAuth,
     http::Security,
     tls::{ClientAuth, Curve, Restrictions, ServerOptions, ServerTls, Version},
 };
-use serde::{
-    Deserialize, Deserializer,
-    de::{self, MapAccess, Visitor},
-};
-use serde_yaml_ng::Value;
+use serde::{Deserialize, Deserializer};
 
 // exporter-toolkit v0.20.0 web/handler.go extraHTTPHeaders: the headers a file may set, with the
 // values allowed for each (none listed means any value).
@@ -39,7 +34,7 @@ struct File {
     tls_server_config: Option<Tls>,
     http_server_config: Option<Http>,
     rate_limit: Option<RateLimit>,
-    #[serde(deserialize_with = "unique")]
+    #[serde(deserialize_with = "null_as_empty")]
     basic_auth_users: BTreeMap<String, String>,
 }
 
@@ -67,7 +62,7 @@ struct Tls {
 #[serde(deny_unknown_fields, default)]
 struct Http {
     http2: bool,
-    #[serde(deserialize_with = "unique")]
+    #[serde(deserialize_with = "null_as_empty")]
     headers: BTreeMap<String, String>,
 }
 
@@ -88,34 +83,11 @@ struct RateLimit {
     interval: Option<Value>,
 }
 
-// yaml.v2 UnmarshalStrict: a repeated key in a mapping is an error.
-fn unique<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+// exporter-toolkit v0.20.0 web/handler.go: null user and header maps have no entries.
+fn null_as_empty<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<BTreeMap<String, V>, D::Error> {
-    struct Unique<V>(PhantomData<V>);
-    impl<'de, V: Deserialize<'de>> Visitor<'de> for Unique<V> {
-        type Value = BTreeMap<String, V>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("a mapping")
-        }
-
-        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(BTreeMap::new())
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut out = BTreeMap::new();
-            while let Some((key, value)) = map.next_entry::<String, V>()? {
-                if out.contains_key(&key) {
-                    return Err(de::Error::custom(format!("key {key:?} already set in map")));
-                }
-                out.insert(key, value);
-            }
-            Ok(out)
-        }
-    }
-    deserializer.deserialize_any(Unique(PhantomData))
+) -> Result<BTreeMap<String, String>, D::Error> {
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -125,8 +97,12 @@ fn invalid(message: impl Into<String>) -> io::Error {
 /// Read, validate and apply the configuration file, like `web.Validate` followed by `web.Serve`.
 pub(crate) fn load(path: &Path) -> io::Result<Security> {
     let text = std::fs::read_to_string(path)?;
+    // yaml.v2 UnmarshalStrict: a repeated key in a mapping is an error.
+    let config = ParserConfig::serde_yaml_compat()
+        .plain_scalar_strings(true)
+        .duplicate_key_policy(DuplicateKeyPolicy::Error);
     // exporter-toolkit v0.20.0 getConfig: yaml.UnmarshalStrict rejects unknown fields; an empty file is valid.
-    let file = serde_yaml_ng::from_str::<Option<File>>(&text)
+    let file = noyalib::from_str_with_config::<Option<File>>(&text, &config)
         .map_err(|error| invalid(format!("{}: {error}", path.display())))?
         .unwrap_or_default();
     let http = file.http_server_config.unwrap_or_default();
@@ -161,7 +137,7 @@ pub(crate) fn load(path: &Path) -> io::Result<Security> {
 
 fn is_zero(value: &Value) -> bool {
     match value {
-        Value::Number(number) => number.as_f64() == Some(0.0),
+        Value::Number(number) => number.as_f64() == 0.0,
         // Go time.ParseDuration: a zero number with an optional unit.
         Value::String(text) => {
             let number = text.trim_end_matches(['n', 'u', 'µ', 'μ', 'm', 's', 'h']);

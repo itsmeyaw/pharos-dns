@@ -112,6 +112,6 @@ After the report is written, one **citer** per crate (plus one for `xtask/` + `t
    - Only the non-conformant rows: **Deviation**, **Violation**, **Partial** and **Missing**. Ledgers stay in the fragments.
    - One `## RFC NNNN: Title` (or `## KEP-NNNN: Title`, `## Kubernetes DNS spec`) section per document with at least one such row, ordered by RFC number then KEPs, each holding its table sorted by section number. A document with none appears only in the summary table.
    - Final `## Unmapped code` table, if it has rows.
-   Done when every non-conformant fragment row appears exactly once and the summary counts match the fragments. Commit the report on its own.
+   Done when every non-conformant fragment row appears exactly once and the summary counts match the fragments. Keep this ignored report local.
 7. **Cite**. Collect every Cite line from the fragments, drop duplicates (both sweeps can propose the same one; keep the clearer comment), group them by crate, and dispatch level 4. Done when every Cite line is applied or reported stale, `git diff -U0 | rg '^[+-][^+-]' | rg -v '^[+-]\s*//'` prints nothing (only comment lines changed), and `cargo check --workspace --all-targets` passes. Commit once per crate.
 8. Report to the user: path, summary table, the list of **Violation** and **Missing** rows, the number of citations added or corrected, and any stale Cite lines.

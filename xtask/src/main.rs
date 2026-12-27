@@ -275,7 +275,7 @@ fn check() -> ExitCode {
             "warnings",
         ],
         &["test", "--workspace"],
-        &["deny", "check"],
+        &["deny", "--locked", "--all-features", "check"],
     ] {
         if let Err(message) = run_cargo(args) {
             eprintln!("{message}");

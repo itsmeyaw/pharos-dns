@@ -1,4 +1,6 @@
 [advisories]
+# Include transitive dependencies even when cargo-deny defaults to direct ones.
+unmaintained = "all"
 ignore = []
 
 [licenses]
