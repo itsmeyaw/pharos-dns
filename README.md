@@ -69,6 +69,10 @@ replace `pharos:local` with an image your nodes can pull. Pin its digest in
 production. The Service also exposes metrics on TCP port 9153; limit access to
 your monitoring clients.
 
+The example follows kubeadm's `pods insecure` setting. Pharos can answer a
+Pod DNS query using the IP in the name without checking that a matching Pod
+exists. Use `pods verified` to check the IP against Pods in that namespace.
+
 For an existing cluster, follow the [in-place migration steps](https://github.com/itsmeyaw/pharos-dns/blob/main/MIGRATION.md#deployment)
 to preserve your current Service and configuration.
 
