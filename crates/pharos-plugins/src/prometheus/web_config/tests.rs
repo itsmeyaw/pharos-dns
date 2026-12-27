@@ -31,7 +31,12 @@ fn rejects(text: &str) -> io::Error {
 // exporter-toolkit v0.20.0 web/tls_config_test.go TestYAMLFiles.
 #[test]
 fn empty_file_is_plain_http_without_credentials() {
-    for text in ["", "# comment only\n", "tls_server_config:\n"] {
+    for text in [
+        "",
+        "# comment only\n",
+        "tls_server_config:\n",
+        "basic_auth_users: null\nhttp_server_config:\n  headers: ~\n",
+    ] {
         let security = accepts(text);
         assert!(security.tls.is_none(), "{text}");
         assert!(security.basic_auth.is_none(), "{text}");
@@ -51,7 +56,21 @@ fn missing_file_junk_and_unknown_keys_are_errors() {
     rejects("hWkNKCp3fvIx3jKnsaBI\nTuEjdwNS8A2vYdFbiKqr\n");
     rejects("tls_server_config:\n  cert_filse: server.crt\n");
     rejects("surprise: 1\n");
-    rejects("basic_auth_users:\n  u: x\n  u: y\n");
+}
+
+// yaml.v2 UnmarshalStrict: duplicates fail even when both values are valid.
+#[test]
+fn duplicate_fields_users_and_headers_are_errors() {
+    rejects("http_server_config:\n  http2: true\n  http2: false\n");
+    rejects(&format!("basic_auth_users:\n  u: {HASH}\n  u: {HASH}\n"));
+    rejects(
+        "http_server_config:\n  headers:\n    X-Frame-Options: deny\n    X-Frame-Options: sameorigin\n",
+    );
+}
+
+#[test]
+fn a_second_document_cannot_silently_drop_authentication() {
+    rejects(&format!("{{}}\n---\nbasic_auth_users:\n  u: {HASH}\n"));
 }
 
 #[test]

@@ -24,7 +24,7 @@ aws-runtime = { version = "1", default-features = false, optional = true }
 aws-sdk-route53 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 aws-sdk-secretsmanager = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
-serde_yaml_ng = { version = "0.10", optional = true }
+noyalib = { version = "0.0.65", default-features = false, features = ["std"], optional = true }
 serde_json = { version = "1", optional = true }
 regex = { version = "1", optional = true }
 regex-automata = "0.4"
@@ -131,7 +131,7 @@ plugin-ready = []
 plugin-health = []
 plugin-pprof = ["dep:pprof"]
 plugin-shed = []
-plugin-prometheus = ["dep:serde", "dep:serde_yaml_ng"]
+plugin-prometheus = ["dep:serde", "dep:noyalib"]
 plugin-errors = ["dep:regex"]
 plugin-log = []
 plugin-dnstap = ["plugin-log"]
