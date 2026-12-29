@@ -21,7 +21,8 @@ ARG VERSION=0.1.0
 ARG REVISION=unknown
 ENV PHAROS_REVISION=$REVISION
 # Zig's linker rejects Rust's A53 erratum flag; rust-lld applies the fix.
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+# Cargo's package lock is outside the registry mount, so parallel platform builds need sharing=locked.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
     actual="$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}' Cargo.toml)" \
