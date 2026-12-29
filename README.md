@@ -126,7 +126,7 @@ Keep your Corefile, ports and probes. Change the image and one flag:
    - name: coredns
 -    image: registry.k8s.io/coredns/coredns:v1.15.0
 -    args: ["-conf", "/etc/coredns/Corefile"]
-+    image: <your-registry>/pharos:<tag>
++    image: ghcr.io/itsmeyaw/pharos:v0.4.1
 +    args: ["--conf", "/etc/coredns/Corefile"]
 ```
 
@@ -149,8 +149,13 @@ covers the rest.
 
 ## Run it in Kubernetes
 
-There is no published image yet, so build one from a checkout. You need Docker
-Buildx and Cargo.
+Each release publishes an image for `linux/amd64` and `linux/arm64`:
+
+```sh
+docker pull ghcr.io/itsmeyaw/pharos:v0.4.1
+```
+
+To build your own from a checkout, you need Docker Buildx and Cargo.
 
 ```sh
 git clone https://github.com/itsmeyaw/pharos-dns && cd pharos-dns
@@ -166,7 +171,7 @@ filesystem. For a multi-platform image, replace `--load` with
 
 For a new cluster, open
 [`deploy/kubernetes/pharos.yaml`](https://github.com/itsmeyaw/pharos-dns/blob/main/deploy/kubernetes/pharos.yaml),
-set `image` to one your nodes can pull and `clusterIP` to your cluster DNS
+set `image` to `ghcr.io/itsmeyaw/pharos:v0.4.1` and `clusterIP` to your cluster DNS
 address, then apply it:
 
 ```sh
@@ -177,7 +182,7 @@ kubectl apply -f deploy/kubernetes/pharos.yaml
 > The manifest creates a `kube-dns` Service. If your cluster already has DNS,
 > don't apply it. Follow the [in-place migration](https://github.com/itsmeyaw/pharos-dns/blob/main/MIGRATION.md#deployment) instead.
 
-Before production, build on a machine you trust, pin the image digest and limit
+Before production, pin the image digest and limit
 who can reach the metrics on port 9153. The manifest also uses kubeadm's `pods insecure`, which answers Pod
 names from the IP in the name without checking that the Pod exists. Use
 `pods verified` if you want that check.
