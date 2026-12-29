@@ -31,6 +31,9 @@ jobs:
       matrix:
         # Go and Python exist only as test fixtures, JavaScript only in .agents.
         language: [actions, rust]
+    env:
+      # Skip inline #[cfg(test)] modules, which paths-ignore cannot reach.
+      CODEQL_EXTRACTOR_RUST_OPTION_CARGO_CFG_OVERRIDES: '-test'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
