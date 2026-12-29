@@ -119,7 +119,7 @@ mod acl {
 
 #[path = "allocations"]
 mod whoami {
-    #[path = "allocations.rs"]
+    #[path = "whoami_allocations.rs"]
     mod allocations;
 }
 

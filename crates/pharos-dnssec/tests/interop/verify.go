@@ -24,11 +24,11 @@ func main() {
 			continue
 		}
 		fields := strings.Fields(line[at:])
-		alg, err := strconv.Atoi(fields[1])
+		alg, err := strconv.ParseUint(fields[1], 10, 8)
 		if err != nil {
 			panic(err)
 		}
-		tag, err := strconv.Atoi(fields[2])
+		tag, err := strconv.ParseUint(fields[2], 10, 16)
 		if err != nil {
 			panic(err)
 		}
