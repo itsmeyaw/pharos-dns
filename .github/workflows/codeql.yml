@@ -22,7 +22,7 @@ jobs:
     name: analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
     # CodeQL can loop on unusual module layouts; do not hold a runner for the 6 h default.
-    timeout-minutes: 45
+    timeout-minutes: 20
     permissions:
       contents: read
       security-events: write
