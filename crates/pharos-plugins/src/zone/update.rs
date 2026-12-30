@@ -138,6 +138,14 @@ impl Zone {
             // RFC 2136 §3.4.2.6: Map Update CLASS and TYPE to add and delete operations.
             // RFC 2136 §3.4.2.2: Add each Update RR whose class matches the Zone class.
             match update.class {
+                // RFC 6672 §2.4: no RR may be added below a DNAME owner; ignore it, as §5.2
+                // ignores a CNAME clash.
+                Class::IN
+                    if records.iter().any(|rr| {
+                        rr.rtype == Type::DNAME
+                            && rr.owner != update.owner
+                            && update.owner.is_subdomain_of(&rr.owner)
+                    }) => {}
                 // RFC 3007 §4.4: Secure dynamic updates may change the Zone SOA.
                 // RFC 2136 §1.1.5: An SOA update replaces the single SOA RR for its owner.
                 Class::IN if update.rtype == Type::SOA => {

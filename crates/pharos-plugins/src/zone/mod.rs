@@ -191,20 +191,32 @@ impl Zone {
 
     /// Build an immutable Zone from owned, uncompressed master-file records.
     pub fn from_records(apex: Name, records: Vec<ZoneRecord>) -> Result<Self, String> {
-        Self::from_records_inner(apex, records, false)
+        // RFC 6672 §2.4: refuse to load data below a DNAME owner.
+        Self::from_records_inner(apex, records, false, false)
+    }
+
+    // RFC 5936 §3.5: a transferred Zone may hold names that a DNAME occludes.
+    #[cfg(feature = "plugin-secondary")]
+    pub(crate) fn from_transferred_records(
+        apex: Name,
+        records: Vec<ZoneRecord>,
+    ) -> Result<Self, String> {
+        Self::from_records_inner(apex, records, false, true)
     }
 
     pub(crate) fn from_dynamic_records(
         apex: Name,
         records: Vec<ZoneRecord>,
     ) -> Result<Self, String> {
-        Self::from_records_inner(apex, records, true)
+        // RFC 6672 §5.2: adding a DNAME occludes the names below it.
+        Self::from_records_inner(apex, records, true, true)
     }
 
     fn from_records_inner(
         apex: Name,
         mut records: Vec<ZoneRecord>,
         allow_empty: bool,
+        allow_occluded: bool,
     ) -> Result<Self, String> {
         // RFC 4343 §4.2: Preserve the supplied apex spelling until SOA owner is known.
         let mut apex = apex;
@@ -475,20 +487,6 @@ impl Zone {
         {
             return Err("DNAME conflicts with other data".into());
         }
-        // RFC 6672 §2.4: A DNAME owner cannot have data at any descendant.
-        let dname_owners: std::collections::HashSet<_> = dnames.keys().cloned().collect();
-        for record in &records {
-            let mut suffix = record.owner.as_wire();
-            while suffix[0] != 0 {
-                suffix = &suffix[1 + usize::from(suffix[0])..];
-                let ancestor = NameRef::parse(suffix, 0)
-                    .map_err(|error| error.to_string())?
-                    .to_name();
-                if dname_owners.contains(&ancestor) {
-                    return Err("Zone data exists below DNAME owner".into());
-                }
-            }
-        }
         for record in &records {
             let (offset, error) = match record.rtype {
                 Type::PTR => (Some(0), "PTR target is a CNAME alias"),
@@ -508,6 +506,7 @@ impl Zone {
                 return Err(error.into());
             }
         }
+        let dname_owners: std::collections::HashSet<_> = dnames.keys().cloned().collect();
         let mut nodes: BTreeMap<Name, ZoneNode> = BTreeMap::new();
         // RFC 1034 §3.1: ancestors may exist as empty nonterminals.
         // RFC 4592 §2.2.2: A node with descendants exists even without RRsets.
@@ -520,6 +519,14 @@ impl Zone {
                             covered == Type::SOA.0.to_be_bytes()
                                 || covered == Type::NS.0.to_be_bytes()
                         }));
+            // RFC 5936 §3.5: occluded records stay in `records` for AXFR, out of the lookup index.
+            if occluded(&record.owner, &dname_owners)? {
+                // RFC 6672 §2.4: A DNAME owner cannot have data at any descendant.
+                if !allow_occluded {
+                    return Err("Zone data exists below DNAME owner".into());
+                }
+                continue;
+            }
             // RFC 4592 §2.1.3: Wildcard names may have descendants and nested asterisks.
             let mut suffix = record.owner.as_wire();
             loop {
@@ -591,7 +598,8 @@ impl Zone {
 
     // RFC 1712 §5: Return GPOS data only when stored for the queried owner.
     // RFC 2181 §5.3.2: Keep parent- and child-zone NXT records in separate Zone stores.
-    /// Find the records at an owner and type, without allocating.
+    /// Find the records at an owner and type, without allocating. Records that a DNAME occludes
+    /// are not found.
     pub fn rrset(&self, name: NameRef<'_>, kind: Type) -> impl Iterator<Item = &ZoneRecord> {
         let mut wire = [0; 255];
         self.records_at(expand(name, &mut wire), kind)
@@ -722,6 +730,22 @@ fn expand<'a>(name: NameRef<'_>, wire: &'a mut [u8; 255]) -> &'a [u8] {
     }
     wire[len] = 0;
     &wire[..len + 1]
+}
+
+// RFC 6672 §2.4: names strictly below a DNAME owner are occluded.
+fn occluded(owner: &Name, dname_owners: &std::collections::HashSet<Name>) -> Result<bool, String> {
+    if dname_owners.is_empty() {
+        return Ok(false);
+    }
+    let mut suffix = owner.as_wire();
+    while suffix[0] != 0 {
+        suffix = &suffix[1 + usize::from(suffix[0])..];
+        let ancestor = NameRef::parse(suffix, 0).map_err(|error| error.to_string())?;
+        if dname_owners.contains(&ancestor.to_name()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn soa_serial(soa: &ZoneRecord) -> Option<u32> {
