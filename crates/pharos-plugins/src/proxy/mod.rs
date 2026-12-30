@@ -280,6 +280,24 @@ pub(crate) fn has_transaction_security(message: &Message<'_>) -> bool {
     message.additionals().any(|record| is_signature(&record))
 }
 
+/// Whether the Query asks for a zone transfer, whose Response is a sequence of Messages.
+pub(crate) fn is_transfer(request: &Message<'_>) -> bool {
+    request.question_count() == 1
+        && request
+            .questions()
+            .any(|question| matches!(question.qtype, Type::AXFR | Type::IXFR))
+}
+
+/// Whether sending `request` over DoQ would break its signature.
+pub(crate) fn doq_breaks_signature(request: &Message<'_>) -> bool {
+    // RFC 9250 §4.2.1, RFC 2931 §3.1: the zero Message ID breaks a SIG(0).
+    // RFC 9250 §5.5.2, RFC 8945 §5.5: DoQ forbids edns-tcp-keepalive, which a signed Query cannot lose.
+    request
+        .additionals()
+        .any(|record| record.rtype == Type::SIG && is_signature(&record))
+        || has_keepalive(request) && has_transaction_security(request)
+}
+
 pub(crate) fn should_preserve_signed_response(query_signed: bool, response: &Message<'_>) -> bool {
     // RFC 8945 §5.5, RFC 2931 §3.1: Preserve a signed Response only for a signed forwarded Query.
     query_signed && has_transaction_security(response)
@@ -1013,6 +1031,11 @@ impl Proxy {
     pub fn down(&self) -> bool {
         self.health.down()
     }
+
+    /// Whether this Upstream is reached over DoQ.
+    pub(crate) fn uses_quic(&self) -> bool {
+        self.quic.is_some()
+    }
     pub async fn exchange(
         &self,
         query: &[u8],
@@ -1311,21 +1334,13 @@ impl Proxy {
             return Err(Error::InvalidRequest);
         }
         // CoreDNS v1.15.0 plugin/pkg/proxy/doq.go exchange: zone transfers need a multi-message Response DoQ here lacks.
-        if request.question_count() == 1
-            && request
-                .questions()
-                .any(|question| matches!(question.qtype, Type::AXFR | Type::IXFR))
-        {
+        if is_transfer(&request) || doq_breaks_signature(&request) {
             return Err(Error::UnsupportedRequest);
         }
         // RFC 8945 §4.2: TSIG carries the Original ID, so its MAC survives the zero ID but no other edit.
         let tsig = request
             .additionals()
             .any(|record| record.rtype == Type::TSIG);
-        // RFC 9250 §5.5.2: DoQ forbids edns-tcp-keepalive, which a TSIG-signed Query cannot lose.
-        if tsig && has_keepalive(&request) {
-            return Err(Error::UnsupportedRequest);
-        }
         response[..query.len()].copy_from_slice(query);
         // RFC 9250 §4.2.1: the DoQ Message ID is zero.
         response[..2].fill(0);

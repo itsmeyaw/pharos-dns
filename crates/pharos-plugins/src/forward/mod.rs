@@ -478,6 +478,24 @@ impl Plugin for Forward {
                 }
                 Policy::Sequential => {}
             }
+            // A DoQ Upstream that cannot carry a signed Query has not failed: leave it out of this Query's order.
+            // RFC 5936 §2.2: not for a transfer, of which only the first Message is relayed.
+            if query_signed
+                && proxy::doq_breaks_signature(&cx.query)
+                && !proxy::is_transfer(&cx.query)
+            {
+                order.retain(|&upstream| {
+                    !stanza.proxies[upstream]
+                        .proxy
+                        .as_ref()
+                        .is_some_and(Proxy::uses_quic)
+                });
+                if order.is_empty() {
+                    // RFC 1035 §4.1.1: NOTIMP when the server does not support the requested kind of Query.
+                    return Outcome::Unanswered(Rcode::NOTIMP);
+                }
+            }
+            let count = order.len();
             // CoreDNS v1.15.0 plugin/forward/forward.go ServeDNS: the time of the first Query to an Upstream is the dnstap query time.
             #[cfg(feature = "plugin-dnstap")]
             let tapped_at = (!self.taps.is_empty()).then(std::time::SystemTime::now);
@@ -499,7 +517,7 @@ impl Plugin for Forward {
                 ..stanza.options
             };
             upstream_attempts.clear();
-            upstream_attempts.resize(count, 0);
+            upstream_attempts.resize(stanza.proxies.len(), 0);
             let mut i = 0;
             let mut fails = 0;
             let mut failovers = 0;
@@ -517,6 +535,10 @@ impl Plugin for Forward {
                     .any(|&upstream| upstream_attempts[upstream] < attempt_limit)
             {
                 if i == count {
+                    // With an Upstream left out, each of the others gets the Query once.
+                    if count < stanza.proxies.len() {
+                        break;
+                    }
                     i = 0;
                     fails = 0;
                 }
@@ -534,7 +556,7 @@ impl Plugin for Forward {
                     if stanza.failfast {
                         break;
                     }
-                    upstream_index = random(count);
+                    upstream_index = order[random(count)];
                     upstream = &stanza.proxies[upstream_index];
                 }
                 if upstream_attempts[upstream_index] >= attempt_limit {

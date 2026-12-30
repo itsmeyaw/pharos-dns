@@ -255,6 +255,21 @@ async fn a_tsig_query_with_keepalive_is_refused_before_dialing() {
     assert_eq!(server.accepted.load(Ordering::SeqCst), 0);
 }
 
+// RFC 9250 §4.2.1, RFC 2931 §3.1: the zero Message ID would break a SIG(0).
+#[tokio::test]
+async fn a_sig0_query_is_refused_before_dialing() {
+    let server = echo();
+    // ARCOUNT 1: a root SIG RR with Type Covered 0, a root signer and four signature octets.
+    let mut request = query(0x1234, EXAMPLE, &[]);
+    request[11] = 1;
+    request.extend_from_slice(&[0, 0, 24, 0, 255, 0, 0, 0, 0, 0, 23]);
+    request.extend_from_slice(&[0; 19]);
+    request.extend_from_slice(&[1; 4]);
+    let result = exchange(&proxy(&server, "localhost"), &request).await;
+    assert!(matches!(result, Err(Error::UnsupportedRequest)));
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn doq_upstream_ignores_force_tcp_and_prefer_udp() {
     let server = echo();
