@@ -334,26 +334,6 @@ impl Dnssec {
             (Section::Additional, message.additionals()),
         ] {
             let records: Vec<_> = records.collect();
-            // RFC 4035 §3.1.3: Put denial proofs and their signatures in Authority, not Answer.
-            // RFC 9824 §3.1: Place the synthetic NSEC owned by the QNAME in Authority and sign it.
-            if section == Section::Authority
-                && let Some(lie) = &lie
-            {
-                let rr = lie.answers().next().ok_or(Error::InvalidQuery)?;
-                let data = rr.data().map_err(|_| Error::InvalidQuery)?;
-                let added = builder
-                    .record_with(section, rr.name, rr.rtype, rr.class, rr.ttl, |writer| {
-                        data.write(writer)
-                    })
-                    .map_err(Error::Build)?;
-                required_tc |= !added;
-                // RFC 4470 §3: Sign each generated NSEC with every DNSKEY algorithm.
-                let (signed, omitted) =
-                    self.sign_set(&mut builder, section, &[rr], zone, now, rr.ttl)?;
-                required_tc |= omitted;
-                signed_sets += usize::from(signed);
-                attempted_sets += 1;
-            }
             if section == Section::Additional {
                 // RFC 2181 §9: Emit each optional Additional RRset whole or omit it whole.
                 for (i, rr) in records.iter().enumerate() {
@@ -561,6 +541,27 @@ impl Dnssec {
                     required_tc |= omitted;
                     attempted_sets += 1;
                 }
+            }
+            // RFC 4035 §3.1.3: Put denial proofs and their signatures in Authority, not Answer.
+            // RFC 9824 §3.1: Place the synthetic NSEC owned by the QNAME in Authority and sign it.
+            // RFC 4035 §3.1.4: the NS RRset precedes the NSEC RRset and its RRSIGs.
+            if section == Section::Authority
+                && let Some(lie) = &lie
+            {
+                let rr = lie.answers().next().ok_or(Error::InvalidQuery)?;
+                let data = rr.data().map_err(|_| Error::InvalidQuery)?;
+                let added = builder
+                    .record_with(section, rr.name, rr.rtype, rr.class, rr.ttl, |writer| {
+                        data.write(writer)
+                    })
+                    .map_err(Error::Build)?;
+                required_tc |= !added;
+                // RFC 4470 §3: Sign each generated NSEC with every DNSKEY algorithm.
+                let (signed, omitted) =
+                    self.sign_set(&mut builder, section, &[rr], zone, now, rr.ttl)?;
+                required_tc |= omitted;
+                signed_sets += usize::from(signed);
+                attempted_sets += 1;
             }
         }
         let clear_additional_tc = !required_tc;

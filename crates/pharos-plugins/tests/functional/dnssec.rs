@@ -1217,6 +1217,18 @@ fn name(text: &str) -> Name {
     text.parse().unwrap()
 }
 
+// RFC 4035 §3.1.4: an unsigned referral places the NS RRset before the NSEC proof.
+#[cfg(feature = "plugin-file")]
+#[tokio::test]
+async fn referral_places_ns_before_the_nsec_proof() {
+    let wire = signed_zone_query(&name("sub.miek.nl."), Type::A).await;
+    let reply = Message::parse(&wire).unwrap();
+    assert_eq!(
+        reply.authorities().map(|rr| rr.rtype).collect::<Vec<_>>(),
+        [Type::NS, Type::NSEC, Type::RRSIG]
+    );
+}
+
 // RFC 9824 §3.1: a 254 or 255 octet name has no room for a \000 label, but still gets a proof.
 #[cfg(feature = "plugin-file")]
 #[tokio::test]
