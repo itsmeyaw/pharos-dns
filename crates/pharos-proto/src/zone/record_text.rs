@@ -244,6 +244,10 @@ pub fn parse_record_text<'b>(
     if matches!(class, Class::NONE | Class::ANY | Class(0)) {
         return Err(RecordTextError::Invalid);
     }
+    // RFC 3596 §2.1 and the other type definitions: see `Type::is_in_only`.
+    if class != Class::IN && rtype.is_in_only() {
+        return Err(RecordTextError::Invalid);
+    }
     rdata(rtype, &mut tokens, &mut out, origin)?;
     let rdata_len = out.len - owner_len;
     // RFC 1035 §4.2.2: a wire Message cannot exceed 65,535 octets.

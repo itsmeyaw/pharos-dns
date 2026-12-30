@@ -1,8 +1,8 @@
 use crate::{Name, Type};
 
 use super::{
-    base64, character_string, count, dnssec_algorithm, hex, length_bytes, name, number, put16,
-    put32, type_code, unescape,
+    base64, character_string, count, dnssec_algorithm, ds_digest_length, hex, length_bytes, name,
+    number, put16, put32, type_code, unescape,
 };
 
 pub(super) fn parse(
@@ -252,8 +252,11 @@ pub(super) fn parse(
                 num!(0, put16(&mut out, fields[0]))?;
                 // RFC 4431 §2: DLV uses the same algorithm and digest type values as DS.
                 out.push(num!(1, dnssec_algorithm(fields[1], true))?);
-                out.push(num!(2, number(fields[2]))?);
-                out.extend(binary(fields, 3, false, out.len(), &mut index)?);
+                let digest_type = num!(2, number(fields[2]))?;
+                out.push(digest_type);
+                let digest = binary(fields, 3, false, out.len(), &mut index)?;
+                ds_digest_length(digest_type, digest.len())?;
+                out.extend(digest);
             }
             // RFC 2535 §4.1: SIG uses the same field layout as RRSIG.
             // RFC 2535 §7.2: SIG signature is the last field, base64 in whitespace-split parts.
