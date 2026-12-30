@@ -64,7 +64,8 @@ pub struct Zone {
     negative_ttl: u32,
     pub(crate) records: Vec<ZoneRecord>,
     names: Vec<ZoneNode>,
-    tree: Vec<usize>,
+    // RFC 4035 §3.1.3.5: `names` indices of the NSEC owners, in canonical order.
+    nsec: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -113,20 +114,11 @@ fn mark_cname_loops(nodes: &mut [ZoneNode], records: &[ZoneRecord]) {
             let Some(target) = target else {
                 break;
             };
-            // RFC 1035 §3.1: Expand the borrowed target into bounded wire form for name lookup.
-            let mut target_wire = [0_u8; 255];
-            let mut target_len = 0;
-            for label in target.labels() {
-                target_wire[target_len] = label.len() as u8;
-                target_len += 1;
-                target_wire[target_len..target_len + label.len()].copy_from_slice(label);
-                target_len += label.len();
-            }
-            target_wire[target_len] = 0;
-            target_len += 1;
-            let Ok(next) = nodes.binary_search_by(|node| {
-                canonical_cmp(node.name.as_wire(), &target_wire[..target_len])
-            }) else {
+            let mut wire = [0; 255];
+            let target = expand(target, &mut wire);
+            let Ok(next) =
+                nodes.binary_search_by(|node| canonical_cmp(node.name.as_wire(), target))
+            else {
                 break;
             };
             if !nodes[next].types.contains_key(&Type::CNAME.0) {
@@ -566,10 +558,10 @@ impl Zone {
         }
         let mut names: Vec<_> = nodes.into_values().collect();
         mark_cname_loops(&mut names, &records);
-        let tree = names
+        let nsec = names
             .iter()
             .enumerate()
-            .filter_map(|(index, node)| node.tree.then_some(index))
+            .filter_map(|(index, node)| node.types.contains_key(&Type::NSEC.0).then_some(index))
             .collect();
         Ok(Self {
             apex,
@@ -577,7 +569,7 @@ impl Zone {
             negative_ttl,
             records,
             names,
-            tree,
+            nsec,
         })
     }
 
@@ -601,15 +593,8 @@ impl Zone {
     // RFC 2181 §5.3.2: Keep parent- and child-zone NXT records in separate Zone stores.
     /// Find the records at an owner and type, without allocating.
     pub fn rrset(&self, name: NameRef<'_>, kind: Type) -> impl Iterator<Item = &ZoneRecord> {
-        let mut wire = [0u8; 255];
-        let mut len = 0;
-        for label in name.labels() {
-            wire[len] = label.len() as u8;
-            len += 1;
-            wire[len..len + label.len()].copy_from_slice(label);
-            len += label.len();
-        }
-        self.records_at(&wire[..len + 1], kind)
+        let mut wire = [0; 255];
+        self.records_at(expand(name, &mut wire), kind)
     }
 
     // RFC 4343 §3: Owner lookup compares labels with ASCII case folding.
@@ -706,16 +691,37 @@ impl Zone {
         soa_serial(soa)
     }
 
+    // RFC 4035 §3.1.3.5: the last NSEC owner before `name`; glue has none (§2.3).
+    // RFC 4034 §4.1.1: it denies `name` only if its next name sorts after it, or wraps.
     pub(crate) fn previous_nsec(&self, name: &[u8]) -> Option<&ZoneRecord> {
-        let end = self.tree.partition_point(|index| {
-            canonical_cmp(self.names[*index].name.as_wire(), name) != std::cmp::Ordering::Greater
+        use std::cmp::Ordering::{Greater, Less};
+        let end = self.nsec.partition_point(|index| {
+            canonical_cmp(self.names[*index].name.as_wire(), name) == Less
         });
-        let node = self
-            .tree
-            .get(end.checked_sub(1)?)
-            .map(|index| &self.names[*index])?;
-        self.records_at(node.name.as_wire(), Type::NSEC).next()
+        let owner = self.names[*self.nsec.get(end.checked_sub(1)?)?]
+            .name
+            .as_wire();
+        self.records_at(owner, Type::NSEC).find(|rr| {
+            NameRef::parse(&rr.rdata, 0).is_ok_and(|next| {
+                let mut wire = [0; 255];
+                let next = expand(next, &mut wire);
+                canonical_cmp(name, next) == Less || canonical_cmp(next, owner) != Greater
+            })
+        })
     }
+}
+
+// RFC 1035 §3.1: Expand a borrowed name into bounded wire form for name lookup.
+fn expand<'a>(name: NameRef<'_>, wire: &'a mut [u8; 255]) -> &'a [u8] {
+    let mut len = 0;
+    for label in name.labels() {
+        wire[len] = label.len() as u8;
+        len += 1;
+        wire[len..len + label.len()].copy_from_slice(label);
+        len += label.len();
+    }
+    wire[len] = 0;
+    &wire[..len + 1]
 }
 
 fn soa_serial(soa: &ZoneRecord) -> Option<u32> {
@@ -943,15 +949,8 @@ impl Zone {
         let Some(question) = cx.query.questions().next() else {
             return next.run(cx).await;
         };
-        let mut wire = [0u8; 255];
-        let mut len = 0;
-        for label in question.name.labels() {
-            wire[len] = label.len() as u8;
-            len += 1;
-            wire[len..len + label.len()].copy_from_slice(label);
-            len += label.len();
-        }
-        let name = &wire[..len + 1];
+        let mut wire = [0; 255];
+        let name = expand(question.name, &mut wire);
         if !contains(name, &self.apex) {
             return next.run(cx).await;
         }
@@ -1490,7 +1489,8 @@ impl Zone {
                 && synthesized
                 && let Some(rr) = zone.previous_nsec(name)
                 // RFC 4035 §3.1.3.4: Include a shared wildcard NSEC proof only once.
-                && !source.eq_ignore_ascii_case(rr.owner.as_wire())
+                // RFC 4035 §3.1.3.3: a wildcard answer has no NODATA NSEC to share it with.
+                && (found || !source.eq_ignore_ascii_case(rr.owner.as_wire()))
             {
                 // RFC 4035 §3.1.3.4: Keep denial NSEC and RRSIG owner names literal in Authority.
                 let owner = NameRef::parse(rr.owner.as_wire(), 0)

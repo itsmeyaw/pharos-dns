@@ -1340,6 +1340,21 @@ async fn ask_signed(name: &str, kind: Type) -> Vec<u8> {
     .await
 }
 
+/// Owner and type of every Authority record.
+fn authority(response: &Message<'_>) -> Vec<(String, Type)> {
+    response
+        .authorities()
+        .map(|rr| (rr.name.to_string(), rr.rtype))
+        .collect()
+}
+
+fn expected(records: &[(&str, Type)]) -> Vec<(String, Type)> {
+    records
+        .iter()
+        .map(|(owner, kind)| ((*owner).to_owned(), *kind))
+        .collect()
+}
+
 // RFC 9077 §3.2: a stored NSEC is returned with min(SOA TTL, SOA.MINIMUM); RFC 4034 §3.1.4: the
 // signature keeps its Original TTL, so it still verifies.
 #[tokio::test]
@@ -1365,4 +1380,54 @@ async fn stored_nsec_is_returned_with_the_negative_ttl() {
         );
         assert_eq!(proof[1].rdata[4..8], 3600_u32.to_be_bytes(), "{kind}");
     }
+}
+
+// RFC 4035 §3.1.3.5: an NSEC whose next name stops before the missing name proves nothing.
+#[tokio::test]
+async fn nsec_that_does_not_cover_the_name_is_not_sent() {
+    let zone = "$TTL 60
+@ IN SOA ns.example.org. hostmaster.example.org. 1 2 3 4 5
+@ IN NS ns.example.org.
+@ IN NSEC a.example.org. NS SOA NSEC
+a IN A 192.0.2.1
+a IN NSEC a\\000.example.org. A NSEC
+";
+    let wire = ask_zones(&[("example.org", zone)], "b.example.org.", Type::A).await;
+    let response = Message::parse(&wire).unwrap();
+    assert_eq!(response.rcode(), Rcode::NXDOMAIN);
+    // The apex NSEC still denies `*.example.org.`.
+    assert_eq!(
+        authority(&response),
+        expected(&[("example.org.", Type::SOA), ("example.org.", Type::NSEC)])
+    );
+}
+
+// RFC 4035 §2.3: glue has no NSEC, so the delegation's NSEC covers the names sorting after it.
+#[tokio::test]
+async fn name_after_glue_is_denied_by_the_delegation_nsec() {
+    let wire = ask_signed("d.example.org.", Type::A).await;
+    let response = Message::parse(&wire).unwrap();
+    assert_eq!(
+        authority(&response),
+        expected(&[
+            ("example.org.", Type::SOA),
+            ("child.example.org.", Type::NSEC),
+            ("example.org.", Type::NSEC),
+        ])
+    );
+}
+
+// RFC 4035 §3.1.3.3: a wildcard answer denies a closer match, also with the wildcard's own NSEC.
+#[tokio::test]
+async fn wildcard_answer_proves_there_is_no_closer_name() {
+    let wire = ask_signed("x.wild.example.org.", Type::A).await;
+    let response = Message::parse(&wire).unwrap();
+    assert_eq!(response.answer_count(), 1);
+    assert_eq!(
+        authority(&response),
+        expected(&[
+            ("example.org.", Type::NS),
+            ("*.wild.example.org.", Type::NSEC),
+        ])
+    );
 }
