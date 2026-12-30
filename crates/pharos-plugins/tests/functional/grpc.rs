@@ -13,7 +13,7 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
-use hyper::{HeaderMap, Request, Response, body::Incoming, service::service_fn};
+use hyper::{HeaderMap, Request, Response, Uri, body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use pharos_corefile::{configure, parse};
 use pharos_plugins::{Chain, directives, servers_with_registry};
@@ -49,7 +49,7 @@ enum Reply {
 }
 
 type Script = Arc<dyn Fn(&[u8]) -> Reply + Send + Sync>;
-type Seen = Arc<Mutex<Vec<(String, HeaderMap)>>>;
+type Seen = Arc<Mutex<Vec<(Uri, HeaderMap)>>>;
 
 struct Stub {
     address: SocketAddr,
@@ -130,9 +130,7 @@ where
         let (script, calls, seen) = (script.clone(), calls.clone(), seen.clone());
         async move {
             let (parts, body) = request.into_parts();
-            seen.lock()
-                .unwrap()
-                .push((parts.uri.path().to_owned(), parts.headers));
+            seen.lock().unwrap().push((parts.uri, parts.headers));
             let body = body.collect().await.unwrap().to_bytes();
             calls.fetch_add(1, Ordering::SeqCst);
             let header = grpc::parse_header(&body).unwrap().unwrap();
@@ -149,7 +147,11 @@ where
         .await;
 }
 
-async fn start(script: impl Fn(&[u8]) -> Reply + Send + Sync + 'static, tls: bool) -> Stub {
+async fn start(
+    listen: &str,
+    script: impl Fn(&[u8]) -> Reply + Send + Sync + 'static,
+    tls: bool,
+) -> Stub {
     let script: Script = Arc::new(script);
     let acceptor = tls.then(|| {
         ServerTls::load(&ServerOptions {
@@ -163,7 +165,7 @@ async fn start(script: impl Fn(&[u8]) -> Reply + Send + Sync + 'static, tls: boo
         .with_alpn(grpc::ALPN)
         .acceptor()
     });
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind(listen).await.unwrap();
     let stub = Stub {
         address: listener.local_addr().unwrap(),
         calls: Arc::default(),
@@ -205,7 +207,7 @@ async fn start(script: impl Fn(&[u8]) -> Reply + Send + Sync + 'static, tls: boo
 
 // RFC 9113 §3.3: a cleartext HTTP/2 connection uses prior knowledge and the connection preface.
 async fn stub(script: impl Fn(&[u8]) -> Reply + Send + Sync + 'static) -> Stub {
-    start(script, false).await
+    start("127.0.0.1:0", script, false).await
 }
 
 fn query(name: &str, qtype: Type) -> Vec<u8> {
@@ -287,8 +289,8 @@ async fn the_call_names_the_service_method_and_a_deadline() {
     let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
     ask(&server, "www.example.org.").await;
     let seen = upstream.seen.lock().unwrap();
-    let (path, headers) = &seen[0];
-    assert_eq!(path, "/coredns.dns.DnsService/Query");
+    let (uri, headers) = &seen[0];
+    assert_eq!(uri.path(), "/coredns.dns.DnsService/Query");
     assert_eq!(headers["content-type"], "application/grpc");
     assert_eq!(headers["te"], "trailers");
     // CoreDNS v1.15.0 plugin/grpc/grpc.go ServeDNS: the call carries the 5 second deadline.
@@ -598,7 +600,7 @@ async fn shutdown_closes_the_connection() {
 // RFC 9113 §3.2, RFC 8310 §8.1, RFC 5280 §6.1, RFC 9525 §6: negotiate h2, verify certificate.
 #[tokio::test]
 async fn tls_verifies_the_upstream_with_the_configured_name_and_roots() {
-    let upstream = start(echo, true).await;
+    let upstream = start("127.0.0.1:0", echo, true).await;
     let to = upstream.address.to_string();
     let ca = format!("{FIXTURES}/ca.pem");
     let (server, _, _) = front(&grpc_block(
@@ -759,4 +761,19 @@ async fn the_pharos_grpc_listener_answers() {
         assert!(!from_whoami(&response));
     }
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+// RFC 9844 §6, RFC 4007 §11.2: the zone identifier is local and is not sent in `:authority`.
+#[tokio::test]
+async fn the_authority_omits_the_zone_id() {
+    let upstream = start("[::1]:0", echo, false).await;
+    let port = upstream.address.port();
+    // Interface index 1 is the loopback.
+    let (server, _, _) = front(&grpc_block(&format!("[::1%1]:{port}"), ""));
+    assert_eq!(rcode(&ask(&server, "www.example.org.").await), 0);
+    let seen = upstream.seen.lock().unwrap();
+    assert_eq!(
+        seen[0].0.authority().unwrap().as_str(),
+        format!("[::1]:{port}")
+    );
 }

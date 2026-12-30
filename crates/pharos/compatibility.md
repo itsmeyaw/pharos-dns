@@ -143,6 +143,7 @@
 
 - [grpc Plugin notes](../crates/pharos-plugins/src/grpc/README.md)
 - `grpc` TOs follow CoreDNS `HostPortOrFile`, including schemes and file nameservers that only fail at the first Query. A service-name port such as `:domain` fails the call, where grpc-go dials it. AD is cleared on replies (RFC 4035 §4.6), CoreDNS preserves it.
+- `grpc` does not send an IPv6 zone in `:authority` (RFC 9844 §6), CoreDNS does.
 
 ## grpc_server
 
