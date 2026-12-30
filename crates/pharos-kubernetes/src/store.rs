@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use super::Store;
+    use super::{Store, clock, next_serial};
     use crate::object::{Endpoints, Namespace, Pod, Service};
     use k8s_openapi::api::{core::v1, discovery::v1::EndpointSlice};
     use serde_json::json;
@@ -12,12 +12,12 @@ mod tests {
         item.version = "1".into();
         store.apply_service(item.clone());
         store.0.write().unwrap().serial = 1;
-        assert_eq!(store.with_read(|index| index.external_serial()), 0);
+        store.0.write().unwrap().external_serial = 1;
         item.version = "2".into();
         item.external_ips = vec!["192.0.2.2".into()];
         store.apply_service(item);
         store.with_read(|index| {
-            assert_ne!(index.external_serial(), 0);
+            assert_ne!(index.external_serial(), 1);
             assert_eq!(index.serial(), 1);
         });
     }
@@ -83,8 +83,42 @@ mod tests {
         assert_ne!(first.multicluster, second.multicluster);
     }
 
+    // RFC 1034 §4.3.5: data that changes after a Zone Transfer gets a greater serial.
     #[test]
-    fn dns_changes_ignored_by_coredns_serial_still_signal() {
+    fn a_transferred_serial_is_never_reused_for_changed_data() {
+        let store = Store::default();
+        let mut item = service("10.0.0.1");
+        // Ahead of the clock, as after a transfer and a change within one second.
+        let ahead = clock() + 1000;
+        store.0.write().unwrap().serial = ahead;
+        let mut change = |version: &str| {
+            item.version = version.into();
+            item.external_name = format!("{version}.example");
+            store.apply_service(item.clone());
+            store.with_read(|index| index.serial())
+        };
+        assert_eq!(change("1"), ahead, "no Secondary Server holds it yet");
+        assert_eq!(store.with_read(|index| index.transfer_serial()), ahead);
+        assert_eq!(change("2"), ahead + 1);
+        assert_eq!(change("3"), ahead + 1);
+    }
+
+    // RFC 1982 §3.2: serial order, not integer order, also across u32::MAX.
+    #[test]
+    fn serial_order_holds_across_the_u32_wrap() {
+        // The clock has wrapped, so it is the newer value.
+        assert_eq!(next_serial(u32::MAX, false, 5), 5);
+        assert_eq!(next_serial(u32::MAX, true, 5), 5);
+        // A serial ahead of the clock steps across u32::MAX and stays ahead.
+        assert_eq!(next_serial(u32::MAX, false, u32::MAX - 100), u32::MAX);
+        assert_eq!(next_serial(u32::MAX, true, u32::MAX - 100), 1);
+        assert_eq!(next_serial(1, true, u32::MAX - 100), 2);
+        // A new store takes the clock, also one above 2^31.
+        assert_eq!(next_serial(0, false, (1 << 31) + 5), (1 << 31) + 5);
+    }
+
+    #[test]
+    fn dns_changes_ignored_by_coredns_serial_advance_it() {
         let store = Store::default();
         let mut changes = store.subscribe_changes();
         let mut item = service("10.0.0.1");
@@ -96,14 +130,15 @@ mod tests {
         item.cluster_ips = vec!["10.0.0.2".into()];
         store.apply_service(item);
         assert!(changes.has_changed().unwrap());
-        assert_eq!(store.with_read(|i| i.serial()), 1);
+        assert_ne!(store.with_read(|i| i.serial()), 1);
         changes.borrow_and_update();
+        store.0.write().unwrap().serial = 1;
         store.apply_namespace(Namespace {
             name: "prod".into(),
             version: "1".into(),
         });
         assert!(changes.has_changed().unwrap());
-        assert_eq!(store.with_read(|i| i.serial()), 1);
+        assert_ne!(store.with_read(|i| i.serial()), 1);
     }
 
     #[test]
@@ -156,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    fn multicluster_ips_and_endpoint_pod_names_signal_without_serial_change() {
+    fn multicluster_ips_and_endpoint_pod_names_advance_the_serial() {
         let store = Store::default();
         let mut changes = store.subscribe_changes();
         let mut import = crate::object::ServiceImport {
@@ -174,7 +209,7 @@ mod tests {
         import.cluster_ips[0] = "10.0.0.2".into();
         store.apply_service_import(import);
         assert!(changes.has_changed().unwrap());
-        assert_eq!(store.with_read(|i| i.multicluster_serial()), 1);
+        assert_ne!(store.with_read(|i| i.multicluster_serial()), 1);
 
         let mut endpoints = slice("one", "10.0.1.1");
         endpoints.version = "1".into();
@@ -185,7 +220,7 @@ mod tests {
         endpoints.addresses[0].target_ref_name = "renamed-pod".into();
         store.apply_endpoints(endpoints);
         assert!(changes.has_changed().unwrap());
-        assert_eq!(store.with_read(|i| i.serial()), 1);
+        assert_ne!(store.with_read(|i| i.serial()), 1);
     }
 
     #[test]
@@ -399,7 +434,8 @@ mod tests {
         import.version = "2".into();
         import.cluster_ips = vec!["10.0.0.2".into()];
         store.apply_service_import(import.clone());
-        assert_eq!(store.with_read(|i| i.multicluster_serial()), 1);
+        assert_ne!(store.with_read(|i| i.multicluster_serial()), 1);
+        store.0.write().unwrap().multicluster_serial = 1;
         import.version = "3".into();
         import.ports[0].port = 81;
         store.apply_service_import(import);
@@ -648,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn serial_tracks_dns_changes_but_not_namespace_or_metadata_updates() {
+    fn serial_tracks_dns_changes_but_not_metadata_updates() {
         let store = Store::default();
         assert_eq!(store.with_read(|index| index.serial()), 0);
         store.apply_service(service("10.0.0.1"));
@@ -657,10 +693,6 @@ mod tests {
         let mut unchanged = service("10.0.0.1");
         unchanged.version = "updated".into();
         store.apply_service(unchanged);
-        store.apply_namespace(Namespace {
-            name: "prod".into(),
-            version: "1".into(),
-        });
         assert_eq!(store.with_read(|index| index.serial()), 1);
         let mut same_version = service("10.0.0.1");
         same_version.version = "updated".into();
@@ -693,6 +725,8 @@ mod tests {
         endpoint.version = "2".into();
         endpoint.addresses[0].target_ref_name = "renamed".into();
         store.apply_endpoints(endpoint.clone());
+        assert_ne!(store.with_read(|index| index.serial()), 1);
+        store.0.write().unwrap().serial = 1;
         store.replace_endpoints(vec![endpoint.clone()], |_| ());
         assert_eq!(store.with_read(|index| index.serial()), 1);
         endpoint.version = "3".into();
@@ -841,7 +875,10 @@ mod tests {
 use crate::object::{Endpoints, MultiClusterEndpoints, Namespace, Pod, Service, ServiceImport};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 type Names<T> = HashMap<Arc<str>, HashMap<Arc<str>, Arc<T>>>;
@@ -860,6 +897,10 @@ pub struct Index {
     serial: u32,
     external_serial: u32,
     multicluster_serial: u32,
+    // Whether a Zone Transfer has sent the current value of each serial.
+    serial_sent: AtomicBool,
+    external_serial_sent: AtomicBool,
+    multicluster_serial_sent: AtomicBool,
     changes: tokio::sync::watch::Sender<Changes>,
     allowed_namespaces: HashSet<Arc<str>>,
     require_namespace: bool,
@@ -915,6 +956,33 @@ fn lookup_reverse<'a, T>(map: &'a Reverse<T>, key: &str) -> impl Iterator<Item =
     map.get(key).into_iter().flatten().map(Arc::as_ref)
 }
 
+fn clock() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as u32
+}
+
+// RFC 1034 §4.3.5: changed data gets a greater serial than the one a Secondary Server copied.
+fn advance(serial: &mut u32, sent: &mut AtomicBool) {
+    *serial = next_serial(*serial, std::mem::take(sent.get_mut()), clock());
+}
+
+fn next_serial(serial: u32, sent: bool, now: u32) -> u32 {
+    // Unsent values are reused, so churn within a second does not push the serial past the clock.
+    let mut floor = serial.wrapping_add(u32::from(sent));
+    // RFC 1982 §7: zero is an ordinary serial, but here it marks a new store, so skip it.
+    if sent && floor == 0 {
+        floor = 1;
+    }
+    // RFC 1982 §3.2: the clock replaces the floor only if it is not behind it in serial order.
+    if serial == 0 || now.wrapping_sub(floor) < (1 << 31) {
+        now
+    } else {
+        floor
+    }
+}
+
 impl Index {
     /// Unix timestamp of the latest change visible to Kubernetes DNS.
     pub fn serial(&self) -> u32 {
@@ -929,39 +997,49 @@ impl Index {
         self.external_serial
     }
 
-    fn signal_multicluster(&self) {
-        self.changes.send_modify(|changes| {
-            changes.multicluster = changes.multicluster.wrapping_add(1);
-        });
+    /// [`Index::serial`] for a Zone Transfer: later changes get a greater one.
+    pub fn transfer_serial(&self) -> u32 {
+        self.serial_sent.store(true, Ordering::Relaxed);
+        self.serial
     }
 
-    fn signal_internal(&self) {
-        self.changes.send_modify(|changes| {
-            changes.internal = changes.internal.wrapping_add(1);
-        });
+    /// [`Index::multicluster_serial`] for a Zone Transfer.
+    pub fn transfer_multicluster_serial(&self) -> u32 {
+        self.multicluster_serial_sent.store(true, Ordering::Relaxed);
+        self.multicluster_serial
+    }
+
+    /// [`Index::external_serial`] for a Zone Transfer.
+    pub fn transfer_external_serial(&self) -> u32 {
+        self.external_serial_sent.store(true, Ordering::Relaxed);
+        self.external_serial
     }
 
     fn mark_multicluster_modified(&mut self) {
-        self.signal_multicluster();
-        self.multicluster_serial = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as u32;
+        self.changes.send_modify(|changes| {
+            changes.multicluster = changes.multicluster.wrapping_add(1);
+        });
+        advance(
+            &mut self.multicluster_serial,
+            &mut self.multicluster_serial_sent,
+        );
     }
 
     fn mark_external_modified(&mut self) {
-        self.external_serial = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as u32;
+        advance(&mut self.external_serial, &mut self.external_serial_sent);
     }
 
+    // RFC 1034 §4.3.5: the multicluster and external Zones also hold internal data, such as NS glue.
     fn mark_modified(&mut self) {
-        self.signal_internal();
-        self.serial = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as u32;
+        self.changes.send_modify(|changes| {
+            changes.internal = changes.internal.wrapping_add(1);
+        });
+        advance(&mut self.serial, &mut self.serial_sent);
+        advance(
+            &mut self.multicluster_serial,
+            &mut self.multicluster_serial_sent,
+        );
+        self.mark_external_modified();
     }
 
     fn namespace_allowed(&self, name: &str) -> bool {
@@ -1308,9 +1386,6 @@ impl Store {
         match by_name(&index.service_imports, &object.namespace, &object.name) {
             None => index.mark_modified(),
             Some(old) if service_import_changed(old, &object) => index.mark_multicluster_modified(),
-            Some(old) if old.version != object.version && old.cluster_ips != object.cluster_ips => {
-                index.signal_multicluster()
-            }
             _ => {}
         }
         put(
@@ -1344,11 +1419,6 @@ impl Store {
                 .is_some_and(|old| service_import_changed(old, o))
         }) {
             index.mark_multicluster_modified();
-        } else if objects.iter().any(|o| {
-            by_name(&index.service_imports, &o.namespace, &o.name)
-                .is_some_and(|old| old.cluster_ips != o.cluster_ips)
-        }) {
-            index.signal_multicluster();
         }
         index.service_imports.clear();
         for object in objects {
@@ -1370,9 +1440,6 @@ impl Store {
             None => index.mark_modified(),
             Some(old) if multicluster_endpoints_changed(old, &object) => {
                 index.mark_multicluster_modified()
-            }
-            Some(old) if endpoint_target_changed(&old.endpoints, &object.endpoints) => {
-                index.signal_multicluster()
             }
             _ => {}
         }
@@ -1411,15 +1478,6 @@ impl Store {
             .is_some_and(|old| multicluster_endpoints_changed(old, o))
         }) {
             index.mark_multicluster_modified();
-        } else if objects.iter().any(|o| {
-            by_name(
-                &index.multicluster_slices,
-                &o.endpoints.namespace,
-                &o.endpoints.name,
-            )
-            .is_some_and(|old| endpoint_target_changed(&old.endpoints, &o.endpoints))
-        }) {
-            index.signal_multicluster();
         }
         index.multicluster_slices.clear();
         index.multicluster_endpoints.clear();
@@ -1440,15 +1498,6 @@ impl Store {
             &object,
         ) {
             index.mark_modified();
-        } else if index
-            .service_unfiltered(&object.namespace, &object.name)
-            .is_some_and(|old| {
-                old.version != object.version
-                    && (old.cluster_ips != object.cluster_ips
-                        || old.service_type != object.service_type)
-            })
-        {
-            index.signal_internal();
         }
         index.apply_service(object);
     }
@@ -1475,14 +1524,6 @@ impl Store {
             })
         {
             index.mark_modified();
-        } else if objects.iter().any(|object| {
-            index
-                .service_unfiltered(&object.namespace, &object.name)
-                .is_some_and(|old| {
-                    old.cluster_ips != object.cluster_ips || old.service_type != object.service_type
-                })
-        }) {
-            index.signal_internal();
         }
         index.services.clear();
         index.external_names.clear();
@@ -1499,10 +1540,6 @@ impl Store {
             &object,
         ) {
             index.mark_modified();
-        } else if by_name(&index.slices, &object.namespace, &object.name)
-            .is_some_and(|old| endpoint_target_changed(old, &object))
-        {
-            index.signal_internal();
         }
         index.apply_endpoints(object);
     }
@@ -1527,11 +1564,6 @@ impl Store {
             })
         {
             index.mark_modified();
-        } else if objects.iter().any(|object| {
-            by_name(&index.slices, &object.namespace, &object.name)
-                .is_some_and(|old| endpoint_target_changed(old, object))
-        }) {
-            index.signal_internal();
         }
         index.slices.clear();
         index.endpoints.clear();
@@ -1591,22 +1623,14 @@ impl Store {
         let mut index = self.0.write().unwrap();
         if !index.namespaces.contains_key(&object.name) {
             // RFC 1034 §4.3.5: exposed Namespace changes alter the zone and its SOA serial.
-            if index.require_namespace {
-                index.mark_modified();
-            } else {
-                index.signal_internal();
-            }
+            index.mark_modified();
         }
         index.namespaces.insert(object.name.clone(), object);
     }
     pub(crate) fn delete_namespace(&self, name: &str) {
         let mut index = self.0.write().unwrap();
         if index.namespaces.remove(name).is_some() {
-            if index.require_namespace {
-                index.mark_modified();
-            } else {
-                index.signal_internal();
-            }
+            index.mark_modified();
         }
     }
     pub(crate) fn replace_namespaces(&self, objects: Vec<Namespace>) {
@@ -1616,11 +1640,7 @@ impl Store {
                 .iter()
                 .any(|object| !index.namespaces.contains_key(&object.name))
         {
-            if index.require_namespace {
-                index.mark_modified();
-            } else {
-                index.signal_internal();
-            }
+            index.mark_modified();
         }
         index.namespaces = objects
             .into_iter()
@@ -1634,6 +1654,8 @@ fn service_changed(old: Option<&Service>, new: &Service) -> bool {
         old.version != new.version
             && (old.external_name != new.external_name
                 || old.ports != new.ports
+                || old.cluster_ips != new.cluster_ips
+                || old.service_type != new.service_type
                 // Kubernetes DNS spec 1.1.0 §2.1: readiness tolerance changes DNS answers.
                 || old.tolerate_unready_endpoints != new.tolerate_unready_endpoints)
     })
@@ -1648,7 +1670,10 @@ fn service_external_changed(old: &Service, new: &Service) -> bool {
 }
 
 fn service_import_changed(old: &ServiceImport, new: &ServiceImport) -> bool {
-    old.version != new.version && (old.service_type != new.service_type || old.ports != new.ports)
+    old.version != new.version
+        && (old.service_type != new.service_type
+            || old.cluster_ips != new.cluster_ips
+            || old.ports != new.ports)
 }
 
 fn multicluster_endpoints_changed(
@@ -1667,21 +1692,9 @@ fn endpoints_changed(old: Option<&Endpoints>, new: &Endpoints) -> bool {
                 // KEP-752 §Proposal > Zone (Per Endpoint): Track zone changes for DNS selection.
                 || old.zones != new.zones
                 || old.addresses.len() != new.addresses.len()
-                || old
-                    .addresses
-                    .iter()
-                    .zip(&new.addresses)
-                    .any(|(a, b)| a.ip != b.ip || a.hostname != b.hostname || a.ready != b.ready))
+                // Every address field is DNS-visible: the Pod name labels an endpoint too.
+                || old.addresses != new.addresses)
     })
-}
-
-fn endpoint_target_changed(old: &Endpoints, new: &Endpoints) -> bool {
-    old.version != new.version
-        && old
-            .addresses
-            .iter()
-            .zip(&new.addresses)
-            .any(|(a, b)| a.target_ref_name != b.target_ref_name)
 }
 
 fn pod_changed(old: Option<&Pod>, new: &Pod) -> bool {

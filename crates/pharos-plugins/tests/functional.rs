@@ -244,6 +244,8 @@ mod hosts {
 
 #[path = "functional"]
 mod kubernetes {
+    #[path = "kubernetes_conformance.rs"]
+    mod kubernetes_conformance;
     #[path = "kubernetes_coredns_handler.rs"]
     mod kubernetes_coredns_handler;
     #[path = "kubernetes_coredns_ns_reverse.rs"]

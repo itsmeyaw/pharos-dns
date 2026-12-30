@@ -88,7 +88,7 @@ pub(super) fn lookup(
     req: &Request<'_>,
     headless: bool,
     endpoint_pod_names: bool,
-    callback: impl FnMut(&str, &Port, Option<&[u8]>),
+    mut callback: impl FnMut(&str, &Port, Option<&[u8]>),
 ) -> Rcode {
     let Ok(namespace) = std::str::from_utf8(req.namespace) else {
         return Rcode::NXDOMAIN;
@@ -113,7 +113,7 @@ pub(super) fn lookup(
             req,
             endpoint_pod_names,
             svc.tolerate_unready_endpoints,
-            callback,
+            |ip, port, label| callback(ip, port.or_service_port(&svc.ports), label),
         )
     } else {
         external(svc, req, callback)
@@ -180,7 +180,7 @@ pub(super) fn snapshot_or_lookup(
     headless: bool,
     endpoint_pod_names: bool,
     snapshot: Option<&Snapshot>,
-    callback: impl FnMut(&str, &Port, Option<&[u8]>),
+    mut callback: impl FnMut(&str, &Port, Option<&[u8]>),
 ) -> Rcode {
     match snapshot {
         Some(Snapshot::Headless {
@@ -195,7 +195,7 @@ pub(super) fn snapshot_or_lookup(
             req,
             endpoint_pod_names,
             service.tolerate_unready_endpoints,
-            callback,
+            |ip, port, label| callback(ip, port.or_service_port(&service.ports), label),
         ),
         Some(Snapshot::Service(service)) => external(service, req, callback),
         Some(Snapshot::MissingNamespace | Snapshot::MissingService) => Rcode::NXDOMAIN,

@@ -575,6 +575,12 @@
 
 - Kubernetes ExternalName returns a CNAME for every QTYPE; CoreDNS limits it to CNAME/A/AAAA (Kubernetes DNS spec §2.5).
 - Unnamed Service ports produce no SRV records in Kubernetes and k8s_external queries or AXFR; CoreDNS v1.15.0 behavior differs (Kubernetes DNS spec §2.3.2; `plugin/kubernetes/kubernetes.go`, `plugin/kubernetes/transfer.go`).
+- A headless SRV record for a named EndpointSlice port without a number uses the Service port of that name in `kubernetes` and `k8s_external`; CoreDNS v1.15.0 sends port 65535 (Kubernetes DNS spec §2.4.2).
+- `kubernetes` stores IPv6 addresses in canonical form, so PTR and dashed endpoint names do not depend on the API object's spelling; CoreDNS v1.15.0 answers NXDOMAIN to PTR for a non-canonical one (RFC 5952; Kubernetes DNS spec §2.4.3).
+- A `ClusterSetIP` ServiceImport has no per-cluster names, so `<hostname>.<clusterid>.<service>…` gets NXDOMAIN; CoreDNS v1.15.0 answers it with that cluster's endpoints (multicluster DNS specification §2.3.4).
+- `kubernetes` AXFR sends each RR once; CoreDNS v1.15.0 repeats records that several EndpointSlices, ports or the NS glue produce (RFC 5936 §2.2).
+- Kubernetes SOA serials advance for every DNS-visible change, also within one second of a Zone Transfer, and a multicluster zone transfers its own serial; CoreDNS v1.15.0 misses such changes (RFC 1034 §4.3.5).
+- Kubernetes SOA serials are kept per process: transfer from one fixed replica. Another replica, or a restart on a slower clock or after the serial ran ahead of the clock under frequent transfers, can repeat or lower a serial, and the Secondary Server keeps its old copy until the serial passes the one it holds.
 - k8s_external suppresses SRV when a hostname target lacks a non-CNAME A/AAAA RRset (RFC 2782); AXFR still cannot resolve hostname targets synchronously.
 - Multicluster accepts only `clusterset.local`; two-label source-cluster IDs are encoded as separate DNS labels, while CoreDNS v1.15.0 parses one cluster label (`plugin/kubernetes/parse.go`; KEP-1645 §§2.1,2.4.1–2.4.2).
 - `ignore empty_service` is accepted but does not suppress ClusterIP/ClusterSetIP records. `key!=value` selectors and repeated-key conjunctions are supported (conf/k8s #103).
