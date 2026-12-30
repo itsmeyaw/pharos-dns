@@ -417,6 +417,7 @@
 - The Rust `Server` API stores its Router in an `Arc`; callers adding blocks after construction must obtain unique access with `Arc::get_mut`.
 - The Rust Plugin API's `Context` has separate Query and Metadata lifetimes to support allocation-free internal Query rewrites.
 - Without `multisocket`, Pharos uses the CPU-quota-aware worker count for UDP; CoreDNS uses one socket.
+- RFC 2181 §4.1: a wildcard UDP Listener replies from the address each Query was sent to on Linux and macOS. A broadcast or multicast destination, or a link-local IPv6 destination queried from a non-link-local address, gets its reply from an address the kernel chooses. On other platforms the kernel chooses every reply's source address. If the kernel refuses `IP_PKTINFO` or `IPV6_RECVPKTINFO`, the Listener starts, logs one warning and the kernel chooses the source.
 - CoreDNS v1.15.0 uses miekg/dns v1.1.73.
 - TSIG accepts RFC 8945-permitted truncated MACs and enforces their minimum length and optional local policy; miekg/dns v1.1.73's default provider compares only full-length MACs.
 - TSIG rejects misplaced, duplicate, non-ANY, nonzero-TTL, or malformed TSIG records and compressed algorithm names; miekg/dns does not enforce all of these checks.

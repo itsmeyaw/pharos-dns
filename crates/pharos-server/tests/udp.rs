@@ -781,3 +781,168 @@ async fn oversized_response_does_not_stop_worker() {
     assert_eq!(&buf[..n], b"valid");
     listener.shutdown().await.unwrap();
 }
+
+// recvmmsg(2) writes msg_namelen back: an IPv4 receive must not truncate the next IPv6 peer.
+#[tokio::test]
+async fn ipv6_peer_survives_an_ipv4_receive_on_the_same_thread() {
+    // Tokio current_thread: both Listeners receive on this thread.
+    for address in ["127.0.0.1:0", "[::]:0"] {
+        let listener = Listener::bind(address.parse().unwrap(), Echo)
+            .await
+            .unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client
+            .connect(("127.0.0.1", listener.local_addr().port()))
+            .await
+            .unwrap();
+        client.send(b"ping").await.unwrap();
+        let mut response = [0; 16];
+        let length = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut response))
+            .await
+            .unwrap_or_else(|_| panic!("no reply from {address}"))
+            .unwrap();
+        assert_eq!(&response[..length], b"ping");
+        listener.shutdown().await.unwrap();
+    }
+}
+
+/// Echoes on every UDP send path: ready, pending, shed stack, and forwarding-loop probe.
+#[cfg(target_os = "linux")]
+struct AnyPath {
+    shed: Option<pharos_server::metrics::ShedMetrics>,
+    probe: tokio::sync::watch::Sender<bool>,
+}
+
+#[cfg(target_os = "linux")]
+impl AnyPath {
+    fn new(shed: bool) -> Self {
+        Self {
+            shed: shed.then(|| pharos_server::metrics::Registry::default().shed("dns://:53")),
+            probe: tokio::sync::watch::channel(false).0,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Handler for AnyPath {
+    fn udp_workers(&self) -> usize {
+        1
+    }
+    fn shed_metrics(&self) -> Option<pharos_server::metrics::ShedMetrics> {
+        self.shed.clone()
+    }
+    fn parallel_query(
+        &self,
+        query: &[u8],
+        _: SocketAddr,
+    ) -> Option<tokio::sync::watch::Receiver<bool>> {
+        (query == b"probe").then(|| self.probe.subscribe())
+    }
+    async fn handle(
+        &self,
+        query: &[u8],
+        _: SocketAddr,
+        _: Protocol,
+        response: &mut Vec<u8>,
+    ) -> Action {
+        if query == b"pending" {
+            tokio::task::yield_now().await;
+        }
+        response.extend_from_slice(query);
+        Action::Respond
+    }
+}
+
+// A connected client socket discards a reply from any other source address.
+#[cfg(target_os = "linux")]
+async fn assert_replies_from(local: &str, target: std::net::IpAddr, port: u16) {
+    let client = UdpSocket::bind((local, 0)).await.unwrap();
+    client.connect((target, port)).await.unwrap();
+    for query in [b"ready".as_slice(), b"pending", b"probe"] {
+        client.send(query).await.unwrap();
+        let mut response = [0; 16];
+        let length = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut response))
+            .await
+            .unwrap_or_else(|_| panic!("no reply from {target} to {query:?}"))
+            .unwrap();
+        assert_eq!(&response[..length], query);
+    }
+}
+
+// RFC 2181 §4.1: the reply's source address is the Query's destination address.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn wildcard_listener_replies_from_the_queried_address() {
+    for shed in [false, true] {
+        // A bound Listener on the same runtime thread must not disturb the wildcard ones.
+        let bound = Listener::bind("127.0.0.1:0".parse().unwrap(), AnyPath::new(shed))
+            .await
+            .unwrap();
+        assert_replies_from(
+            "127.0.0.1",
+            "127.0.0.1".parse().unwrap(),
+            bound.local_addr().port(),
+        )
+        .await;
+        for address in ["0.0.0.0:0", "[::]:0"] {
+            let listener = Listener::bind(address.parse().unwrap(), AnyPath::new(shed))
+                .await
+                .unwrap();
+            let port = listener.local_addr().port();
+            assert_replies_from("127.0.0.1", "127.0.0.2".parse().unwrap(), port).await;
+            if address == "[::]:0" {
+                assert_replies_from("::1", "::1".parse().unwrap(), port).await;
+            }
+            listener.shutdown().await.unwrap();
+        }
+        bound.shutdown().await.unwrap();
+    }
+}
+
+// ::1 is the only loopback IPv6 address, so this needs a second address on the host.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn wildcard_listener_replies_from_the_queried_ipv6_address() {
+    let Some(target) = nix::ifaddrs::getifaddrs()
+        .unwrap()
+        .filter_map(|interface| Some(interface.address?.as_sockaddr_in6()?.ip()))
+        .find(|ip| !ip.is_loopback() && !ip.is_unicast_link_local())
+    else {
+        eprintln!("skipping IPv6 reply source test: no non-loopback, non-link-local IPv6 address");
+        return;
+    };
+    for shed in [false, true] {
+        let listener = Listener::bind("[::]:0".parse().unwrap(), AnyPath::new(shed))
+            .await
+            .unwrap();
+        assert_replies_from("::1", target.into(), listener.local_addr().port()).await;
+        listener.shutdown().await.unwrap();
+    }
+}
+
+// RFC 2181 §4.1: a destination that cannot be a source still gets a reply from a legal address.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn wildcard_listener_answers_broadcast_queries() {
+    for address in ["0.0.0.0:0", "[::]:0"] {
+        for shed in [false, true] {
+            let listener = Listener::bind(address.parse().unwrap(), AnyPath::new(shed))
+                .await
+                .unwrap();
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            client.set_broadcast(true).unwrap();
+            client
+                .send_to(b"ready", ("127.255.255.255", listener.local_addr().port()))
+                .await
+                .unwrap();
+            let mut response = [0; 16];
+            let (length, _) =
+                tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut response))
+                    .await
+                    .unwrap_or_else(|_| panic!("no broadcast reply on {address}, shed {shed}"))
+                    .unwrap();
+            assert_eq!(&response[..length], b"ready");
+            listener.shutdown().await.unwrap();
+        }
+    }
+}
