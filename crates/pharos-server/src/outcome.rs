@@ -71,6 +71,7 @@ pub fn finish_outcome_signed(
                     Some(TsigSigning::Error { .. }) => return Action::Drop,
                     None => {}
                 }
+                stream.edns = query.opt().map(Opt::dnssec_ok);
                 return Action::Stream(stream);
             }
             let qtype = query.questions().next().map(|q| q.qtype);

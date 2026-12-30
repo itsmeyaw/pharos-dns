@@ -279,6 +279,10 @@
 - [transfer Plugin notes](../crates/pharos-plugins/src/transfer/README.md)
 - `to` accepts CIDR prefixes as a Pharos extension for incoming AXFR/IXFR ACLs. CIDR entries are not NOTIFY recipients: setup logs one WARN per entry and NOTIFY skips it, succeeding when every IP address succeeds (an error only when no IP address is configured). Use explicit IP addresses for NOTIFY.
 - **Partial** — RFC 1996 §2.1: The transfer Plugin has no implicit NOTIFY Set. `to` is required, and outgoing NOTIFY targets only explicit IP destinations; `Transfer::notify` receives the Zone name, not its apex NS RRset or SOA MNAME. CIDR `to` entries remain incoming AXFR/IXFR ACLs and are skipped for NOTIFY; configure explicit IPs.
+- A Zone Transfer is served only for OPCODE QUERY. An AXFR Query with a nonzero RCODE, or with Answer or Authority records, gets FORMERR; CoreDNS v1.15.0's `transfer` looks at neither and transfers the Zone (RFC 5936 §§2.1.1, 2.1.3, 2.1.4).
+- A transfer Query with OPT gets an option-free OPT in every Response Message, before any TSIG; CoreDNS v1.15.0 also copies registered Query options into it (RFC 9103 §6.3.4; RFC 6891 §6.1.1).
+- A transfer that fails while streaming ends with one SERVFAIL Message carrying the Question, signed when the Query was, and the TCP connection stays open (RFC 5936 §2.2).
+- An AXFR or IXFR Query matching no Server Block gets NOTAUTH; CoreDNS v1.15.0 answers REFUSED (RFC 5936 §2.2.1). Other Queries still get REFUSED.
 - IXFR requires the Authority SOA owner and class to match the Question; mismatches return SERVFAIL. This is stricter than CoreDNS's parser (RFC 1995 §3); RFC 1995 defines no RCODE for it, so SERVFAIL is a Pharos choice.
 - A TCP IXFR answered with only the current SOA clears AA, as CoreDNS does (#75); RFC 5936 §2.2.1 sets AA on AXFR Responses and RFC 1995 §2 is silent.
 - IXFR treats a client serial of 0 as an ordinary serial (RFC 1982 §7): the current SOA alone is returned when the Zone serial is 0 or 0 is ahead in RFC 1982 order. CoreDNS treats 0 as unknown and sends the full Zone.
@@ -447,7 +451,7 @@
 - A UDP IXFR that reaches a Zone Transfer stream returns the current SOA only, following RFC 1995 §2; CoreDNS's `transfer` returns REFUSED instead.
 - The AXFR client API supports TSIG; CoreDNS v1.15.0's `secondary` does not sign transfer requests, even when a TSIG key is configured. Pharos's `secondary` Plugin matches this, so its SOA checks and AXFR are unauthenticated; RFC 5936 §6 recommends TSIG (RFC 8945) for AXFR.
 - `secondary` has no IXFR client (RFC 1995): it polls the SOA serial and always transfers the whole Zone with AXFR (RFC 5936), as CoreDNS does, so every change costs a full transfer.
-- Signed transfer producers must leave room for TSIG within the 65,535-octet Message limit; otherwise the Listener closes the connection rather than emitting an unsigned Message.
+- Transfer producers must leave room for the 11-octet OPT and for TSIG within the 65,535-octet Message limit; otherwise the Listener closes the connection rather than emitting an unsigned Message.
 - Pharos also rejects Client Subnet address lengths that do not match the prefix and non-zero host bits, which miekg/dns accepts. It validates the supported typed options and framing; other option codes are passed through without the additional type-specific validation miekg/dns applies to some of them.
 - EDE parsing preserves invalid UTF-8 EXTRA-TEXT bytes and renders replacement characters; encoding rejects invalid UTF-8. This parse/encode asymmetry follows CoreDNS rendering compatibility while RFC 8914 §2 requires UTF-8.
 - ECS FAMILY 0 is rejected; RFC 7871 §6 defines FAMILY 1 for IPv4 and FAMILY 2 for IPv6.
