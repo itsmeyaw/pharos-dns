@@ -237,8 +237,8 @@ async fn get_and_post_are_answered_over_http2_and_http1() {
             let (status, headers, body) = client.send(request).await;
             assert_eq!(status, StatusCode::OK, "{name}");
             assert_eq!(headers["content-type"], doh::MEDIA_TYPE, "{name}");
-            // RFC 8484 §5.1: freshness follows the lowest TTL.
-            assert_eq!(headers["cache-control"], "max-age=300", "{name}");
+            // RFC 8484 §5.1: freshness follows the lowest TTL, and only the client may reuse it.
+            assert_eq!(headers["cache-control"], "private, max-age=300", "{name}");
             assert_eq!(&body[..2], &7u16.to_be_bytes(), "{name}");
             assert_eq!(&body[2..4], &[0x81, 0x80], "{name}");
         }

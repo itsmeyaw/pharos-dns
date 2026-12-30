@@ -6,6 +6,7 @@
 
 - CNAME Self Lookup uses pooled buffers and futures (#86) but still copies the target Name and Query per Query; it is not allocation-free.
 - The CNAME rewrite depth limit counts all Self Lookups, including those from other Plugins; CoreDNS counts only CNAME rewrites.
+- A rewritten CNAME Response takes the final lookup's 12-bit RCODE (RFC 6604 §3; RFC 6891 §6.1.3); CoreDNS v1.15.0 keeps the first Response's RCODE.
 - Reaching that depth limit now returns SERVFAIL instead of a partial NOERROR chain (RFC 1034 §3.6.2).
 - EDNS rewrites use preallocated scratch storage and serialize Queries at the same Self Lookup depth; independent depths use separate buffers.
 - If the original Query had no OPT record, Pharos omits OPT from the Response as required by RFC 6891 §7. CoreDNS can return an OPT created by `rewrite edns0` to that client.

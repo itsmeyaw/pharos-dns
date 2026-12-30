@@ -121,6 +121,7 @@
   - SOA serial 0 is valid for initial load and refresh (RFC 1982 §7); CoreDNS's file loader uses 0 as its initial no-change sentinel.
   - When an SVCB/HTTPS RRset contains AliasMode and ServiceMode, Zone queries ignore ServiceMode records as RFC 9460 §2.4.1 requires; CoreDNS can return the mixed RRset.
   - Overlong DNAME substitution returns YXDOMAIN with exactly one DNAME and no Self Lookup (RFC 6672 §2.2); the older Pharos path returned SERVFAIL and could recurse through Self Lookup.
+  - A DS Query at a child Apex goes to the nearest ancestor `file` Zone of the same Server Block that holds a Zone Cut at or above that Apex, for the DS RRset, parent-side NODATA or a Referral (RFC 4035 §3.1.4.1, Erratum 5226). A cut at or above a nearer configured Zone does not count, also while that Zone has failed to load, so the Referral never points back to this server. Without such a cut the child answers NODATA. CoreDNS v1.15.0 always asks the child Zone.
 
 ## secondary
 
@@ -143,6 +144,7 @@
 
 - [grpc Plugin notes](../crates/pharos-plugins/src/grpc/README.md)
 - `grpc` TOs follow CoreDNS `HostPortOrFile`, including schemes and file nameservers that only fail at the first Query. A service-name port such as `:domain` fails the call, where grpc-go dials it. AD is cleared on replies (RFC 4035 §4.6), CoreDNS preserves it.
+- `grpc` handles EDNS Client Subnet where CoreDNS passes it through: unsigned Queries are sent with SCOPE PREFIX-LENGTH 0 and without edns-tcp-keepalive, REFUSED ECS Queries are retried without ECS, and replies with mismatched ECS are discarded (RFC 7871 §§6, 7.3, 11.2). An IPv6 zone is not sent in `:authority` (RFC 9844 §6).
 
 ## grpc_server
 
@@ -324,6 +326,7 @@
 - RFC 1034 §§3.4.1, 3.6.2: template CNAME targets restart for every QTYPE except CNAME and ANY; CoreDNS v1.15.0 restarts only A/AAAA ([`plugin/template/template.go`](https://github.com/coredns/coredns/blob/v1.15.0/plugin/template/template.go)).
 - RFC 2308 §3: an authoritative NXDOMAIN template SOA is placed in Authority even if configured as Answer; CoreDNS v1.15.0 keeps the configured section ([`plugin/template/template.go`](https://github.com/coredns/coredns/blob/v1.15.0/plugin/template/template.go)).
 - RFC 2308 §§2.2, 3: Pharos moves a configured NODATA SOA from Answer to Authority; CoreDNS v1.15.0 preserves the configured section ([`plugin/template/template.go`](https://github.com/coredns/coredns/blob/v1.15.0/plugin/template/template.go)). Positive QTYPE=SOA answers stay in Answer.
+- RFC 2308 §3: Pharos limits the TTL of a negative template SOA to min(TTL, MINIMUM); CoreDNS v1.15.0 keeps the configured TTL.
 - RFC 1035 §6.2: QCLASS=ANY template replies can contain selected-class records but clear AA; CoreDNS v1.15.0 marks template replies authoritative.
 
 ## view
@@ -431,7 +434,7 @@
 - If UPDATE is disabled, the Listener returns NOTIMP before validating UPDATE section framing; accepted malformed UPDATEs return FORMERR (RFC 2136 §3, §3.1.1).
 - The DNS Listener ignores the reserved header Z bit on receipt, as RFC 6895 §2.1 recommends, and clears it in generated Responses (conf/server #101).
 - Zero-question QUERY Messages route to the root Server Block when configured; CoreDNS's standard query path also permits QDCOUNT=0 (RFC 9619 §4; conf/server #101).
-- For DS at a configured zone cut, Pharos uses the parent Server Block; if no parent is configured, it routes to the child and returns authoritative NODATA, as RFC 4035 §3.1.4.1 requires (conf/server #101).
+- For DS at a configured zone cut, Pharos uses the nearest non-root parent Server Block; CoreDNS v1.15.0 uses the topmost one. With none, both route to the child block, even when a root Server Block exists. A child authority there returns authoritative NODATA. RFC 4035 §3.1.4.1 (Erratum 5226) requires that of a server with no authority above the child and no recursion. Pharos keeps CoreDNS's choice when the child or root block forwards. RFC 4035 sets no MUST for a server that offers recursion; its normal processing names the DS RRset or an error response, not child NODATA. The router cannot tell a forwarding root from an authoritative one (conf/server #101, #223).
 - Response OPT advertises Pharos's 4096-octet responder capacity, as RFC 6891 §§6.2.3–6.2.4 and RFC 3226 §3 recommend. The UDP send limit remains the normalized request size capped at 4096 (512 when OPT is absent). CoreDNS `bufsize` echoes its reduced size in the response OPT; Pharos keeps server capacity in the OPT instead (conf/server #101).
 - AD is preserved on local Responses, but cleared by default on unsigned forwarded Responses from plain UDP/TCP, TLS, QUIC and HTTPS Upstreams (RFC 4035 §4.6). This differs from CoreDNS, which preserves upstream AD; the trust-policy decision is tracked in [issue #110](https://github.com/itsmeyaw/pharos-dns/issues/110). TSIG Responses are relayed unchanged to preserve their MAC. The Listener also clears AD when it re-signs a forwarded Response without upstream transaction security (RFC 8945 §5.5); `forward` has no upstream TSIG mode.
 - Message-level RRSIG inception and expiration validation uses RFC 4034 §3.1.5 serial arithmetic from RFC 1982 §3.2; logging and offline signer refresh comparisons remain open (conf/server #101).
@@ -552,6 +555,7 @@
 - `any` synthesizes HINFO before checking CNAME and cannot sign the generated answer when DO=1 (RFC 8482 §4.2); CoreDNS v1.15.0 `plugin/any` has the same behavior.
 - `hosts` returns authoritative NXDOMAIN with a synthetic SOA for unmapped names instead of CoreDNS's SERVFAIL (RFC 1034 §4.3.2; RFC 2308 §3; CoreDNS v1.15.0 `plugin/hosts/hosts_test.go` `hostsExample`).
 - `hosts` authoritative NODATA also includes a synthetic SOA for negative caching (RFC 2308 §3).
+- `hosts` returns NODATA, not NXDOMAIN, for empty non-terminals and for PTR owners queried for another type, unless `fallthrough` passes them on; CoreDNS answers SERVFAIL (RFC 8020 §3.1).
 - The local plugin returns negative NODATA for `localhost.` apex NS/SOA queries as RFC 6761 §6.3 requires; CoreDNS's positive apex records are not retained.
 - The local plugin serves the RFC 6303 reverse-zone catalogue with authoritative negative answers and per-zone `disable`; configured file Zones take precedence.
 - Local answers set AA; local NS and SOA MNAME use resolvable `localhost.`, and SOA RNAME is `nobody.invalid.` (RFC 1034 §4.3.2; RFC 2181 §7.3; RFC 6303 §3; CoreDNS v1.15.0 `plugin/local`).
@@ -575,10 +579,11 @@
 - Template CNAME Self Lookup propagates the terminal RCODE when its configured RCODE is NOERROR; explicitly configured error RCODEs remain unchanged (RFC 6604 §3).
 - Template `ederror 0` adds `Other error` when no text is configured; configured UTF-8 text is preserved (RFC 8914 §4.1).
 - Rewrite CNAME chasing returns SERVFAIL at the documented depth limit rather than a partial NOERROR chain (RFC 1034 §3.6.2).
+- A rewritten CNAME Response takes the final lookup's 12-bit RCODE; CoreDNS v1.15.0 keeps the first Response's RCODE (RFC 6604 §3; RFC 6891 §6.1.3).
 - `tolerate-unready-endpoints=true` enables ordinary Service endpoint answers/transfers; ServiceImport endpoints ignore the annotation (KEP-752; conf/k8s #103).
 - Malformed multicluster names such as `bad..zone` are rejected; CoreDNS accepts and drops the malformed token (conf/k8s #103).
-- `forward` clamps `max_connect_attempts` to 1–3 per upstream/transport; zero means one. Unsigned ECS Queries reserve one attempt for the RFC 7871 §7.1.3 retry. Configured three therefore allows only two ECS-bearing attempts (RFC 9520 §3.1; CoreDNS default is `2n`).
+- `forward` clamps `max_connect_attempts` to 1–3 per upstream/transport; zero means one. Unsigned ECS Queries reserve one attempt for the RFC 7871 §7.3 retry. Configured three therefore allows only two ECS-bearing attempts (RFC 9520 §3.1; CoreDNS default is `2n`).
 - Mismatched upstream responses are discarded; if no valid response arrives, clients receive SERVFAIL rather than FORMERR (RFC 1035 §4.1.1).
-- ECS response FAMILY/SOURCE/ADDRESS are validated, longer SCOPE is accepted, outgoing SCOPE is zero, and REFUSED retries without ECS. TSIG-signed Queries are not rewritten and do not receive the ECS retry (RFC 7871 §§6,7.1.3,7.3; RFC 7828 §3.2.1).
+- ECS response FAMILY/SOURCE/ADDRESS are validated, longer SCOPE is accepted, outgoing SCOPE is zero, and REFUSED retries without ECS. TSIG-signed Queries are not rewritten and do not receive the ECS retry; SIG(0)-signed Queries do not receive the retry either (RFC 7871 §§6,7.1.3,7.3; RFC 7828 §3.2.1; RFC 2931 §3.1).
 - Cross-section repeated RRsets are relayed unchanged because RFC 2181 §5.5 is SHOULD NOT. Mixed-TTL RRsets are normalized to their lowest TTL.
 - UDP source sockets remain pooled and reuse ports for warmed zero-allocation forwarding; unpredictable source-port rotation remains deferred to issue #109 (RFC 5452 §9.2).

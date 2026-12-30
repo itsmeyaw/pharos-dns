@@ -1,5 +1,7 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    fmt::Write,
+    hash::BuildHasher,
     io::{BufReader, Read},
     net::IpAddr,
 };
@@ -11,6 +13,10 @@ pub(super) struct Map {
     pub(super) v4: HashMap<Vec<u8>, Vec<IpAddr>>,
     pub(super) v6: HashMap<Vec<u8>, Vec<IpAddr>>,
     pub(super) reverse: HashMap<IpAddr, Vec<Name>>,
+    // Parents of host names, and PTR owners with their parents. Hashes only, to keep big block
+    // lists small: a collision, which also ends `insert_existing` early, can turn one NXDOMAIN
+    // into NODATA or the reverse.
+    existing: HashSet<u64>,
 }
 
 impl Map {
@@ -154,14 +160,39 @@ impl Map {
         }
         let wildcard = text.starts_with("*.");
         let key = name.as_wire().to_ascii_lowercase();
+        // RFC 8020 §3.1: every ancestor of an owner name exists.
+        if let Some(&len) = key.first()
+            && len > 0
+        {
+            self.insert_existing(&key[1 + usize::from(len)..]);
+        }
         match ip {
             IpAddr::V4(_) => self.v4.entry(key).or_default().push(ip),
             IpAddr::V6(_) => self.v6.entry(key).or_default().push(ip),
         }
         if auto_reverse && !wildcard {
+            // RFC 8020 §3.1: the PTR owner and its ancestors exist too.
+            if !self.reverse.contains_key(&ip)
+                && let Some(owner) = reverse_name(ip)
+                && domains.iter().any(|domain| owner.is_subdomain_of(domain))
+            {
+                self.insert_existing(owner.as_wire());
+            }
             self.reverse.entry(ip).or_default().push(name);
         }
         Ok(())
+    }
+
+    fn insert_existing(&mut self, mut key: &[u8]) {
+        // A hash already present means its ancestors are present as well.
+        while self.existing.insert(self.existing.hasher().hash_one(key)) && key[0] != 0 {
+            key = &key[1 + usize::from(key[0])..];
+        }
+    }
+
+    pub(super) fn exists(&self, key: &[u8]) -> bool {
+        self.existing
+            .contains(&self.existing.hasher().hash_one(key))
     }
 
     pub(super) fn lookup_key(&self, key: &[u8], v4: bool) -> &[IpAddr] {
@@ -188,6 +219,24 @@ impl Map {
         let name: Name = text.parse().unwrap();
         self.lookup_key(&name.as_wire().to_ascii_lowercase(), v4)
     }
+}
+
+// RFC 1035 §3.5 and RFC 3596 §2.5: the owner name of an address's PTR records.
+fn reverse_name(ip: IpAddr) -> Option<Name> {
+    let mut text = String::with_capacity(73);
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, d] = ip.octets();
+            write!(text, "{d}.{c}.{b}.{a}.in-addr.arpa.").ok()?;
+        }
+        IpAddr::V6(ip) => {
+            for byte in ip.octets().iter().rev() {
+                write!(text, "{:x}.{:x}.", byte & 15, byte >> 4).ok()?;
+            }
+            text.push_str("ip6.arpa.");
+        }
+    }
+    text.parse().ok()
 }
 
 #[cfg(test)]
