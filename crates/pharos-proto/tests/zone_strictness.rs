@@ -443,6 +443,18 @@ fn generic_amtrelay_accepts_the_discovery_optional_bit() {
     assert!(parse(Type::AMTRELAY, &[r"\#", "5", "0a81c00002"]).is_err());
 }
 
+// RFC 1183 §3.2: the ISDN subaddress is optional.
+#[test]
+fn generic_isdn_subaddress_is_optional() {
+    for data in ["023132", "023132023030"] {
+        let size = (data.len() / 2).to_string();
+        assert!(parse(Type::ISDN, &[r"\#", &size, data]).is_ok(), "{data}");
+    }
+    assert!(parse(Type::ISDN, &[r"\#", "0"]).is_err());
+    assert!(parse(Type::ISDN, &[r"\#", "1", "00"]).is_err());
+    assert!(parse(Type::HINFO, &[r"\#", "3", "023132"]).is_err());
+}
+
 // RFC 4025 §2.5 and RFC 8777 §§4.2.3–4.2.4: a gateway or relay type above 0 needs its field.
 #[test]
 fn generic_gateway_types_require_the_gateway() {

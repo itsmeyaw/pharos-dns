@@ -577,7 +577,15 @@ fn generic_rdata(rtype: Type, data: &[u8]) -> Result<Vec<u8>, String> {
         28 => b"v",
         2..=5 | 7..=9 | 12 | 23 | 39 => b"n",
         6 => b"nn44444",
-        13 | 20 => b"ss",
+        13 => b"ss",
+        // RFC 1183 §3.2: the ISDN subaddress is optional; the address is not.
+        20 if data
+            .first()
+            .is_some_and(|&len| len != 0 && usize::from(len) + 1 == data.len()) =>
+        {
+            b"s"
+        }
+        20 => b"ss",
         14 | 17 | 58 => b"nn",
         15 | 18 | 21 | 36 | 107 => b"2n",
         19 | 100 => b"s",
