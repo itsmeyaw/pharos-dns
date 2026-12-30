@@ -49,6 +49,21 @@ fn rejects_invalid_queries_and_honors_class_flag() {
     ));
 }
 
+// RFC 5936 §2.1.1: an AXFR Query has one Question; more than one never reaches a Plugin.
+#[test]
+fn axfr_query_with_two_questions_is_formerr_before_chain() {
+    let mut wire = valid();
+    wire[5] = 2;
+    wire[16] = 252;
+    wire.extend_from_slice(&[1, b'a', 0, 0, 252, 0, 1]);
+    let mut response = Vec::with_capacity(512);
+    assert!(matches!(
+        admit(&wire, false, &mut response),
+        Admission::Respond
+    ));
+    assert_eq!(Message::parse(&response).unwrap().rcode(), Rcode::FORMERR);
+}
+
 #[test]
 fn bad_edns_version_is_answered_before_chain() {
     let mut wire = valid();
