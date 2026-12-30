@@ -187,6 +187,25 @@ fn notify_ignores_valid_authority_and_additional_records() {
     assert_eq!(query.additionals().count(), 0);
 }
 
+// RFC 6891 §6.1.1: more than one OPT is FORMERR; RFC 1996 §3.9 does not exempt NOTIFY.
+#[test]
+fn notify_with_two_opt_records_is_a_format_error() {
+    let mut wire = valid();
+    wire[2..4].copy_from_slice(&0x2000_u16.to_be_bytes());
+    wire[11] = 2;
+    for _ in 0..2 {
+        wire.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0]);
+    }
+    let mut response = Vec::with_capacity(512);
+    assert!(matches!(
+        admit(&wire, false, &mut response),
+        Admission::Respond
+    ));
+    let message = Message::parse(&response).unwrap();
+    assert_eq!(message.rcode(), Rcode::FORMERR);
+    assert!(message.opt().is_some());
+}
+
 #[test]
 fn notify_requires_a_question_but_allows_multiple_questions() {
     let mut response = Vec::with_capacity(512);

@@ -364,8 +364,11 @@ impl<'a> Message<'a> {
                     // RFC 1996 §3.9: Ignore OPT records in the ignored Authority section.
                     // RFC 6891 §6.1.4: Ignore reserved OPT flag bits when validating received OPT.
                     if rr.rtype == Type::OPT && !(notify && section == 2) {
+                        // RFC 6891 §6.1.1: a second OPT is FORMERR, on NOTIFY too.
+                        if has_opt {
+                            return Err(MessageError::InvalidOpt);
+                        }
                         if section != 3
-                            || has_opt
                             || rr.name.labels().next().is_some()
                             // RFC 7871 §6: A malformed ECS option invalidates the OPT (FORMERR).
                             || EdnsOptions::parse(rr.rdata).is_err()

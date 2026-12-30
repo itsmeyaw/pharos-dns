@@ -430,7 +430,7 @@
 - Pharos permits up to 255 pointer hops per name and 8192 aggregate pointer hops across Message QNAME/owner-name parsing; this bounds repeated pointer traversal. miekg/dns v1.1.73 permits 126 per name (RFC 1035 §4.1.4; conf/server #101).
 - Pharos rejects decimal name escapes above 255 instead of wrapping them to an octet as miekg/dns v1.1.73 does in `defaults.go`; RFC 1035 §5.1 governs per ADR 0002.
 - SIG(0) and TSIG must be the final Additional RR; OPT may precede them (RFCs 6891 §6.1.1, 2931 §3.1, 8945 §§5.1–5.2).
-- The protocol parser rejects duplicate OPT records, OPT records outside Additional, and non-root OPT owners as invalid Messages intended for FORMERR.
+- The protocol parser rejects duplicate OPT records, OPT records outside Additional, and non-root OPT owners as invalid Messages intended for FORMERR. A second OPT is FORMERR on NOTIFY too (RFC 6891 §6.1.1); other malformed NOTIFY Additional data is still ignored (RFC 1996 §3.9).
 - DSO session Primary TLVs are unsupported; the Listener suppresses ID-zero DSO requests without inspecting their Primary TLV (RFC 8490 §5.4.1).
 - The DNS Listener silently drops datagrams or TCP messages shorter than the 12-octet DNS header: no Message ID is guaranteed, and a reply to a one-byte datagram would amplify 12x. RFC 5625 §6.3 allows dropping intrinsically malformed packets (MAY) though it prefers a synthesized error (SHOULD); CoreDNS/miekg/dns likewise drops headers it cannot unpack. Messages with a complete header and malformed body receive FORMERR.
 - TKEY QTYPE Queries return NOTIMP before Plugin dispatch, including QCLASS=ANY, because the server has no TKEY service; RFC 2930 §3 permits NOTIMP or REFUSED.
