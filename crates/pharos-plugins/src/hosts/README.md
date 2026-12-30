@@ -5,6 +5,7 @@
 ## hosts
 
 - An unmapped IN-class name without fallthrough gets authoritative NXDOMAIN and a synthetic SOA, unlike CoreDNS's SERVFAIL (RFC 1034 §4.3.2; RFC 2308 §3).
+- Without fallthrough, an empty non-terminal (a parent of a host name, or of a PTR owner inside the configured Domains) gets NODATA, not NXDOMAIN, and so does a PTR owner queried for another type (RFC 8020 §3.1); CoreDNS answers SERVFAIL. Each distinct parent costs a 64-bit hash of memory. With fallthrough these names still pass to Next.
 - Authoritative NODATA includes a synthetic SOA for negative caching (RFC 2308 §3).
 - Non-IN classes other than ANY pass through. QCLASS=ANY positive hits may receive IN host data with AA clear; missing/negative names pass through instead of using IN-only data to assert denial (RFC 1035 §6.2; RFC 2308 §2). A terminal miss becomes SERVFAIL, matching CoreDNS v1.15.0. CoreDNS sets AA on positive hosts replies.
 - Wildcard lookup replaces only the leftmost QNAME label; it does not search ancestor suffixes for the closest encloser (RFC 4592 §§2.2.1, 3.3). This matches CoreDNS v1.15.0's single wildcard-key lookup.

@@ -153,8 +153,8 @@ pub(super) fn parse(cursor: &mut Cursor<'_>, root: Option<&Path>) -> Result<Grpc
         // grpc-go takes the `:authority` from the credentials' server name, else the target.
         let authority = tls_servername.clone().unwrap_or_else(|| match &target {
             Target::Tcp(address) => address.to_string(),
-            // RFC 6874 §2: a zone in a URI host is written after `%25`.
-            Target::Host { host, port } => join_host_port(&host.replace('%', "%25"), *port),
+            // RFC 9844 §6 and RFC 4007 §11.2: a zone identifier is local to this node and is not sent.
+            Target::Host { host, port } => join_host_port(strip_zone(host), *port),
             Target::Unix(_) | Target::Invalid(_) => "localhost".to_owned(),
         });
         let client = Client::new(target, tls, &authority)

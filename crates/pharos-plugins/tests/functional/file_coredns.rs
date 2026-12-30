@@ -2773,3 +2773,152 @@ async fn coredns_tsig_readme_requires_signed_ixfr() {
     listener.shutdown().await.unwrap();
     lifecycle.run(pharos_server::Phase::Shutdown).await.unwrap();
 }
+
+// RFC 4035 §3.1.4.1 with Erratum 5226: a served Zone above a child Apex outranks the child for DS.
+#[tokio::test]
+async fn ds_at_child_apex_uses_the_nearest_served_ancestor_zone() {
+    let dir = tempfile::tempdir().unwrap();
+    let soa = "@ 60 IN SOA ns.example. host.example. 1 60 60 60 60\n@ 60 IN NS ns.example.\n";
+    let digest = "00".repeat(32);
+    let write = |file: &str, records: &str| {
+        let path = dir.path().join(file);
+        std::fs::write(&path, format!("{soa}{records}")).unwrap();
+        path.display().to_string()
+    };
+    let grandparent = write("a.zone", "b 60 IN NS ns.example.\n");
+    let parent = write(
+        "b.zone",
+        &format!("c 60 IN NS ns.example.\nc 60 IN DS 1 13 2 {digest}\n"),
+    );
+    let child = write("c.zone", "");
+    let chain = |files: &[(&str, &str)]| {
+        let directives_text: String = files
+            .iter()
+            .map(|(path, origin)| format!(" file {path} {origin}\n"))
+            .collect();
+        let blocks = parse("Corefile", &format!(".:53 {{\n{directives_text}}}")).unwrap();
+        configure::<Chain>(&blocks, directives()).unwrap()
+    };
+    let root: Name = ".".parse().unwrap();
+
+    // Zone b.a. is not served: a. refers to it instead of c.b.a. answering NODATA.
+    let gap = chain(&[(&grandparent, "a."), (&child, "c.b.a.")]);
+    let (outcome, wire) = query_chain(&gap[0].config, &root, "C.B.A.", Type::DS).await;
+    assert_eq!(outcome, Outcome::Response);
+    let response = Message::parse(&wire).unwrap();
+    assert_eq!(response.rcode(), Rcode::NOERROR);
+    assert!(!response.aa());
+    assert_eq!(response.answer_count(), 0);
+    let referral = response.authorities().next().unwrap();
+    assert_eq!(
+        (referral.rtype, referral.name.to_string().as_str()),
+        (Type::NS, "b.a.")
+    );
+
+    let all = chain(&[(&grandparent, "a."), (&parent, "b.a."), (&child, "c.b.a.")]);
+    let (_, wire) = query_chain(&all[0].config, &root, "c.b.a.", Type::DS).await;
+    let response = Message::parse(&wire).unwrap();
+    assert!(response.aa());
+    assert_eq!(response.answers().next().unwrap().rtype, Type::DS);
+
+    // Other types at the child Apex stay with the child Zone.
+    let (_, wire) = query_chain(&all[0].config, &root, "c.b.a.", Type::SOA).await;
+    let response = Message::parse(&wire).unwrap();
+    assert!(response.aa());
+    assert_eq!(
+        response.answers().next().unwrap().name.to_string(),
+        "c.b.a."
+    );
+
+    // No served Zone above the child: authoritative NODATA from the child Apex.
+    let only = chain(&[(&child, "c.b.a.")]);
+    let (_, wire) = query_chain(&only[0].config, &root, "c.b.a.", Type::DS).await;
+    let response = Message::parse(&wire).unwrap();
+    assert_eq!(response.rcode(), Rcode::NOERROR);
+    assert!(response.aa());
+    assert_eq!(response.answer_count(), 0);
+    let soa = response.authorities().next().unwrap();
+    assert_eq!(
+        (soa.rtype, soa.name.to_string().as_str()),
+        (Type::SOA, "c.b.a.")
+    );
+}
+
+// RFC 4035 §3.1.4.1: DS processing applies at a Zone Cut; without one the child Apex answers NODATA.
+#[tokio::test]
+async fn ds_at_child_apex_stays_with_the_child_without_a_zone_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let soa = "@ 60 IN SOA ns.example. host.example. 1 60 60 60 60\n@ 60 IN NS ns.example.\n";
+    let write = |file: &str, records: &str| {
+        let path = dir.path().join(file);
+        std::fs::write(&path, format!("{soa}{records}")).unwrap();
+        path.display().to_string()
+    };
+    let bare = write("bare.zone", "");
+    let delegating_b = write("a.zone", "b 60 IN NS ns.example.\n");
+    let delegating_c = write("c-cut.zone", "c 60 IN NS ns.example.\n");
+    let delegating_cb = write(
+        "cb-cut.zone",
+        &format!(
+            "c.b 60 IN NS ns.example.\nc.b 60 IN DS 1 13 2 {}\n",
+            "00".repeat(32)
+        ),
+    );
+    let root: Name = ".".parse().unwrap();
+    let ds = async |directives_text: String| {
+        let blocks = parse("Corefile", &format!(".:53 {{\n{directives_text}\n}}")).unwrap();
+        let chain = configure::<Chain>(&blocks, directives()).unwrap();
+        let (outcome, wire) = query_chain(&chain[0].config, &root, "c.b.a.", Type::DS).await;
+        assert_eq!(outcome, Outcome::Response);
+        wire
+    };
+    let nodata_from = |wire: &[u8], apex: &str| {
+        let response = Message::parse(wire).unwrap();
+        assert_eq!(response.rcode(), Rcode::NOERROR);
+        assert!(response.aa());
+        assert_eq!(response.answer_count(), 0);
+        assert_eq!(response.additional_count(), 0);
+        let soa = response.authorities().next().unwrap();
+        assert_eq!(
+            (soa.rtype, soa.name.to_string().as_str()),
+            (Type::SOA, apex)
+        );
+    };
+
+    let wire = ds(format!("file {bare} a.\nfile {bare} c.b.a.")).await;
+    nodata_from(&wire, "c.b.a.");
+
+    // Fallthrough must not pass the Query on to the next Plugin.
+    let wire = ds(format!(
+        "file {bare} b.a.\nfile {bare} c.b.a. {{\n fallthrough\n}}\nwhoami"
+    ))
+    .await;
+    nodata_from(&wire, "c.b.a.");
+
+    // A Referral from a. to the served b.a. would loop.
+    let wire = ds(format!(
+        "file {delegating_b} a.\nfile {bare} b.a.\nfile {bare} c.b.a."
+    ))
+    .await;
+    nodata_from(&wire, "c.b.a.");
+
+    // A parent with the cut and no DS gives parent-side NODATA.
+    let wire = ds(format!("file {delegating_c} b.a.\nfile {bare} c.b.a.")).await;
+    nodata_from(&wire, "b.a.");
+
+    // The nearest ancestor holding the cut wins over a nearer one without it.
+    let wire = ds(format!(
+        "file {delegating_cb} a.\nfile {bare} b.a.\nfile {bare} c.b.a."
+    ))
+    .await;
+    let response = Message::parse(&wire).unwrap();
+    assert!(response.aa());
+    assert_eq!(response.answers().next().unwrap().rtype, Type::DS);
+
+    // Of two ancestors holding a cut, the nearer one wins.
+    let wire = ds(format!(
+        "file {delegating_cb} a.\nfile {delegating_c} b.a.\nfile {bare} c.b.a."
+    ))
+    .await;
+    nodata_from(&wire, "b.a.");
+}
