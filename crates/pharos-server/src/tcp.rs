@@ -390,6 +390,7 @@ async fn serve<H, R, W>(
                 Action::Stream(transfer) => Some(transfer),
             };
             let signing = transfer.as_ref().and_then(|stream| stream.signing.clone());
+            let edns = transfer.as_ref().and_then(|stream| stream.edns);
             let mut signer = match signing.as_ref() {
                 Some(signing) => match pharos_proto::TsigRecord::parse(&query) {
                     Ok(record) => Some(pharos_proto::TsigStream::new(&signing.key, record.mac)),
@@ -431,6 +432,11 @@ async fn serve<H, R, W>(
                         }
                     }
                 }
+                // RFC 9103 §6.3.4: every Response to an AXFR Query with OPT includes an OPT.
+                if let Some(dnssec_ok) = edns {
+                    append_opt(&mut response, dnssec_ok);
+                }
+                // RFC 6891 §6.1.1: TSIG stays the last record, so it is appended after the OPT.
                 if let (Some(signer), Some(signing)) = (signer.as_mut(), signing.as_ref()) {
                     // RFC 8945 §5.3.1: sign every stream Message with the preceding MAC.
                     // RFC 5936 §2.2.1: Include appended TSIG records in ARCOUNT.
@@ -520,6 +526,19 @@ async fn serve<H, R, W>(
         // RFC 7858 §3.4: Use rustls shutdown so DoT connections send TLS close_notify.
         let _ = timeout(options.write, writer.shutdown()).await;
     }
+}
+
+// RFC 6891 §6.1.2: an option-free OPT with a root name, counted in ARCOUNT.
+// RFC 3225 §3: the Response copies the Query's DO bit.
+fn append_opt(wire: &mut Vec<u8>, dnssec_ok: bool) {
+    let Some(count) = wire.get_mut(10..12) else {
+        return;
+    };
+    let additional = u16::from_be_bytes([count[0], count[1]]).saturating_add(1);
+    count.copy_from_slice(&additional.to_be_bytes());
+    let [high, low] = pharos_proto::Opt::RESPONSE_UDP_PAYLOAD_SIZE.to_be_bytes();
+    let flags = if dnssec_ok { 0x80 } else { 0 };
+    wire.extend_from_slice(&[0, 0, 41, high, low, 0, 0, flags, 0, 0, 0]);
 }
 
 #[cfg(test)]

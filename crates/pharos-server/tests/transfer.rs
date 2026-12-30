@@ -1218,6 +1218,62 @@ async fn receive(socket: &mut TcpStream) -> Vec<u8> {
     wire
 }
 
+// AXFR Query for `a.` with an OPT that sets DO.
+const EDNS_AXFR: [u8; 30] = [
+    0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1, b'a', 0, 0, 252, 0, 1, 0, 0, 41, 4, 208, 0, 0, 128, 0,
+    0, 0,
+];
+
+fn assert_opt(message: Message<'_>) {
+    let opt = message.opt().expect("OPT");
+    assert_eq!((opt.version(), opt.dnssec_ok()), (0, true));
+}
+
+// RFC 9103 §6.3.4: every Response to an AXFR Query with OPT includes an OPT.
+#[tokio::test]
+async fn edns_axfr_repeats_opt_in_every_message() {
+    let listener = serve_transfer(".", Transfer).await;
+    let mut socket = TcpStream::connect(listener.local_addr()).await.unwrap();
+    exchange(&mut socket, &EDNS_AXFR).await;
+    for _ in 0..3 {
+        assert_opt(Message::parse(&receive(&mut socket).await).unwrap());
+    }
+    drop(socket);
+    listener.shutdown().await.unwrap();
+}
+
+// RFC 6891 §6.1.1 and RFC 8945 §5.3: the OPT precedes the TSIG, which covers it.
+#[tokio::test]
+async fn signed_edns_axfr_verifies_with_opt_before_tsig() {
+    let listener = serve_transfer(".", SignedTransfer).await;
+    let key = pharos_proto::TsigKey::new(
+        "key.".parse().unwrap(),
+        pharos_proto::TsigAlgorithm::Sha256,
+        b"secret",
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut query = EDNS_AXFR.to_vec();
+    key.sign(&mut query, now, 300, None).unwrap();
+    let mac = pharos_proto::TsigRecord::parse(&query).unwrap().mac;
+    let mut verifier = pharos_proto::TsigStream::new(&key, mac);
+    let mut socket = TcpStream::connect(listener.local_addr()).await.unwrap();
+    exchange(&mut socket, &query).await;
+    for _ in 0..3 {
+        let wire = receive(&mut socket).await;
+        assert!(verifier.verify(&wire, now, 0).unwrap().is_some());
+        let message = Message::parse(&wire).unwrap();
+        assert_opt(message);
+        let types: Vec<_> = message.additionals().map(|record| record.rtype).collect();
+        assert_eq!(types, [Type::OPT, Type::TSIG]);
+    }
+    verifier.finish().unwrap();
+    drop(socket);
+    listener.shutdown().await.unwrap();
+}
+
 // RFC 5936 §2.2.1: a server not authoritative for the Zone answers NOTAUTH.
 #[tokio::test]
 async fn transfer_query_matching_no_server_block_is_notauth() {
