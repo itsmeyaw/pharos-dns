@@ -18,6 +18,7 @@
 - A Service published by hostname is an alias: every QTYPE at its name gets the CNAME, so SRV records exist only at `_port._proto` names. A/AAAA Queries at those names get NODATA. An ingress entry without IP or hostname is ignored.
 - QCLASS CH, HS and others pass to the next Plugin. QCLASS ANY gets the IN data with AA clear (RFC 1035 §§3.2.5, 6.2). The server refuses non-IN classes unless `forward` or `chaos` is configured on the Listener.
 - A reverse name of a published address gets NODATA for QTYPEs other than PTR and ANY (RFC 1034 §4.3.2). With `fallthrough` they pass to the next Plugin instead, so it keeps serving its records there (ADR 0003); ANY still gets the PTR.
+- With `headless`, a headless Service that has external addresses answers with those, at its name and at any endpoint name, also without ready endpoints. This is CoreDNS behaviour, documented in its README. Kubernetes DNS spec §2.4.1 describes the cluster zone, not this external zone.
 
 ## Sources
 
