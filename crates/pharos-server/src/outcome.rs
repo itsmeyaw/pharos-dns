@@ -7,7 +7,10 @@ use std::{
     sync::Arc,
 };
 
-use crate::{Action, Error, Outcome, Protocol, admission::write_error};
+use crate::{
+    Action, Error, Outcome, Protocol,
+    admission::{write_error, write_error_without_opt, write_minimal},
+};
 
 /// Per-Query TSIG request; keys are shared with the Listener's configuration.
 pub enum TsigSigning {
@@ -91,11 +94,11 @@ pub(crate) fn finish(
             if qtype == Some(Type::IXFR) {
                 if let Err(error) = udp_ixfr(query, &mut stream, response) {
                     log(error);
-                    write_error(query, response, Rcode::SERVFAIL);
+                    write_error_without_opt(query, response, Rcode::SERVFAIL);
                 }
             } else {
                 // RFC 5936 §4.2: AXFR is carried over TCP, not UDP.
-                write_error(query, response, Rcode::REFUSED);
+                write_error_without_opt(query, response, Rcode::REFUSED);
             }
         }
         // RFC 1035 §4.1.1: Return an accepted response RCODE in the DNS header.
@@ -107,13 +110,13 @@ pub(crate) fn finish(
             ) {
                 return Action::Drop;
             }
-            write_error(query, response, code);
+            write_error_without_opt(query, response, code);
         }
         // RFC 1035 §4.1.1: Encode a processing error as RCODE 2 (SERVFAIL).
         // RFC 9250 §4.3.2: Return DNS errors, including SERVFAIL, in DNS Responses.
         Outcome::Error(error) => {
             log(error);
-            write_error(query, response, Rcode::SERVFAIL);
+            write_error_without_opt(query, response, Rcode::SERVFAIL);
         }
         Outcome::Response => {}
     }
@@ -154,23 +157,10 @@ pub(crate) fn finish(
                     .count();
             if before.is_some_and(|count| count > after) {
                 // RFC 8945 §5.3: a TSIG-truncated Response contains only the Question and TSIG.
+                // RFC 6891 §7: and the OPT, when the Query had one.
                 let flags = (message.flags() | 0x0200) & !0x000f;
-                let mut builder = MessageBuilder::new(
-                    response,
-                    response_limit(query, protocol) - reserved,
-                    query.id(),
-                    flags,
-                )
-                .map_err(Error::Build)?;
-                for question in query.questions() {
-                    if !builder
-                        .question(question.name, question.qtype, question.qclass)
-                        .map_err(Error::Build)?
-                    {
-                        return Err(Error::ResponseBufferTooSmall);
-                    }
-                }
-                let _ = builder.finish();
+                let limit = response_limit(query, protocol) - reserved;
+                write_minimal(query, response, flags, Rcode::NOERROR, limit, query.opt());
             }
             Ok(())
         })

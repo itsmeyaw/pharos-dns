@@ -648,3 +648,61 @@ fn truncation_omits_whole_additional_rrsets_and_flags_missing_in_domain_glue() {
         );
     }
 }
+
+// RFC 6891 §6.1.1: error Responses, including the fallback for a malformed Response, keep the OPT.
+#[test]
+fn error_responses_to_edns_queries_include_opt() {
+    let wire = query(true);
+    let query = Message::parse(&wire).unwrap();
+    for outcome in [
+        Outcome::Unanswered(Rcode::REFUSED),
+        Outcome::Error(Error::NoNextPlugin),
+        Outcome::Response,
+    ] {
+        let mut response = vec![0xff; 7];
+        finish_outcome(query, Protocol::Udp, outcome, &mut response, |_| {});
+        let message = Message::parse(&response).unwrap();
+        assert!(message.opt().unwrap().dnssec_ok());
+        assert_eq!(message.opt().unwrap().udp_payload_size(), 4096);
+    }
+}
+
+const NOW: u64 = 1_000;
+
+fn tsig_key() -> pharos_proto::TsigKey {
+    pharos_proto::TsigKey::new(
+        "key.".parse().unwrap(),
+        pharos_proto::TsigAlgorithm::Sha256,
+        b"secret",
+    )
+}
+
+// RFC 6891 §7: a Response truncated for Pharos's own TSIG still includes the OPT.
+#[test]
+fn truncated_signed_response_keeps_the_opt() {
+    use pharos_server::{TsigSigning, finish_outcome_signed};
+    let key = std::sync::Arc::new(tsig_key());
+    let mut wire = query(true);
+    wire[22..24].copy_from_slice(&512_u16.to_be_bytes());
+    key.sign(&mut wire, NOW, 300, None).unwrap();
+    let mac = key.verify(&wire, NOW, None, 0).unwrap().mac;
+    let mut response = response(8);
+    finish_outcome_signed(
+        Message::parse(&wire).unwrap(),
+        Protocol::Udp,
+        Outcome::Response,
+        &mut response,
+        Some(TsigSigning::Signed {
+            key: std::sync::Arc::clone(&key),
+            time: NOW,
+            fudge: 300,
+            reserved: 5 + 26 + 13 + 32,
+        }),
+        |e| panic!("{e}"),
+    );
+    let message = Message::parse(&response).unwrap();
+    assert!(response.len() <= 512);
+    assert!(message.tc());
+    assert!(message.opt().is_some());
+    key.verify(&response, NOW, Some(mac), 0).unwrap();
+}

@@ -368,17 +368,12 @@ impl<'a> Message<'a> {
                         if has_opt {
                             return Err(MessageError::InvalidOpt);
                         }
+                        // RFC 6891 §7: a malformed OPT is FORMERR, on NOTIFY too.
                         if section != 3
                             || rr.name.labels().next().is_some()
                             // RFC 7871 §6: A malformed ECS option invalidates the OPT (FORMERR).
                             || EdnsOptions::parse(rr.rdata).is_err()
                         {
-                            if notify && section == 3 {
-                                // RFC 1996 §3.9: ignore malformed Additional data on NOTIFY.
-                                counts[3] = 0;
-                                notify_tsig_count = 0;
-                                break 'sections;
-                            }
                             return Err(MessageError::InvalidOpt);
                         }
                         has_opt = true;
