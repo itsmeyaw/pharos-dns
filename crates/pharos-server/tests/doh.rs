@@ -285,7 +285,14 @@ fn max_age_without_an_answer_is_capped_by_the_soa_minimum() {
 }
 
 #[test]
-fn cache_control_names_the_max_age() {
-    assert_eq!(doh::cache_control(0).to_str().unwrap(), "max-age=0");
-    assert_eq!(doh::cache_control(3600).to_str().unwrap(), "max-age=3600");
+fn cache_control_is_private_and_names_the_max_age() {
+    // RFC 9111 §5.2.2.7: a shared cache must not store a private response.
+    assert_eq!(
+        doh::cache_control(0).to_str().unwrap(),
+        "private, max-age=0"
+    );
+    assert_eq!(
+        doh::cache_control(3600).to_str().unwrap(),
+        "private, max-age=3600"
+    );
 }

@@ -270,6 +270,8 @@ fn ttl_lifetime(message: &Message<'_>, now: i64) -> u32 {
 }
 
 /// A `Cache-Control` field value for a freshness lifetime.
+// RFC 8484 §5.1: an answer may depend on the client, so shared caches must not reuse it.
+// RFC 9111 §5.2.2.7: `private` forbids shared caches to store; the client's own cache still may.
 #[must_use]
 pub fn cache_control(max_age: u32) -> HeaderValue {
     // Values are built once, so a Response clones a reference-counted value instead of allocating one.
@@ -277,7 +279,7 @@ pub fn cache_control(max_age: u32) -> HeaderValue {
     let values = VALUES.get_or_init(|| {
         (0..=MAXIMUM_TTL)
             .map(|seconds| {
-                HeaderValue::from_str(&format!("max-age={seconds}"))
+                HeaderValue::from_str(&format!("private, max-age={seconds}"))
                     .expect("ASCII digits form a header value")
             })
             .collect()
