@@ -602,9 +602,27 @@ async fn refresh(shared: &Arc<Shared>, zone: &Arc<SecondaryZone>) {
     }));
     let mut delay = Duration::from_millis(250);
     // RFC 9432 §5.1: Retry transfers so catalog processing resumes after success.
-    while let Err(error) = transfer(shared, zone).await {
+    loop {
         let kept = zone.current.load().is_some();
-        let wait = if kept { timers(zone).1 } else { delay };
+        // RFC 1034 §4.3.5: a copy kept over a Restart or migration is transferred only if the serial changed.
+        let result = if kept {
+            match should_transfer(zone).await {
+                Ok(Some((primary, socket))) => {
+                    transfer_on_connection(shared, zone, primary, socket, None).await
+                }
+                checked => checked.map(drop),
+            }
+        } else {
+            transfer(shared, zone).await
+        };
+        let Err(error) = result else { break };
+        // RFC 1035 §3.3.13: a kept copy backs off up to RETRY, so a short outage ends soon after a Restart.
+        let limit = if zone.current.load().is_some() {
+            timers(zone).1
+        } else {
+            Duration::from_secs(10)
+        };
+        let wait = delay.min(limit);
         // RFC 9432 §5.1: Log transfer failures with errors to identify broken catalogs.
         pharos_server::logging::log(
             "WARN",
@@ -614,13 +632,8 @@ async fn refresh(shared: &Arc<Shared>, zone: &Arc<SecondaryZone>) {
                 zone.config.apex
             ),
         );
-        // RFC 1035 §3.3.13: a kept copy has SOA timers, so RETRY paces the next check.
-        if kept {
-            zone.retry.notify_one();
-            break;
-        }
-        tokio::time::sleep(delay).await;
-        delay = (delay * 2).min(Duration::from_secs(10));
+        tokio::time::sleep(wait).await;
+        delay = (delay * 2).min(limit);
     }
     'restart: loop {
         let (refresh, retry, _) = timers(zone);

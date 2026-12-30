@@ -27,8 +27,10 @@ See the [CoreDNS secondary documentation](https://github.com/coredns/coredns/tre
 - Only an equal serial confirms the copy. A Primary Server with an older serial counts as a failed check
   (RFC 1982 §3.2): the next one is tried, then RETRY, and EXPIRE is not renewed. An expired Zone takes
   the older copy. CoreDNS treats an older serial as a successful refresh.
-- After a Restart or catalog migration, a kept copy whose first transfer fails is checked again every
-  RETRY.
+- After a Restart or catalog migration, a kept copy is checked by SOA serial and transferred only if it
+  changed. Failures, an older serial too, back off from 250 ms, doubling up to RETRY (RFC 1035 §3.3.13),
+  so a short outage does not cost a RETRY wait. CoreDNS transfers the whole Zone again, backing off up
+  to 10 seconds.
 - An expired Zone answers SERVFAIL to Queries, AXFR and IXFR (RFC 1034 §4.3.5). The copy stays in
   memory, unused, so an unchanged serial can revive it without a transfer. CoreDNS still transfers an
   expired Zone to its own Secondary Servers.

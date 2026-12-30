@@ -1699,8 +1699,13 @@ async fn assert_no_connection(listener: &tokio::net::TcpListener) {
     }
 }
 
-/// Answer one Query on `socket` with apex records of `types`.
-async fn respond(socket: &mut tokio::net::TcpStream, flags: u16, types: &[Type], soa: [u32; 5]) {
+/// Answer one Query on `socket` with apex records of `types`, and return its QTYPE.
+async fn respond(
+    socket: &mut tokio::net::TcpStream,
+    flags: u16,
+    types: &[Type],
+    soa: [u32; 5],
+) -> Type {
     use pharos_proto::{Message, MessageBuilder, Section};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut input = vec![0; usize::from(socket.read_u16().await.unwrap())];
@@ -1725,6 +1730,7 @@ async fn respond(socket: &mut tokio::net::TcpStream, flags: u16, types: &[Type],
     let _ = builder.finish();
     socket.write_u16(output.len() as u16).await.unwrap();
     socket.write_all(&output).await.unwrap();
+    question.qtype
 }
 
 const NOERROR: u16 = 0x8400;
@@ -1831,7 +1837,6 @@ async fn kept_copy_expires_while_the_first_transfer_after_restart_fails() {
     let _ = task.await;
     let started = tokio::time::Instant::now();
     let task = tokio::spawn(update::run(shared, Arc::clone(&zone)));
-    // One refused transfer, then SOA checks every RETRY.
     while started.elapsed() < std::time::Duration::from_secs(220) {
         refuse(&listener, soa).await;
         assert_eq!(
@@ -2139,5 +2144,40 @@ async fn repeated_failed_notifies_do_not_postpone_the_pending_retry() {
     advance(10).await;
     refuse(&first, soa).await;
     answer_soa(&second, soa).await;
+    task.abort();
+}
+
+// RFC 1034 §4.3.5: a kept copy is checked by SOA, soon after a short outage and at RETRY in a long one.
+#[tokio::test(start_paused = true)]
+async fn kept_copy_checks_the_serial_and_backs_off_up_to_retry() {
+    let _clock = hold_clock();
+    let [older, equal, newer] = [4, 5, 6].map(|serial| [serial, 100, 40, 20_000, 60]);
+    let (listener, shared, zone, task) = running_secondary(equal).await;
+    task.abort();
+    let _ = task.await;
+    let task = tokio::spawn(update::run(shared, Arc::clone(&zone)));
+    // RFC 1982 §3.2: an older serial is a failure, so no AXFR follows it.
+    for millis in [250, 500, 1000, 2000, 4000, 8000, 16000, 32000, 40000, 40000] {
+        let mut socket = connection(&listener).await;
+        let asked = respond(&mut socket, NOERROR, &[Type::SOA], older).await;
+        assert_eq!(asked, Type::SOA);
+        closed(socket).await;
+        assert_no_connection(&listener).await;
+        tokio::time::advance(std::time::Duration::from_millis(millis - 20)).await;
+        assert_no_connection(&listener).await;
+        tokio::time::advance(std::time::Duration::from_millis(20)).await;
+    }
+    let mut socket = connection(&listener).await;
+    respond(&mut socket, NOERROR, &[Type::SOA], newer).await;
+    assert_eq!(respond(&mut socket, NOERROR, ZONE, newer).await, Type::AXFR);
+    while zone.current.load().as_ref().unwrap().serial() != Some(6) {
+        tokio::task::yield_now().await;
+    }
+    // The refresh loop takes over: the next check is REFRESH away.
+    closed(socket).await;
+    advance(99).await;
+    assert_no_connection(&listener).await;
+    advance(1).await;
+    answer_soa(&listener, newer).await;
     task.abort();
 }
