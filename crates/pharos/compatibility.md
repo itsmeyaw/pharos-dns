@@ -321,6 +321,7 @@
 - RFC 1034 §§3.4.1, 3.6.2: template CNAME targets restart for every QTYPE except CNAME and ANY; CoreDNS v1.15.0 restarts only A/AAAA ([`plugin/template/template.go`](https://github.com/coredns/coredns/blob/v1.15.0/plugin/template/template.go)).
 - RFC 2308 §3: an authoritative NXDOMAIN template SOA is placed in Authority even if configured as Answer; CoreDNS v1.15.0 keeps the configured section ([`plugin/template/template.go`](https://github.com/coredns/coredns/blob/v1.15.0/plugin/template/template.go)).
 - RFC 2308 §§2.2, 3: Pharos moves a configured NODATA SOA from Answer to Authority; CoreDNS v1.15.0 preserves the configured section ([`plugin/template/template.go`](https://github.com/coredns/coredns/blob/v1.15.0/plugin/template/template.go)). Positive QTYPE=SOA answers stay in Answer.
+- RFC 2308 §3: Pharos limits the TTL of a negative template SOA to min(TTL, MINIMUM); CoreDNS v1.15.0 keeps the configured TTL.
 - RFC 1035 §6.2: QCLASS=ANY template replies can contain selected-class records but clear AA; CoreDNS v1.15.0 marks template replies authoritative.
 
 ## view
@@ -549,6 +550,7 @@
 - `any` synthesizes HINFO before checking CNAME and cannot sign the generated answer when DO=1 (RFC 8482 §4.2); CoreDNS v1.15.0 `plugin/any` has the same behavior.
 - `hosts` returns authoritative NXDOMAIN with a synthetic SOA for unmapped names instead of CoreDNS's SERVFAIL (RFC 1034 §4.3.2; RFC 2308 §3; CoreDNS v1.15.0 `plugin/hosts/hosts_test.go` `hostsExample`).
 - `hosts` authoritative NODATA also includes a synthetic SOA for negative caching (RFC 2308 §3).
+- `hosts` returns NODATA, not NXDOMAIN, for empty non-terminals and for PTR owners queried for another type, unless `fallthrough` passes them on; CoreDNS answers SERVFAIL (RFC 8020 §3.1).
 - The local plugin returns negative NODATA for `localhost.` apex NS/SOA queries as RFC 6761 §6.3 requires; CoreDNS's positive apex records are not retained.
 - The local plugin serves the RFC 6303 reverse-zone catalogue with authoritative negative answers and per-zone `disable`; configured file Zones take precedence.
 - Local answers set AA; local NS and SOA MNAME use resolvable `localhost.`, and SOA RNAME is `nobody.invalid.` (RFC 1034 §4.3.2; RFC 2181 §7.3; RFC 6303 §3; CoreDNS v1.15.0 `plugin/local`).
@@ -572,6 +574,7 @@
 - Template CNAME Self Lookup propagates the terminal RCODE when its configured RCODE is NOERROR; explicitly configured error RCODEs remain unchanged (RFC 6604 §3).
 - Template `ederror 0` adds `Other error` when no text is configured; configured UTF-8 text is preserved (RFC 8914 §4.1).
 - Rewrite CNAME chasing returns SERVFAIL at the documented depth limit rather than a partial NOERROR chain (RFC 1034 §3.6.2).
+- A rewritten CNAME Response takes the final lookup's 12-bit RCODE; CoreDNS v1.15.0 keeps the first Response's RCODE (RFC 6604 §3; RFC 6891 §6.1.3).
 - `tolerate-unready-endpoints=true` enables ordinary Service endpoint answers/transfers; ServiceImport endpoints ignore the annotation (KEP-752; conf/k8s #103).
 - Malformed multicluster names such as `bad..zone` are rejected; CoreDNS accepts and drops the malformed token (conf/k8s #103).
 - `forward` clamps `max_connect_attempts` to 1–3 per upstream/transport; zero means one. Unsigned ECS Queries reserve one attempt for the RFC 7871 §7.1.3 retry. Configured three therefore allows only two ECS-bearing attempts (RFC 9520 §3.1; CoreDNS default is `2n`).

@@ -1844,6 +1844,10 @@ fn build_cname_response(
             .question(q.name, q.qtype, q.qclass)
             .map_err(ServerError::Build)?;
     }
+    // RFC 6891 §6.1.3: the upper RCODE bits live in the OPT TTL and come from that lookup too.
+    let rcode = lookup.rcode().0;
+    let mut bare = BARE_OPT;
+    let opt = reserve_opt(&mut builder, &response, cx.query, rcode, &mut bare)?;
     // RFC 1035 §3.3.1: CNAME RDATA contains the canonical domain name for its alias owner.
     for rr in response.answers() {
         let data = rr.data().map_err(|_| ServerError::InvalidQuery)?;
@@ -1881,7 +1885,7 @@ fn build_cname_response(
         (Section::Authority, response.authorities()),
         (Section::Additional, response.additionals()),
     ] {
-        for rr in records {
+        for rr in records.filter(|rr| copied_in_place(rr.rtype, opt)) {
             let data = rr.data().map_err(|_| ServerError::InvalidQuery)?;
             builder
                 .record_with(section, rr.name, rr.rtype, rr.class, rr.ttl, |w| {
@@ -1890,7 +1894,58 @@ fn build_cname_response(
                 .map_err(ServerError::Build)?;
         }
     }
-    let _ = builder.finish();
+    finish_with_opt(builder, opt, rcode)
+}
+
+// RFC 6891 §6.1.2: an OPT with a root owner, TYPE 41 and no options.
+const BARE_OPT: [u8; 11] = [0, 0, 41, 0, 0, 0, 0, 0, 0, 0, 0];
+
+// RFC 6891 §7: reserve the OPT before any record, so truncation keeps it and its RCODE bits.
+fn reserve_opt<'a>(
+    builder: &mut MessageBuilder<'_>,
+    response: &Message<'a>,
+    query: Message<'_>,
+    rcode: u16,
+    bare: &'a mut [u8; 11],
+) -> Result<Option<&'a [u8]>, ServerError> {
+    if let Some(rr) = response.additionals().find(|rr| rr.rtype == Type::OPT) {
+        // RFC 6891 §6.1.2: with a root owner, the OPT starts 11 octets before its RDATA.
+        let whole = &response.as_wire()[rr.rdata_offset - 11..rr.rdata_offset + rr.rdata.len()];
+        // A compressed owner, or options over the size limit, leave an OPT without options.
+        if whole[0] == 0 && builder.reserve(whole.len()).is_ok() {
+            return Ok(Some(whole));
+        }
+        bare[3..5].copy_from_slice(&rr.class.0.to_be_bytes());
+        bare[5..9].copy_from_slice(&rr.ttl.to_be_bytes());
+    } else if rcode > 15 {
+        let opt = query.opt().ok_or(ServerError::InvalidQuery)?;
+        bare[3..5].copy_from_slice(&opt.udp_payload_size().to_be_bytes());
+        bare[7..9].copy_from_slice(&opt.flags().to_be_bytes());
+    } else {
+        return Ok(None);
+    }
+    builder.reserve(bare.len()).map_err(ServerError::Build)?;
+    Ok(Some(bare))
+}
+
+// RFC 8945 §5.1: TSIG is last, so a stale one is not left in front of a moved OPT.
+fn copied_in_place(rtype: Type, opt: Option<&[u8]>) -> bool {
+    rtype != Type::OPT && (rtype != Type::TSIG || opt.is_none())
+}
+
+fn finish_with_opt(
+    builder: MessageBuilder<'_>,
+    opt: Option<&[u8]>,
+    rcode: u16,
+) -> Result<(), ServerError> {
+    let Some(opt) = opt else {
+        let _ = builder.finish();
+        return Ok(());
+    };
+    let wire = builder.finish_with_opt(opt).map_err(ServerError::Build)?;
+    // RFC 6891 §6.1.3: the first OPT TTL octet holds the upper eight RCODE bits.
+    let ttl = wire.len() - opt.len() + 5;
+    wire[ttl] = (rcode >> 4) as u8;
     Ok(())
 }
 
@@ -2155,20 +2210,21 @@ fn build_reverted_response<'q>(
             .question(q.name, q.qtype, q.qclass)
             .map_err(ServerError::Build)?;
     }
-    let mut has_opt = false;
+    let mut bare = BARE_OPT;
+    let opt = reserve_opt(&mut builder, &response, original_query, rcode, &mut bare)?;
     for (section, records) in [
         (Section::Answer, response.answers()),
         (Section::Authority, response.authorities()),
         (Section::Additional, response.additionals()),
     ] {
         // RFC 1035 §4.1.3: Re-encode each resource record with its current fields.
-        for rr in records {
+        for rr in records.filter(|rr| copied_in_place(rr.rtype, opt)) {
             let key = RrsetKey {
                 owner: rr.name,
                 rtype: rr.rtype,
                 class: rr.class,
             };
-            let mut ttl = if rr.rtype == Type::OPT || !rewrites_ttl {
+            let mut ttl = if !rewrites_ttl {
                 rr.ttl
             } else {
                 rrset_ttls
@@ -2176,11 +2232,7 @@ fn build_reverted_response<'q>(
                     .and_then(|ttls| ttls.get(&key))
                     .unwrap_or(rr.ttl)
             };
-            if rr.rtype == Type::OPT {
-                has_opt = true;
-                // RFC 6891 §6.1.3: OPT carries the high RCODE bits, not an RR TTL.
-                ttl = (ttl & 0x00ff_ffff) | (u32::from(rcode >> 4) << 24);
-            } else if rewrites_ttl {
+            if rewrites_ttl {
                 // RFC 2181 §5.2: Apply the same TTL clamp to each RRSet member.
                 for (index, rule) in rules[..end].iter().enumerate().rev() {
                     let active = recorded.map_or_else(
@@ -2289,23 +2341,7 @@ fn build_reverted_response<'q>(
                 .map_err(ServerError::Build)?;
         }
     }
-    if rcode > 15 && !has_opt {
-        let opt = original_query.opt().ok_or(ServerError::InvalidQuery)?;
-        let root = NameRef::parse(&[0], 0).expect("root name");
-        let ttl = (u32::from(rcode >> 4) << 24) | u32::from(opt.flags());
-        builder
-            .record(
-                Section::Additional,
-                root,
-                Type::OPT,
-                Class(opt.udp_payload_size()),
-                ttl,
-                &[],
-            )
-            .map_err(ServerError::Build)?;
-    }
-    let _ = builder.finish();
-    Ok(())
+    finish_with_opt(builder, opt, rcode)
 }
 
 impl Plugin for Rewrite {

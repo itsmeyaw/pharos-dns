@@ -200,6 +200,7 @@ async fn coredns_lookup_cases() {
 }
 
 // The parent does not match the wildcard; TestLookupA does not check its absent response.
+// RFC 4592 §2.2.2: it is an empty non-terminal, so it gets NODATA (RFC 8020 §3.1).
 #[tokio::test]
 async fn coredns_wildcard_parent_case() {
     let file = HostsFile::new();
@@ -209,7 +210,7 @@ async fn coredns_wildcard_parent_case() {
     assert_eq!(outcome, Outcome::Response);
     let response = Message::parse(&wire).unwrap();
     assert!(response.aa());
-    assert_eq!(response.rcode(), Rcode::NXDOMAIN);
+    assert_eq!(response.rcode(), Rcode::NOERROR);
     assert_eq!(response.answer_count(), 0);
     assert_eq!(response.authorities().next().unwrap().rtype, Type::SOA);
     chain.lifecycle.run(Phase::Shutdown).await.unwrap();
