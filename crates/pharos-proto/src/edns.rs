@@ -275,7 +275,14 @@ impl ResponseOpt<'_, '_> {
         output.extend_from_slice(&self.source.ttl.to_be_bytes());
         output.extend_from_slice(&len.to_be_bytes());
         for option in self.selected() {
-            output.extend_from_slice(option);
+            // RFC 7871 §6: SCOPE is 0 in Queries, so an echo of the Query's option carries 0.
+            if self.query_ecs == Some(option) {
+                output.extend_from_slice(&option[..7]);
+                output.push(0);
+                output.extend_from_slice(&option[8..]);
+            } else {
+                output.extend_from_slice(option);
+            }
         }
         Ok(())
     }

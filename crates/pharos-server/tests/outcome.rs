@@ -770,3 +770,36 @@ fn upstream_tcp_keepalive_is_not_relayed() {
         assert_eq!(options_of(&response), &other);
     }
 }
+
+// RFC 7871 §6: SCOPE PREFIX-LENGTH is 0 in Queries; an echo of the Query's option carries 0.
+#[test]
+fn echoed_client_subnet_has_scope_zero() {
+    let scoped = [0, 8, 0, 7, 0, 1, 24, 24, 192, 0, 2];
+    let zeroed = [0, 8, 0, 7, 0, 1, 24, 0, 192, 0, 2];
+    let tailored = [0, 8, 0, 7, 0, 1, 24, 16, 192, 0, 2];
+    let query = edns_query_with(1232, &scoped);
+    for upstream in [
+        response(1),
+        response_with_options(1, &[]),
+        response_with_options(1, &scoped),
+    ] {
+        let response = finished(&query, Protocol::Udp, upstream);
+        assert_eq!(options_of(&response), &zeroed);
+    }
+    // RFC 7871 §7.3.1: the Upstream's own scope is relayed to a valid Query.
+    let response = finished(
+        &edns_query_with(1232, &zeroed),
+        Protocol::Udp,
+        response_with_options(1, &tailored),
+    );
+    assert_eq!(options_of(&response), &tailored);
+    let mut error = Vec::with_capacity(512);
+    finish_outcome(
+        Message::parse(&query).unwrap(),
+        Protocol::Udp,
+        Outcome::Unanswered(Rcode::REFUSED),
+        &mut error,
+        |_| panic!(),
+    );
+    assert_eq!(options_of(&error), &zeroed);
+}
