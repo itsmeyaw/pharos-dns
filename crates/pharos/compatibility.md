@@ -121,6 +121,7 @@
   - SOA serial 0 is valid for initial load and refresh (RFC 1982 §7); CoreDNS's file loader uses 0 as its initial no-change sentinel.
   - When an SVCB/HTTPS RRset contains AliasMode and ServiceMode, Zone queries ignore ServiceMode records as RFC 9460 §2.4.1 requires; CoreDNS can return the mixed RRset.
   - Overlong DNAME substitution returns YXDOMAIN with exactly one DNAME and no Self Lookup (RFC 6672 §2.2); the older Pharos path returned SERVFAIL and could recurse through Self Lookup.
+  - A DS Query at a child Apex goes to the nearest ancestor `file` Zone of the same Server Block that holds a Zone Cut at or above that Apex, for the DS RRset, parent-side NODATA or a Referral (RFC 4035 §3.1.4.1, Erratum 5226). A cut at or above a nearer configured Zone does not count, also while that Zone has failed to load, so the Referral never points back to this server. Without such a cut the child answers NODATA. CoreDNS v1.15.0 always asks the child Zone.
 
 ## secondary
 
