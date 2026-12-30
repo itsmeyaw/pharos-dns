@@ -230,7 +230,28 @@ pub fn max_age(response: &[u8], now: i64) -> u32 {
     let Ok(message) = Message::parse(response) else {
         return MINIMAL_TTL;
     };
-    ttl_lifetime(&message, now).min(soa_ceiling(&message))
+    let cacheable = matches!(
+        typify_response(Some(&message), now),
+        ResponseType::Positive | ResponseType::NxDomain | ResponseType::NoData
+    );
+    // RFC 8484 §5.1: freshness MUST NOT exceed the smallest Answer TTL, whatever the RCODE.
+    let mut records = message
+        .answers()
+        .chain(
+            message
+                .authorities()
+                .chain(message.additionals())
+                .filter(|rr| cacheable && rr.rtype != Type::OPT),
+        )
+        .map(|rr| rr.ttl)
+        .peekable();
+    // An error Response, or one with no records or only an OPT, gets at most the short fail-safe lifetime.
+    let limit = if cacheable && records.peek().is_some() {
+        MAXIMUM_TTL
+    } else {
+        MINIMAL_TTL
+    };
+    records.fold(limit, u32::min).min(soa_ceiling(&message))
 }
 
 // RFC 8484 §5.1: with no Answer, freshness MUST NOT exceed the MINIMUM of an Authority SOA.
@@ -247,26 +268,6 @@ fn soa_ceiling(message: &Message<'_>) -> u32 {
         })
         .min()
         .unwrap_or(u32::MAX)
-}
-
-fn ttl_lifetime(message: &Message<'_>, now: i64) -> u32 {
-    if !matches!(
-        typify_response(Some(message), now),
-        ResponseType::Positive | ResponseType::NxDomain | ResponseType::NoData
-    ) {
-        return MINIMAL_TTL;
-    }
-    let mut records = message
-        .answers()
-        .chain(message.authorities())
-        .chain(message.additionals().filter(|rr| rr.rtype != Type::OPT))
-        .map(|rr| rr.ttl)
-        .peekable();
-    // A Response with no records, or only an OPT, gets the short fail-safe lifetime.
-    if records.peek().is_none() {
-        return MINIMAL_TTL;
-    }
-    records.fold(MAXIMUM_TTL, u32::min)
 }
 
 /// A `Cache-Control` field value for a freshness lifetime.
