@@ -60,6 +60,23 @@ fn cached_item_stays_within_the_entry_size_budget() {
 }
 
 #[test]
+fn capping_a_failure_leaves_its_backoff_alone() {
+    let wire = message(Type::A, 0x8002, false);
+    let response = Message::parse(&wire).unwrap();
+    let store = Store::new(1024);
+    let mut item = super::Item::new(&response, 40).unwrap();
+    // No usable answer left: no cap.
+    item.cap_failure(item.stored);
+    assert_eq!(item.ttl, 40);
+    item.cap_failure(item.stored + Duration::from_millis(1500));
+    assert_eq!(item.ttl, 2);
+    // Ten seconds on, past the capped lifetime but within twice the backoff.
+    item.stored -= Duration::from_secs(10);
+    store.insert_prepared(7, item, false, false);
+    assert_eq!(store.next_failure_ttl(7, 5), 80);
+}
+
+#[test]
 fn byte_budget_evicts_before_entry_capacity() {
     let name = NameRef::parse(b"\x01x\0", 0).unwrap();
     let mut wire = Vec::new();

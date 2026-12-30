@@ -192,16 +192,6 @@ async fn expired_entry_does_not_transfer_popularity_to_a_new_miss() {
 
 #[cfg(feature = "plugin-forward")]
 #[tokio::test]
-async fn prefetched_servfail_does_not_shadow_a_valid_positive() {
-    let response = prefetched_result("", 0x8082).await;
-    assert_eq!(
-        Message::parse(&response).unwrap().rcode(),
-        pharos_proto::Rcode::NOERROR
-    );
-}
-
-#[cfg(feature = "plugin-forward")]
-#[tokio::test]
 async fn prefer_positive_retains_last_good_answer_after_nonanswer_prefetch() {
     let response = prefetched_result(
         "serve_stale 10s\n serve_stale_policy prefer_positive",

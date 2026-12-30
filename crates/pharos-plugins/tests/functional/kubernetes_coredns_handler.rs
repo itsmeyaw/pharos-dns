@@ -169,6 +169,57 @@ async fn autopath_verified_client_pod_namespace() {
     task.abort();
 }
 
+// RFC 8020 §2: no NXDOMAIN cut. `_tcp.<service>` is NXDOMAIN although the SRV name below it exists.
+#[cfg(feature = "plugin-cache")]
+#[tokio::test]
+async fn cached_nxdomain_does_not_hide_the_srv_name_below_it() {
+    let (endpoint, _, task) = api(false).await;
+    let config = format!(
+        ".:53 {{\n cache\n kubernetes cluster.local {{\n endpoint {endpoint}\n startup_timeout 3s\n }}\n}}"
+    );
+    let (mut listeners, lifecycle) =
+        servers(configure::<Chain>(&parse("Corefile", &config).unwrap(), directives()).unwrap())
+            .unwrap();
+    lifecycle.run(Phase::Startup).await.unwrap();
+    let (_, server) = listeners.drain().next().unwrap();
+    let mut response = Vec::with_capacity(65535);
+    for (name, rcode, answers) in [
+        ("_tcp.svc1.testns.svc.cluster.local.", Rcode::NXDOMAIN, 0),
+        (
+            "_http._tcp.svc1.testns.svc.cluster.local.",
+            Rcode::NOERROR,
+            1,
+        ),
+    ] {
+        let name: Name = name.parse().unwrap();
+        let mut wire = Vec::with_capacity(512);
+        let mut builder = MessageBuilder::new(&mut wire, 512, 1, 0x100).unwrap();
+        builder
+            .question(
+                NameRef::parse(name.as_wire(), 0).unwrap(),
+                Type::SRV,
+                Class::IN,
+            )
+            .unwrap();
+        let _ = builder.finish();
+        assert_eq!(
+            server
+                .handle(
+                    &wire,
+                    "10.240.0.1:1234".parse().unwrap(),
+                    Protocol::Udp,
+                    &mut response
+                )
+                .await,
+            pharos_server::Action::Respond
+        );
+        let message = Message::parse(&response).unwrap();
+        assert_eq!((message.rcode(), message.answer_count()), (rcode, answers));
+    }
+    lifecycle.run(Phase::Shutdown).await.unwrap();
+    task.abort();
+}
+
 // Derived from CoreDNS v1.15.0 plugin/kubernetes/metadata_test.go TestMetadataPodsVerified.
 #[cfg(all(feature = "plugin-metadata", feature = "plugin-whoami"))]
 #[tokio::test]
