@@ -3,10 +3,14 @@
 
 use pharos_corefile::{configure, parse};
 use pharos_plugins::{Chain, directives};
-use pharos_proto::{Class, Message, MessageBuilder, Name, NameRef, Rdata, Section, Type};
+use pharos_proto::{
+    Class, Message, MessageBuilder, Name, NameRef, Rdata, Section, TsigAlgorithm, TsigKey, Type,
+};
 use pharos_server::{
     Context, Handler, ListenerKey, Next, Outcome, Plugin, Protocol, Router, Server, Transport,
+    TsigSigning,
 };
+use std::sync::Arc;
 
 struct Case {
     question: &'static str,
@@ -392,4 +396,333 @@ async fn coredns_cname_target_rows() {
         }
         assert!(records.next().is_none());
     }
+}
+
+const PADDING: Type = Type(65280);
+
+struct Extended {
+    rewrite: pharos_plugins::rewrite::Rewrite,
+    alias: u16,
+    lookup: u16,
+    tsig: Option<Arc<TsigKey>>,
+    /// Octets of an option in the alias Response's OPT.
+    alias_option: usize,
+}
+impl pharos_server::Chain for Extended {
+    async fn serve(&self, cx: &mut Context<'_, '_>) -> Outcome {
+        let outcome = self.rewrite.serve(cx, ExtendedBackend(self)).await;
+        if let Some(key) = &self.tsig
+            && cx.self_lookup_depth() == 0
+        {
+            cx.metadata.set_tsig_signing(TsigSigning::Signed {
+                key: Arc::clone(key),
+                time: 1_000,
+                fudge: 300,
+                reserved: 5 + 26 + 13 + 32,
+            });
+        }
+        outcome
+    }
+    fn is_empty(&self) -> bool {
+        false
+    }
+}
+struct ExtendedBackend<'a>(&'a Extended);
+impl Next for ExtendedBackend<'_> {
+    async fn run(self, cx: &mut Context<'_, '_>) -> Outcome {
+        let q = cx.query.questions().next().unwrap();
+        let lookup = q.name.to_string() == "good.target.";
+        let rcode = if lookup { self.0.lookup } else { self.0.alias };
+        let mut builder =
+            MessageBuilder::new(cx.response, 4096, cx.query.id(), 0x8180 | (rcode & 15)).unwrap();
+        builder.question(q.name, q.qtype, q.qclass).unwrap();
+        if !lookup {
+            cname(&mut builder, "bad.test.", "bad.target.", 60);
+        } else if q.qtype == PADDING {
+            // The Query ID sets the answer size, so that a test can sweep it across the limit.
+            builder
+                .record(
+                    Section::Answer,
+                    q.name,
+                    PADDING,
+                    Class::IN,
+                    60,
+                    &vec![0; cx.query.id().into()],
+                )
+                .unwrap();
+        }
+        // An alias Response without an extended RCODE carries no OPT.
+        if lookup || rcode > 15 {
+            let len = if lookup { 0 } else { self.0.alias_option };
+            let mut option = vec![0; len];
+            if len >= 4 {
+                option[..2].copy_from_slice(&65001u16.to_be_bytes());
+                option[2..4].copy_from_slice(&(len as u16 - 4).to_be_bytes());
+            }
+            builder
+                .record(
+                    Section::Additional,
+                    NameRef::parse(&[0], 0).unwrap(),
+                    Type::OPT,
+                    Class(4096),
+                    u32::from(rcode >> 4) << 24,
+                    &option,
+                )
+                .unwrap();
+        }
+        let _ = builder.finish();
+        Outcome::Response
+    }
+}
+
+// RFC 6891 §6.1.3: all 12 RCODE bits of the final CNAME lookup reach the client.
+#[tokio::test]
+async fn cname_response_keeps_final_lookup_extended_rcode() {
+    for (alias, lookup) in [(0, 23), (23, 3), (16, 23)] {
+        let config = ".:53 {\n rewrite cname bad.target. good.target.\n}";
+        let mut chain = configure::<Chain>(&parse("Corefile", config).unwrap(), directives())
+            .unwrap()
+            .remove(0)
+            .config;
+        let key = ListenerKey {
+            transport: Transport::Dns,
+            address: "127.0.0.1:53".parse().unwrap(),
+        };
+        let mut router = Router::default();
+        router.add(
+            key,
+            ".".parse().unwrap(),
+            Some(Extended {
+                rewrite: chain.rewrite.take().unwrap(),
+                alias,
+                lookup,
+                tsig: None,
+                alias_option: 0,
+            }),
+            vec![],
+        );
+        let server = Server::new(router, key);
+        let name: Name = "bad.test.".parse().unwrap();
+        let mut wire = Vec::with_capacity(512);
+        let mut builder = MessageBuilder::new(&mut wire, 512, 1, 0x100).unwrap();
+        builder
+            .question(
+                NameRef::parse(name.as_wire(), 0).unwrap(),
+                Type::A,
+                Class::IN,
+            )
+            .unwrap();
+        builder
+            .record(
+                Section::Additional,
+                NameRef::parse(&[0], 0).unwrap(),
+                Type::OPT,
+                Class(1232),
+                0,
+                &[],
+            )
+            .unwrap();
+        let _ = builder.finish();
+        let mut response = Vec::with_capacity(65535);
+        assert_eq!(
+            server
+                .handle(
+                    &wire,
+                    "127.0.0.1:1234".parse().unwrap(),
+                    Protocol::Udp,
+                    &mut response
+                )
+                .await,
+            pharos_server::Action::Respond
+        );
+        let response = Message::parse(&response).unwrap();
+        assert_eq!(response.rcode().0, lookup, "alias {alias}");
+        assert!(response.opt().is_some(), "alias {alias}");
+    }
+}
+
+/// Sweeps the final answer across the 512-octet limit; the Response must keep RCODE 23.
+async fn sweep_extended_rcode(alias: u16, question: &str, rule: &str, tsig: Option<&Arc<TsigKey>>) {
+    let case = format!("alias {alias}, {question}, tsig {}", tsig.is_some());
+    let config = format!(".:53 {{\n{rule} rewrite cname bad.target. good.target.\n}}");
+    let mut chain = configure::<Chain>(&parse("Corefile", &config).unwrap(), directives())
+        .unwrap()
+        .remove(0)
+        .config;
+    let listener = ListenerKey {
+        transport: Transport::Dns,
+        address: "127.0.0.1:53".parse().unwrap(),
+    };
+    let mut router = Router::default();
+    router.add(
+        listener,
+        ".".parse().unwrap(),
+        Some(Extended {
+            rewrite: chain.rewrite.take().unwrap(),
+            alias,
+            lookup: 23,
+            tsig: tsig.cloned(),
+            alias_option: 0,
+        }),
+        vec![],
+    );
+    let server = Server::new(router, listener);
+    let name: Name = question.parse().unwrap();
+    let (mut whole, mut truncated) = (false, false);
+    for size in 300..480 {
+        let mut wire = Vec::with_capacity(512);
+        let mut builder = MessageBuilder::new(&mut wire, 512, size, 0x100).unwrap();
+        builder
+            .question(
+                NameRef::parse(name.as_wire(), 0).unwrap(),
+                PADDING,
+                Class::IN,
+            )
+            .unwrap();
+        builder
+            .record(
+                Section::Additional,
+                NameRef::parse(&[0], 0).unwrap(),
+                Type::OPT,
+                Class(512),
+                0,
+                &[],
+            )
+            .unwrap();
+        let _ = builder.finish();
+        if let Some(key) = tsig {
+            key.sign(&mut wire, 1_000, 300, None).unwrap();
+        }
+        let mut response = Vec::with_capacity(65535);
+        assert_eq!(
+            server
+                .handle(
+                    &wire,
+                    "127.0.0.1:1234".parse().unwrap(),
+                    Protocol::Udp,
+                    &mut response
+                )
+                .await,
+            pharos_server::Action::Respond
+        );
+        assert!(response.len() <= 512, "{case}, size {size}");
+        let response = Message::parse(&response).unwrap();
+        // RFC 8945 §5.3: with no room for the TSIG, only the Question and TSIG remain,
+        // with TC set and RCODE 0.
+        if tsig.is_some() && response.tc() && response.answer_count() == 0 {
+            assert_eq!(response.rcode().0, 0, "{case}, size {size}");
+            truncated = true;
+            continue;
+        }
+        assert_eq!(response.rcode().0, 23, "{case}, size {size}");
+        assert!(response.opt().is_some(), "{case}, size {size}");
+        assert_eq!(
+            response.tc(),
+            response.answer_count() < 2,
+            "{case}, size {size}"
+        );
+        whole |= !response.tc();
+        truncated |= response.tc();
+    }
+    assert!(whole && truncated, "{case}: the sweep must cross the limit");
+}
+
+// RFC 6891 §7: a truncated Response keeps its OPT, and with it the extended RCODE.
+#[tokio::test]
+async fn cname_response_at_the_limit_keeps_extended_rcode() {
+    sweep_extended_rcode(0, "bad.test.", "", None).await;
+}
+
+// RFC 6891 §7: the OPT of the earlier Response is not dropped with the records before it.
+#[tokio::test]
+async fn cname_response_at_the_limit_keeps_extended_rcode_with_earlier_opt() {
+    sweep_extended_rcode(16, "bad.test.", "", None).await;
+}
+
+// RFC 6891 §7: restoring a longer original QNAME must not push the OPT out.
+#[tokio::test]
+async fn restored_cname_response_at_the_limit_keeps_extended_rcode() {
+    let question = "a-much-longer-original-name-than-the-rewritten.test.";
+    let rule = format!(" rewrite continue name exact {question} bad.test.\n");
+    for alias in [0, 16] {
+        sweep_extended_rcode(alias, question, &rule, None).await;
+    }
+}
+
+// RFC 8945 §5.3: with TSIG space reserved, the Response is whole or TSIG-truncated, never RCODE 7.
+#[tokio::test]
+async fn signed_cname_response_at_the_limit_keeps_extended_rcode() {
+    let key = Arc::new(TsigKey::new(
+        "key.".parse().unwrap(),
+        TsigAlgorithm::Sha256,
+        b"secret",
+    ));
+    for alias in [0, 16] {
+        sweep_extended_rcode(alias, "bad.test.", "", Some(&key)).await;
+    }
+}
+
+// RFC 6891 §7: options too big for the limit are left out, the OPT and RCODE are not.
+#[tokio::test]
+async fn cname_response_keeps_extended_rcode_without_oversized_options() {
+    let config = ".:53 {\n rewrite cname bad.target. good.target.\n}";
+    let mut chain = configure::<Chain>(&parse("Corefile", config).unwrap(), directives())
+        .unwrap()
+        .remove(0)
+        .config;
+    let listener = ListenerKey {
+        transport: Transport::Dns,
+        address: "127.0.0.1:53".parse().unwrap(),
+    };
+    let mut router = Router::default();
+    router.add(
+        listener,
+        ".".parse().unwrap(),
+        Some(Extended {
+            rewrite: chain.rewrite.take().unwrap(),
+            alias: 16,
+            lookup: 23,
+            tsig: None,
+            alias_option: 600,
+        }),
+        vec![],
+    );
+    let server = Server::new(router, listener);
+    let name: Name = "bad.test.".parse().unwrap();
+    let mut wire = Vec::with_capacity(512);
+    let mut builder = MessageBuilder::new(&mut wire, 512, 1, 0x100).unwrap();
+    builder
+        .question(
+            NameRef::parse(name.as_wire(), 0).unwrap(),
+            Type::A,
+            Class::IN,
+        )
+        .unwrap();
+    builder
+        .record(
+            Section::Additional,
+            NameRef::parse(&[0], 0).unwrap(),
+            Type::OPT,
+            Class(512),
+            0,
+            &[],
+        )
+        .unwrap();
+    let _ = builder.finish();
+    let mut response = Vec::with_capacity(65535);
+    assert_eq!(
+        server
+            .handle(
+                &wire,
+                "127.0.0.1:1234".parse().unwrap(),
+                Protocol::Udp,
+                &mut response
+            )
+            .await,
+        pharos_server::Action::Respond
+    );
+    let response = Message::parse(&response).unwrap();
+    assert_eq!(response.rcode().0, 23);
+    assert!(!response.tc());
+    assert!(response.opt().unwrap().options().as_bytes().is_empty());
 }

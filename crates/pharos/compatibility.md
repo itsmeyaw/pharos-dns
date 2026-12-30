@@ -573,6 +573,7 @@
 - Template CNAME Self Lookup propagates the terminal RCODE when its configured RCODE is NOERROR; explicitly configured error RCODEs remain unchanged (RFC 6604 §3).
 - Template `ederror 0` adds `Other error` when no text is configured; configured UTF-8 text is preserved (RFC 8914 §4.1).
 - Rewrite CNAME chasing returns SERVFAIL at the documented depth limit rather than a partial NOERROR chain (RFC 1034 §3.6.2).
+- A rewritten CNAME Response takes the final lookup's 12-bit RCODE; CoreDNS v1.15.0 keeps the first Response's RCODE (RFC 6604 §3; RFC 6891 §6.1.3).
 - `tolerate-unready-endpoints=true` enables ordinary Service endpoint answers/transfers; ServiceImport endpoints ignore the annotation (KEP-752; conf/k8s #103).
 - Malformed multicluster names such as `bad..zone` are rejected; CoreDNS accepts and drops the malformed token (conf/k8s #103).
 - `forward` clamps `max_connect_attempts` to 1–3 per upstream/transport; zero means one. Unsigned ECS Queries reserve one attempt for the RFC 7871 §7.1.3 retry. Configured three therefore allows only two ECS-bearing attempts (RFC 9520 §3.1; CoreDNS default is `2n`).
