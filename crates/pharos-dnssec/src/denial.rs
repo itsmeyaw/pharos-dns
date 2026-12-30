@@ -44,15 +44,18 @@ impl std::error::Error for DenialError {}
 
 /// Encodes RR types in canonical NSEC/NSEC3 bitmap windows.
 pub fn type_bitmap(types: &[Type]) -> Result<Vec<u8>, DenialError> {
-    let mut types = types.to_vec();
-    // RFC 5155 §3.2.1: meta-types and QTYPEs cannot be asserted in a bitmap.
-    // RFC 9824 §7.1: NXNAME (128) is the only pseudo-type allowed in compact-denial bitmaps.
+    // RFC 4034 §4.1.2; RFC 5155 §3.2.1: meta-types and QTYPEs cannot be asserted in a bitmap.
+    // RFC 9824 §7.1: NXNAME (128) is allowed only in responses for nonexistent names.
     if types
         .iter()
-        .any(|t| matches!(t.0, 0 | 41 | 129..=255 | 65535))
+        .any(|t| matches!(t.0, 0 | 41 | 128..=255 | 65535))
     {
         return Err(DenialError::InvalidType);
     }
+    Ok(encode_bitmap(types.to_vec()))
+}
+
+fn encode_bitmap(mut types: Vec<Type>) -> Vec<u8> {
     types.sort_unstable();
     types.dedup();
     let mut out = Vec::new();
@@ -72,7 +75,7 @@ pub fn type_bitmap(types: &[Type]) -> Result<Vec<u8>, DenialError> {
         }
         pos = end;
     }
-    Ok(out)
+    out
 }
 
 /// An NSEC record without class or TTL, for use with a Message builder or signer.
@@ -236,7 +239,7 @@ pub fn black_lie(
     Ok(Nsec {
         owner: qname.clone(),
         next,
-        bitmap: type_bitmap(&types)?,
+        bitmap: encode_bitmap(types),
     })
 }
 

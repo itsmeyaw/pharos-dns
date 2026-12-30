@@ -557,6 +557,7 @@
 - If the offline signer's Unix-time SOA serial is not newer under RFC 1982 arithmetic, Pharos advances the existing serial by one. CoreDNS assigns the Unix time directly, which can repeat or move the serial backward (RFC 1982 §3.2; RFC 4033 §8.2).
 - Offline signing omits NSEC/RRSIG at empty non-terminals: RFC 4035 §2.3 forbids introducing owners without pre-sign RRsets; §3.1.3.1 NODATA applies to names with RRsets, while §3.1.3.2 handles ENT name errors with a covering proof. RFC 7129 §5 confirms NSEC chains omit ENTs. Re-signing removes prior Pharos-generated ENT proofs; CoreDNS v1.15.0 also walks stored RR owners (`plugin/sign/signer.go`, `plugin/file/tree/auth_walk.go`).
 - DNSSEC NXDOMAIN answers use NOERROR with a synthetic NXNAME NSEC in Authority. CoreDNS v1.15.0 also maps NXDOMAIN to NOERROR but puts its black-lie NSEC in Answer (RFC 9824 §3.1; see the DNSSEC README). Owner-specific NODATA bitmaps remain open under §3.2.
+- `sign` fails on a zone file holding NXNAME (TYPE128) records, as for other meta-types (RFC 9824 §7.1; RFC 4034 §4.1.2).
 - Synthetic black-lie NSEC spans are not checked against authoritative zone contents and may cover existing descendant names; the signer lacks a zone inventory (RFC 4470 §3; DNSSEC README; conf/dnssec #100).
 - A DO negative response without SOA fails with SERVFAIL rather than returning an unsigned denial. CoreDNS returns the upstream negative response.
 - Only DNAME-synthesized CNAMEs are unsigned; real CNAME RRsets remain signed (RFC 6672 §5.3.1).

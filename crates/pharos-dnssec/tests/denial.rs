@@ -26,10 +26,21 @@ fn bitmap_windows_are_sorted_compact_and_deduplicated() {
     );
     assert_eq!(type_bitmap(&[Type::ANY]), Err(DenialError::InvalidType));
     assert_eq!(type_bitmap(&[Type(130)]), Err(DenialError::InvalidType));
+}
+
+// RFC 9824 §7.1; RFC 4034 §4.1.2: NXNAME appears only in a response for a nonexistent name.
+#[test]
+fn nxname_only_appears_in_name_error_bitmaps() {
+    assert_eq!(type_bitmap(&[Type::NXNAME]), Err(DenialError::InvalidType));
+    let apex = name("example.");
+    let names = [entry("example.", &[Type::SOA, Type::NXNAME])];
+    assert_eq!(nsec_chain(&apex, &names), Err(DenialError::InvalidType));
     assert_eq!(
-        type_bitmap(&[Type::NXNAME]).unwrap(),
-        [0, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80]
+        nsec3_chain(&apex, &names, 0, &[]),
+        Err(DenialError::InvalidType)
     );
+    let lie = black_lie(&name("a.example."), &apex, Type::A, BlackLieKind::NameError).unwrap();
+    assert!(lie.bitmap_contains(Type::NXNAME));
 }
 
 #[test]
