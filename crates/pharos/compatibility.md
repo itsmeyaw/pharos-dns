@@ -626,5 +626,5 @@
 - `forward` clamps `max_connect_attempts` to 1–3 per upstream/transport; zero means one. Unsigned ECS Queries reserve one attempt for the RFC 7871 §7.3 retry. Configured three therefore allows only two ECS-bearing attempts (RFC 9520 §3.1; CoreDNS default is `2n`).
 - Mismatched upstream responses are discarded; if no valid response arrives, clients receive SERVFAIL rather than FORMERR (RFC 1035 §4.1.1).
 - ECS response FAMILY/SOURCE/ADDRESS are validated, longer SCOPE is accepted, outgoing SCOPE is zero, and REFUSED retries without ECS. TSIG-signed Queries are not rewritten and do not receive the ECS retry; SIG(0)-signed Queries do not receive the retry either (RFC 7871 §§6,7.1.3,7.3; RFC 7828 §3.2.1; RFC 2931 §3.1).
-- Cross-section repeated RRsets are relayed unchanged because RFC 2181 §5.5 is SHOULD NOT. Mixed-TTL RRsets are normalized to their lowest TTL; TSIG Responses keep their TTLs.
+- Cross-section repeated RRsets are relayed unchanged because RFC 2181 §5.5 is SHOULD NOT. Mixed-TTL RRsets are normalized to their lowest TTL; RRSIGs group by the type they cover, with that RRset (RFC 4034 §3), and TSIG Responses keep their TTLs.
 - UDP source sockets remain pooled and reuse ports for warmed zero-allocation forwarding; unpredictable source-port rotation remains deferred to issue #109 (RFC 5452 §9.2).

@@ -1191,3 +1191,42 @@ async fn signed_query_with_keepalive_is_not_sent_over_udp() {
     // RFC 7828 §3.2.1: nothing was sent over UDP.
     assert!(udp.try_recv_from(&mut [0; 512]).is_err());
 }
+
+#[tokio::test]
+async fn rrsig_ttls_follow_their_covered_rrset() {
+    // RFC 4034 §3.1: Type Covered, then an otherwise empty RRSIG RDATA.
+    fn rrsig(covered: u8, ttl: u8) -> [u8; 32] {
+        [
+            0, 0, 46, 0, 1, 0, 0, 0, ttl, 0, 21, 0, covered, 8, 0, 0, 0, 0, 60, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 1,
+        ]
+    }
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let proxy = Proxy::new(server.local_addr().unwrap());
+    let upstream = tokio::spawn(async move {
+        let mut wire = [0; 512];
+        let (len, peer) = server.recv_from(&mut wire).await.unwrap();
+        let mut reply = wire[..len].to_vec();
+        reply[2] |= 0x80;
+        reply[7] = 4;
+        // NS at TTL 100 and 90, and signatures covering NS and A.
+        reply.extend_from_slice(&[0, 0, 2, 0, 1, 0, 0, 0, 100, 0, 1, 0]);
+        reply.extend_from_slice(&[0, 0, 2, 0, 1, 0, 0, 0, 90, 0, 3, 1, b'a', 0]);
+        reply.extend_from_slice(&rrsig(2, 100));
+        reply.extend_from_slice(&rrsig(1, 30));
+        server.send_to(&reply, peer).await.unwrap();
+    });
+    let mut response = [0; 512];
+    let exchange = proxy
+        .exchange(QUERY, &mut response, Transport::Udp, Options::default())
+        .await
+        .unwrap();
+    let ttls: Vec<_> = pharos_proto::Message::parse(&response[..exchange.len])
+        .unwrap()
+        .answers()
+        .map(|record| record.ttl)
+        .collect();
+    // RFC 4035 §2.2: the NS signature takes the NS TTL; the A signature keeps its own.
+    assert_eq!(ttls, [90, 90, 90, 30]);
+    upstream.await.unwrap();
+}

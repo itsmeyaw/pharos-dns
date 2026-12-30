@@ -383,6 +383,15 @@ fn compare_names(left: NameRef<'_>, right: NameRef<'_>) -> std::cmp::Ordering {
     }
 }
 
+/// The type whose RRset `rtype` shares a TTL with: for an RRSIG, the type it covers.
+pub(crate) fn ttl_type(rtype: Type, rdata: &[u8]) -> Type {
+    // RFC 4034 §3 and RFC 4035 §2.2: an RRSIG takes the TTL of the RRset it covers, per covered type.
+    match rdata {
+        [high, low, ..] if rtype == Type::RRSIG => Type(u16::from_be_bytes([*high, *low])),
+        _ => rtype,
+    }
+}
+
 fn rrsets_ttl_normalization(message: &Message<'_>, wire: &[u8]) -> Result<TtlNormalization, ()> {
     // RFC 2181 §5.2: Treat each RRset's TTLs as its lowest received TTL.
     let mut ordinary = message
@@ -423,7 +432,7 @@ fn rrsets_ttl_normalization(message: &Message<'_>, wire: &[u8]) -> Result<TtlNor
                     ttl: record.ttl,
                     name_offset,
                     ttl_offset,
-                    rtype: record.rtype.0,
+                    rtype: ttl_type(record.rtype, record.rdata).0,
                     class: record.class.0,
                 });
             }

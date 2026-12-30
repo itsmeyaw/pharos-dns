@@ -157,7 +157,7 @@ fn rrset_minimum_ttls<'a>(message: &Message<'a>) -> RrsetTtls<'a> {
             }
             let key = RrsetKey {
                 owner: record.name,
-                rtype: record.rtype,
+                rtype: crate::proxy::ttl_type(record.rtype, record.rdata),
                 class: record.class,
             };
             minimums.insert_min(key, record.ttl, capacity);
@@ -2221,7 +2221,7 @@ fn build_reverted_response<'q>(
         for rr in records.filter(|rr| copied_in_place(rr.rtype, opt)) {
             let key = RrsetKey {
                 owner: rr.name,
-                rtype: rr.rtype,
+                rtype: crate::proxy::ttl_type(rr.rtype, rr.rdata),
                 class: rr.class,
             };
             let mut ttl = if !rewrites_ttl {

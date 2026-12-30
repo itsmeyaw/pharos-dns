@@ -1015,6 +1015,65 @@ async fn ttl_rewrite_keeps_a_rrset_at_its_lowest_ttl() {
     );
 }
 
+struct SignedTtls;
+impl Next for SignedTtls {
+    async fn run(self, cx: &mut Context<'_, '_>) -> Outcome {
+        let q = cx.query.questions().next().unwrap();
+        let mut builder = MessageBuilder::new(cx.response, 512, cx.query.id(), 0x8180).unwrap();
+        builder.question(q.name, q.qtype, q.qclass).unwrap();
+        let mut record = |rtype, ttl, rdata: &[u8]| {
+            builder
+                .record(Section::Answer, q.name, rtype, Class::IN, ttl, rdata)
+                .unwrap();
+        };
+        record(Type::A, 30, &[192, 0, 2, 1]);
+        // RFC 4034 §3.1: Type Covered A then AAAA, with an otherwise empty RDATA.
+        for (covered, ttl) in [(1, 30), (28, 20)] {
+            let mut rrsig = [0; 20];
+            rrsig[1] = covered;
+            rrsig[2] = 8;
+            record(Type::RRSIG, ttl, &rrsig);
+        }
+        let _ = builder.finish();
+        Outcome::Response
+    }
+}
+
+#[tokio::test]
+async fn ttl_rewrite_keeps_rrsig_ttls_per_covered_type() {
+    let config = ".:53 {\n rewrite ttl example.com. 5-40\n}";
+    let chain = configure::<Chain>(&parse("Corefile", config).unwrap(), directives())
+        .unwrap()
+        .remove(0)
+        .config;
+    let root: Name = ".".parse().unwrap();
+    let wire = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x07example\x03com\0\0\x01\0\x01";
+    let mut response = Vec::with_capacity(512);
+    let mut slots = [];
+    let mut cx = Context {
+        query: Message::parse(wire).unwrap(),
+        client: "127.0.0.1:1234".parse().unwrap(),
+        local: "127.0.0.1:53".parse().unwrap(),
+        transport: Transport::Dns,
+        protocol: Protocol::Udp,
+        domain: &root,
+        metadata: Metadata::new(&mut slots),
+        response: &mut response,
+        max_response_size: 512,
+    };
+    let rewrite = chain.rewrite.as_ref().unwrap();
+    assert_eq!(rewrite.serve(&mut cx, SignedTtls).await, Outcome::Response);
+    // RFC 4035 §2.2: each RRSIG TTL follows its covered type, not all RRSIGs one minimum.
+    assert_eq!(
+        Message::parse(cx.response)
+            .unwrap()
+            .answers()
+            .map(|record| record.ttl)
+            .collect::<Vec<_>>(),
+        [30, 30, 20]
+    );
+}
+
 #[tokio::test]
 async fn name_rewrite_without_ttl_rule_preserves_received_ttls() {
     let config = ".:53 {\n rewrite name example.com. internal.example.\n}";
