@@ -573,7 +573,7 @@
 - Local answers set AA; local NS and SOA MNAME use resolvable `localhost.`, and SOA RNAME is `nobody.invalid.` (RFC 1034 §4.3.2; RFC 2181 §7.3; RFC 6303 §3; CoreDNS v1.15.0 `plugin/local`).
 - DNS64 and SIIT reject non-/96 RFC 6052 Well-Known Prefixes and nonzero /96 reserved octets; CoreDNS v1.15.0 DNS64 setup tests accept `64:ff9b::/32` (`plugin/dns64/setup_test.go`). DNS64 synthesized AA/RA come from the initial AAAA response (RFC 6052 §§2.1–2.2; RFC 6147 §5.4; CoreDNS v1.15.0 `plugin/dns64` and `plugin/siit`).
 - With the RFC 6052 Well-Known Prefix, DNS64 and SIIT do not synthesize or translate non-global IPv4 addresses; custom prefixes and explicit EAMs retain their configured behavior (RFC 6052 §3.1).
-- DNS64 follows CNAME-only A lookups for up to eight sequential Self Lookups before SERVFAIL; DNAME-only responses are not chased (RFC 6147 §5.1.5).
+- DNS64 follows an A lookup that ends in a CNAME, from the last link of its chain, for up to eight sequential Self Lookups before SERVFAIL; a DNAME without its synthesized CNAME is not chased (RFC 6147 §5.1.5).
 - A successful empty A lookup returns the original AAAA response unless it contains excluded IPv4-mapped AAAA, which Pharos removes (RFC 6147 §§5.1.4, 5.4); this differs from the former Pharos behavior.
 - The `header` plugin can override AA on Queries and non-authoritative Responses; this retains CoreDNS v1.15.0 `plugin/header` behavior (RFC 1035 §4.1.1).
 - Header query rules still rewrite RD sent to Next, but Response RD copies the received Query as RFC 1035 §4.1.1 requires; response RD rules are rejected at setup, unlike CoreDNS overrides.

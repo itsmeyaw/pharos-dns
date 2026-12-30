@@ -11,7 +11,9 @@ use std::{
 };
 
 use pharos_corefile::{Cursor, Error};
-use pharos_proto::{Class, Message, MessageBuilder, Opcode, Rcode, Rdata, Record, Section, Type};
+use pharos_proto::{
+    Class, Message, MessageBuilder, NameRef, Opcode, Rcode, Rdata, Record, Section, Type,
+};
 use pharos_server::{Context, Error as ServerError, Next, Outcome, Plugin, Protocol};
 
 #[derive(Debug)]
@@ -112,6 +114,34 @@ fn is_excluded_aaaa(rdata: &[u8]) -> bool {
         return false;
     };
     Ipv6Addr::from(bytes).to_ipv4_mapped().is_some()
+}
+
+// RFC 1034 §3.6.2: follow the CNAME records from the looked-up name to the last link.
+fn chain_end<'a>(response: &'a Message<'_>) -> Result<Option<NameRef<'a>>, ServerError> {
+    let Some(question) = response.questions().next() else {
+        return Ok(None);
+    };
+    let mut current = question.name;
+    let mut followed = false;
+    // Records in chain order need one pass; the bound keeps a shuffled or looping answer linear.
+    // Sixteen passes may move along the chain, and the next one only finds its end.
+    for _ in 0..=16 {
+        let mut moved = false;
+        for rr in response.answers() {
+            if rr.rtype == Type::CNAME
+                && rr.name == current
+                && let Ok(Rdata::Cname(target)) = rr.data()
+            {
+                current = target;
+                moved = true;
+            }
+        }
+        if !moved {
+            return Ok(followed.then_some(current));
+        }
+        followed = true;
+    }
+    Err(ServerError::SelfLookupDepth)
 }
 
 // RFC 6147 §§5.3.2–5.3.3: other records are returned unchanged.
@@ -266,30 +296,29 @@ impl Plugin for Dns64 {
         let mut lookup_chain = Vec::new();
         let mut cname_hops = 0;
         loop {
-            let target = if response.rcode() == Rcode::NOERROR
-                && !response.answers().any(|rr| rr.rtype == Type::A)
+            if response.rcode() != Rcode::NOERROR
+                || response.answers().any(|rr| rr.rtype == Type::A)
             {
-                response.answers().find_map(|rr| match rr.data().ok()? {
-                    Rdata::Cname(target) => Some(target.to_name()),
-                    _ => None,
-                })
-            } else {
-                None
+                break;
+            }
+            let target = match chain_end(&response) {
+                Ok(Some(target)) => target,
+                Ok(None) => break,
+                Err(error) => return Outcome::Error(error),
             };
-            let Some(target) = target else { break };
             // RFC 1034 §3.6.2: Bound alias chasing so cycles terminate with an error.
             // shortcut: allow eight A-target lookups; raise only with cycle-safe chain tracking.
             if cname_hops >= 8 {
                 return Outcome::Error(ServerError::SelfLookupDepth);
             }
             cname_hops += 1;
-            // RFC 6147 §5.1.5: Continue A lookup at each CNAME target until terminal data.
-            // shortcut: following a CNAME allocates the target Name and chain Vec; skipped for direct A answers.
-            lookup_chain.push(lookup);
-            lookup = match cx.self_lookup(&target, Type::A).await {
+            // RFC 6147 §5.1.5: Continue A lookup at the end of the chain until terminal data.
+            // shortcut: following a CNAME allocates the chain Vec; skipped for direct A answers.
+            let next = match cx.self_lookup_ref(target, Type::A).await {
                 Ok(wire) => wire,
                 Err(error) => return Outcome::Error(error),
             };
+            lookup_chain.push(std::mem::replace(&mut lookup, next));
             response = match Message::parse(&lookup) {
                 Ok(message) => message,
                 Err(_) => return Outcome::Error(ServerError::InvalidQuery),

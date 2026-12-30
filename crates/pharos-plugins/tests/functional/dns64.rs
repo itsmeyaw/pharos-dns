@@ -1247,3 +1247,142 @@ async fn an_a_lookup_error_is_not_synthesized() {
     assert_eq!(asked.types(), []);
     assert_eq!(asked.message().authority_count(), 1);
 }
+
+// RFC 6147 §5.1.5: the chain is followed from its last link and each record appears once.
+#[tokio::test]
+async fn a_cname_chain_without_an_address_is_followed_from_its_last_link() {
+    let asked = ask(
+        "dns64",
+        |name, qtype| match (name, qtype) {
+            (_, Type::AAAA) => (0, Reply::Wire(0, vec![])),
+            // The last link comes before the middle one.
+            ("a.example.", _) => (
+                0,
+                Reply::Wire(
+                    0,
+                    vec![
+                        cname("a.example.", "B.example."),
+                        cname("c.example.", "d.example."),
+                        cname("b.example.", "c.example."),
+                    ],
+                ),
+            ),
+            _ => (0, Reply::Wire(0, vec![soa("example.")])),
+        },
+        "a.example.",
+        Type::AAAA,
+    )
+    .await;
+    assert_eq!(
+        asked.lookups,
+        [
+            ("a.example.".into(), Type::AAAA),
+            ("a.example.".into(), Type::A),
+            ("d.example.".into(), Type::A),
+        ]
+    );
+    assert_eq!(asked.message().rcode(), Rcode::NOERROR);
+    assert_eq!(asked.types(), [Type::CNAME, Type::CNAME, Type::CNAME]);
+    assert_eq!(asked.message().authority_count(), 1);
+}
+
+// Seventeen names, so sixteen links.
+const LINKS: [&str; 17] = [
+    "a.example.",
+    "b.example.",
+    "c.example.",
+    "d.example.",
+    "e.example.",
+    "f.example.",
+    "g.example.",
+    "h.example.",
+    "i.example.",
+    "j.example.",
+    "k.example.",
+    "l.example.",
+    "m.example.",
+    "n.example.",
+    "o.example.",
+    "p.example.",
+    "q.example.",
+];
+
+#[tokio::test]
+async fn a_reversed_chain_of_sixteen_links_reaches_its_end() {
+    let asked = ask(
+        "dns64",
+        |name, qtype| match (name, qtype) {
+            (_, Type::AAAA) => (0, Reply::Wire(0, vec![])),
+            ("a.example.", _) => {
+                let records = LINKS.windows(2).rev().map(|link| cname(link[0], link[1]));
+                (0, Reply::Wire(0, records.collect()))
+            }
+            _ => (
+                0,
+                Reply::Wire(0, vec![an("q.example.", Type::A, &[8, 8, 8, 8])]),
+            ),
+        },
+        "a.example.",
+        Type::AAAA,
+    )
+    .await;
+    assert_eq!(asked.message().rcode(), Rcode::NOERROR);
+    assert_eq!(asked.answers().last().unwrap().2, WKP_8888);
+}
+
+#[tokio::test]
+async fn a_dname_chain_is_followed_and_kept() {
+    let asked = ask(
+        "dns64",
+        |name, qtype| match (name, qtype) {
+            (_, Type::AAAA) => (0, Reply::Wire(0, vec![])),
+            // RFC 6672 §3.1: the DNAME comes with its synthesized CNAME.
+            ("a.old.example.", _) => (
+                0,
+                Reply::Wire(
+                    0,
+                    vec![
+                        an("old.example.", Type::DNAME, &target("new.example.")),
+                        cname("a.old.example.", "a.new.example."),
+                        cname("a.new.example.", "b.new.example."),
+                    ],
+                ),
+            ),
+            _ => (
+                0,
+                Reply::Wire(0, vec![an("b.new.example.", Type::A, &[8, 8, 8, 8])]),
+            ),
+        },
+        "a.old.example.",
+        Type::AAAA,
+    )
+    .await;
+    assert_eq!(asked.lookups.last().unwrap().0, "b.new.example.");
+    assert_eq!(
+        asked.types(),
+        [Type::DNAME, Type::CNAME, Type::CNAME, Type::AAAA]
+    );
+}
+
+#[tokio::test]
+async fn a_cname_loop_inside_one_response_is_a_server_failure() {
+    let asked = ask(
+        "dns64",
+        |_, qtype| {
+            let records = if qtype == Type::A {
+                vec![
+                    cname("a.example.", "b.example."),
+                    cname("b.example.", "a.example."),
+                ]
+            } else {
+                vec![]
+            };
+            (0, Reply::Wire(0, records))
+        },
+        "a.example.",
+        Type::AAAA,
+    )
+    .await;
+    assert_eq!(asked.message().rcode(), Rcode::SERVFAIL);
+    assert_eq!(asked.lookups.len(), 2);
+}

@@ -9,10 +9,10 @@
 - Synthesized responses use AA/RA from the initial AAAA response and TC/RCODE from the A lookup (RFC 6147 §5.4).
 - A successful empty A lookup leaves the original AAAA response unchanged unless it contains excluded IPv4-mapped AAAA (RFC 6147 §§5.1.4, 5.4).
 - Filtering IPv4-mapped AAAA rebuilds from a wire snapshot so compression pointers remain valid; only this exclusion path allocates.
-- A CNAME-only A lookup follows at most eight targets using sequential Self Lookups; this adds tail latency. Exceeding the bound returns SERVFAIL; DNAME-only responses are not chased (RFC 6147 §5.1.5).
+- An A lookup that ends in a CNAME is followed from the last link of its chain, at most eight times, using sequential Self Lookups; this adds tail latency. Exceeding the bound returns SERVFAIL, as does a loop or a badly shuffled chain that one Response does not resolve in 16 passes. A DNAME is followed through its synthesized CNAME; a DNAME without one is not chased (RFC 6147 §5.1.5).
 - AAAA synthesis through a direct A answer does not allocate once the Listener's
-  Self Lookup pools are warm (#86); following a CNAME target allocates its Name
-  and chain Vec. Queries that do not require synthesis do not allocate.
+  Self Lookup pools are warm (#86); following a CNAME target allocates the chain
+  Vec. Queries that do not require synthesis do not allocate.
 - The A Self Lookup passes through the Listener's normal size and EDNS
   handling, unlike CoreDNS's in-process capture, so its result may be truncated
   before synthesis.
