@@ -274,6 +274,14 @@ pub(crate) fn has_transaction_security(message: &Message<'_>) -> bool {
     })
 }
 
+fn has_keepalive(message: &Message<'_>) -> bool {
+    message
+        .opt()
+        .into_iter()
+        .flat_map(|opt| opt.options().iter())
+        .any(|option| matches!(option, EdnsOption::TcpKeepalive(_)))
+}
+
 pub(crate) fn has_unsigned_ecs_message(message: &Message<'_>) -> bool {
     // RFC 7871 §6 and RFC 8945 §5.5: Detect rewritable ECS in one Additional scan.
     let mut has_ecs = false;
@@ -997,8 +1005,8 @@ impl Proxy {
         // RFC 9520 §3.1: Retry a truncated UDP response over TCP to the same server.
         // RFC 7766 §4: Retry truncated UDP responses over TCP.
         let result = match result {
-            Ok(_result)
-                if selected == Transport::Udp
+            Ok(exchange)
+                if exchange.transport == Transport::Udp
                     && options.prefer_udp
                     && !options.force_tcp
                     && response[2] & 0x02 != 0 =>
@@ -1100,6 +1108,17 @@ impl Proxy {
         if query.len() > response.len() || query.len() > u16::MAX as usize {
             return Err(Error::InvalidRequest);
         }
+        // RFC 8945 §5.5: forward messages with unshared TSIG keys unchanged.
+        // RFC 5625 §4.5: Forward TSIG-signed Queries unchanged (RFC 2845 §4.7).
+        let signed = request
+            .additionals()
+            .any(|record| record.rtype == Type::TSIG);
+        // RFC 7828 §3.2.1: no edns-tcp-keepalive over UDP; the option of a signed Query cannot be removed, so it takes TCP.
+        let transport = if signed && transport == Transport::Udp && has_keepalive(&request) {
+            Transport::Tcp
+        } else {
+            transport
+        };
         let protocol = transport.index();
         let shard = SHARD.with(|index| *index);
         let cached = {
@@ -1142,11 +1161,6 @@ impl Proxy {
             )
         };
         let mut id = [0; 2];
-        // RFC 8945 §5.5: forward messages with unshared TSIG keys unchanged.
-        // RFC 5625 §4.5: Forward TSIG-signed Queries unchanged (RFC 2845 §4.7).
-        let signed = request
-            .additionals()
-            .any(|record| record.rtype == Type::TSIG);
         if signed {
             // RFC 8945 §5.5: Keep signed Queries unchanged; shortcut: skip EDNS edits until TSIG re-signing exists.
             id.copy_from_slice(&query[..2]);

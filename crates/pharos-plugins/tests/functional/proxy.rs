@@ -1155,3 +1155,39 @@ async fn concurrent_udp_queries_match_their_own_responses() {
         done.unwrap();
     }
 }
+
+#[tokio::test]
+async fn signed_query_with_keepalive_is_not_sent_over_udp() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (tcp, udp) = bind_pair(std::net::Ipv4Addr::LOCALHOST.into()).await;
+    let proxy = Proxy::new(tcp.local_addr().unwrap());
+    let mut query = QUERY.to_vec();
+    query[11] = 2;
+    // OPT with an empty edns-tcp-keepalive option, then TSIG.
+    query.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 4, 0, 11, 0, 0]);
+    query.extend_from_slice(&[0, 0, 250, 0, 255, 0, 0, 0, 0, 0, 0]);
+    let expected = query.clone();
+    let upstream = tokio::spawn(async move {
+        let (mut stream, _) = tcp.accept().await.unwrap();
+        let mut wire = vec![0; usize::from(stream.read_u16().await.unwrap())];
+        stream.read_exact(&mut wire).await.unwrap();
+        // RFC 8945 §5.5: the signed Query arrives byte-identical.
+        assert_eq!(wire, expected);
+        wire[2] |= 0x80;
+        stream.write_u16(wire.len() as u16).await.unwrap();
+        stream.write_all(&wire).await.unwrap();
+    });
+    let mut response = [0; 512];
+    let exchange = tokio::time::timeout(
+        Duration::from_secs(5),
+        proxy.exchange(&query, &mut response, Transport::Udp, Options::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(exchange.transport, Transport::Tcp);
+    upstream.await.unwrap();
+    // RFC 7828 §3.2.1: nothing was sent over UDP.
+    assert!(udp.try_recv_from(&mut [0; 512]).is_err());
+}
