@@ -256,6 +256,34 @@ fn max_age_falls_back_to_five_seconds() {
     assert_eq!(doh::max_age(&[1, 2, 3], 0), 5);
 }
 
+fn negative_wire(flags: u16, ttl: u32, minimum: u32) -> Vec<u8> {
+    let mut wire = Vec::new();
+    let name: Name = "example.org.".parse().unwrap();
+    let owner = NameRef::parse(name.as_wire(), 0).unwrap();
+    let mut builder = MessageBuilder::new(&mut wire, 512, 0, flags).unwrap();
+    builder.question(owner, Type::A, Class::IN).unwrap();
+    // Root MNAME and RNAME, then SERIAL, REFRESH, RETRY, EXPIRE and MINIMUM.
+    let mut soa = [0; 22];
+    soa[18..].copy_from_slice(&minimum.to_be_bytes());
+    builder
+        .record(Section::Authority, owner, Type::SOA, Class::IN, ttl, &soa)
+        .unwrap();
+    let _ = builder.finish();
+    wire
+}
+
+// RFC 8484 §5.1: with no Answer, freshness must not exceed the SOA MINIMUM.
+#[test]
+fn max_age_without_an_answer_is_capped_by_the_soa_minimum() {
+    // NXDOMAIN, then NODATA.
+    for flags in [0x8183, 0x8180] {
+        assert_eq!(doh::max_age(&negative_wire(flags, 300, 30), 0), 30);
+        assert_eq!(doh::max_age(&negative_wire(flags, 30, 300), 0), 30);
+    }
+    // The ceiling also holds below the five second lifetime of a SERVFAIL.
+    assert_eq!(doh::max_age(&negative_wire(0x8182, 300, 2), 0), 2);
+}
+
 #[test]
 fn cache_control_names_the_max_age() {
     assert_eq!(doh::cache_control(0).to_str().unwrap(), "max-age=0");

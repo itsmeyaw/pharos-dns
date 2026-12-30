@@ -15,7 +15,7 @@ use hyper::{
     Method, Request, StatusCode, Uri,
     header::{ACCEPT, CONTENT_TYPE, HOST, HeaderValue},
 };
-use pharos_proto::{Message, ResponseType, Type, typify_response};
+use pharos_proto::{Message, Rdata, ResponseType, Type, typify_response};
 
 use crate::metrics::{Registry, TransportStatus};
 
@@ -230,8 +230,28 @@ pub fn max_age(response: &[u8], now: i64) -> u32 {
     let Ok(message) = Message::parse(response) else {
         return MINIMAL_TTL;
     };
+    ttl_lifetime(&message, now).min(soa_ceiling(&message))
+}
+
+// RFC 8484 §5.1: with no Answer, freshness MUST NOT exceed the MINIMUM of an Authority SOA.
+fn soa_ceiling(message: &Message<'_>) -> u32 {
+    if message.answers().next().is_some() {
+        return u32::MAX;
+    }
+    message
+        .authorities()
+        .filter(|rr| rr.rtype == Type::SOA)
+        .filter_map(|rr| match rr.data() {
+            Ok(Rdata::Soa { minimum, .. }) => Some(minimum),
+            _ => None,
+        })
+        .min()
+        .unwrap_or(u32::MAX)
+}
+
+fn ttl_lifetime(message: &Message<'_>, now: i64) -> u32 {
     if !matches!(
-        typify_response(Some(&message), now),
+        typify_response(Some(message), now),
         ResponseType::Positive | ResponseType::NxDomain | ResponseType::NoData
     ) {
         return MINIMAL_TTL;
