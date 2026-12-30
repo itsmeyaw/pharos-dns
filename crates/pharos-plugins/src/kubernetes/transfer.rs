@@ -291,6 +291,7 @@ impl Snapshot<'_> {
     }
 
     // KEP-752 §Proposal > EndpointSlice API: SRV ports come from EndpointSlice ports.
+    // RFC 2782 §The format of the SRV RR: the port is the one on the target host, here the Pod.
     fn endpoints(
         &mut self,
         base: NameRef<'_>,
