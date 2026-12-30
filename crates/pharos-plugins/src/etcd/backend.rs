@@ -743,6 +743,7 @@ impl Lookup<'_, '_, '_> {
     }
 }
 
+// RFC 4592 §2.3: an asterisk in QNAME is not special; etcd keeps the SkyDNS wildcard queries clients use (ADR 0002).
 /// CoreDNS v1.15.0 plugin/etcd/etcd.go `loopNodes`: `*` and `any` in the name match any element of the key.
 fn wildcard_matches(key: &str, name_path: &str) -> bool {
     let mut key = key.split('/');
