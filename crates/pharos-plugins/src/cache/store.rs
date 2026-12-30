@@ -142,6 +142,19 @@ impl Store {
         })
     }
 
+    /// Moves every entry `by` into the past, so tests need not sleep until it expires.
+    #[cfg(test)]
+    pub(super) fn age(&self, by: Duration) {
+        for shard in &self.shards {
+            shard
+                .lock()
+                .unwrap()
+                .items
+                .values_mut()
+                .for_each(|item| item.age(by));
+        }
+    }
+
     pub(super) fn next_failure_ttl(&self, key: u64, base: u32) -> u32 {
         let shard = self.shards[key as usize & 255].lock().unwrap();
         let previous = shard.items.get(&key).filter(|item| item.failure);
@@ -443,6 +456,15 @@ impl Store {
 }
 
 impl Item {
+    #[cfg(test)]
+    fn age(&mut self, by: Duration) {
+        self.stored -= by;
+        self.retry_after = self.retry_after.map(|at| at - by);
+        if let Some(old) = &mut self.last_known_good {
+            old.age(by);
+        }
+    }
+
     fn wire_bytes(&self) -> usize {
         // CoreDNS cache: retained positive Responses consume the same wire budget.
         self.wire.len()

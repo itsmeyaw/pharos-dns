@@ -84,6 +84,13 @@ impl Resolver {
         (message.rcode(), message.answer_count())
     }
 
+    /// Moves every entry `by` into the past.
+    fn age(&self, by: Duration) {
+        assert!(!self.refreshing());
+        self.cache().success.age(by);
+        self.cache().denial.age(by);
+    }
+
     fn refreshing(&self) -> bool {
         self.cache().success.refreshing() || self.cache().denial.refreshing()
     }
@@ -190,5 +197,24 @@ async fn failed_prefetch_keeps_the_positive_and_is_not_retried() {
             (Rcode::NOERROR, 1),
             "{options}"
         );
+    }
+}
+
+// RFC 8767 §4: an authoritative NXDOMAIN refreshes stale data, unless the operator opted into
+// `prefer_positive`, which exists to keep the positive answer (ADR 0002).
+#[tokio::test]
+async fn authoritative_nxdomain_replaces_stale_data_unless_positive_is_preferred() {
+    for (policy, expected) in [
+        ("", (Rcode::NXDOMAIN, 0)),
+        ("\n serve_stale_policy prefer_positive", (Rcode::NOERROR, 1)),
+    ] {
+        let options = format!("serve_stale 10s verify{policy}");
+        let resolver = Resolver::start(&options, &[POSITIVE, Some(0x8483)]).await;
+        resolver.ask().await;
+        resolver.age(Duration::from_secs(2));
+        // `verify` waits for the refresh before it answers.
+        resolver.ask().await;
+        resolver.settle(2).await;
+        assert_eq!(resolver.ask().await, expected, "{options}");
     }
 }

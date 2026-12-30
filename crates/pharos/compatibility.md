@@ -39,6 +39,7 @@
 - Unlike CoreDNS, each cache shard limits stored wire bytes to 4,096 times its effective entry capacity, including retained last-known-good Responses; entries too large for a shard bypass caching. Metadata and TTL indexes are outside this budget.
 - RFC 9520 §3.2: `servfail 0` and sub-second failure TTLs are raised to one second; CoreDNS permits disabling or truncating failure caching below that minimum.
 - RFC 9520 §3.2: cached SERVFAIL and REFUSED entries are never prefetched, and suppress prefetch and stale refresh for the same Query until they expire; CoreDNS refreshes them.
+- RFC 8767 §4: `serve_stale_policy prefer_positive`, off by default, keeps the positive answer over an authoritative NXDOMAIN refresh, matching CoreDNS.
 - RFC 2308 §8: `disable denial` retains CoreDNS behavior and can leave positive caching enabled.
 - RFC 4035 §4.6: Upstream AD is retained for clients requesting AD/DO without a secure-channel policy, matching CoreDNS behavior.
 - RFC 2181 §5.2: Cache hits retain each RRset's own minimum TTL rather than CoreDNS's response-wide minimum.
