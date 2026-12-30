@@ -413,7 +413,7 @@ impl Proxy {
             let opt_range = opt_rdata_range(&message, query);
             sanitize_edns(response, query.len(), Transport::Https, false, opt_range)
         };
-        let cached = self.https_pool.checkout(self.expire, self.max_age);
+        let cached = self.idle.https.checkout(self.expire, self.max_age);
         let mut reused = cached.is_some();
         if let Some(metrics) = &self.metrics
             && let Some(cache) = &metrics.cache[Transport::Https.index()]
@@ -428,14 +428,14 @@ impl Proxy {
             Some(connection) => connection,
             None => {
                 // RFC 9113 §9.1: a burst of cold Queries shares the connection the first one opens.
-                let _dialing = self.https_pool.dial.lock().await;
-                if let Some(connection) = self.https_pool.checkout(self.expire, self.max_age) {
+                let _dialing = self.idle.https.dial.lock().await;
+                if let Some(connection) = self.idle.https.checkout(self.expire, self.max_age) {
                     reused = true;
                     connection
                 } else {
                     let connection = self.dial_https(https, tls_connect_deadline).await?;
                     if let Sender::H2(sender) = &connection.sender {
-                        let mut slot = lock(&self.https_pool.h2);
+                        let mut slot = lock(&self.idle.https.h2);
                         // `stop` clears the pool after setting the flag, so a check under the lock leaves no stray connection.
                         if !self.stopped.load(Ordering::Acquire) {
                             *slot = Some(Connection {
@@ -448,7 +448,7 @@ impl Proxy {
                 }
             }
         };
-        let mut body = self.https_pool.body();
+        let mut body = self.idle.https.body();
         let request = https
             .endpoint
             .as_ref()
@@ -477,7 +477,7 @@ impl Proxy {
             transport: Transport::Https,
         };
         if !connection.sender.is_h2() {
-            let mut idle = lock(&self.https_pool.h1);
+            let mut idle = lock(&self.idle.https.h1);
             if !self.stopped.load(Ordering::Acquire)
                 && (self.max_idle_conns == 0 || idle.len() < self.max_idle_conns)
             {

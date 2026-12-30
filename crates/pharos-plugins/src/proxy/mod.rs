@@ -34,14 +34,15 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     net::{TcpSocket, TcpStream, UdpSocket},
-    time::{timeout, timeout_at},
+    task::AbortHandle,
+    time::{sleep, timeout, timeout_at},
 };
 
 const SHARDS: usize = 32;
@@ -50,6 +51,8 @@ thread_local! { static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed)
 // RFC 7766 §6.2.3: Expire idle DNS-over-TCP sessions after a bounded interval.
 const EXPIRE: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
+// A floor for the idle timer, so a zero `expire` cannot spin it.
+const SWEEP_FLOOR: Duration = Duration::from_millis(100);
 thread_local! { static RRSET_SCRATCH: RefCell<Vec<RecordIndex>> = const { RefCell::new(Vec::new()) }; }
 // RFC 5452 §9.2: limit how many Queries share one unpredictable UDP source port.
 const UDP_MAX_USES: u32 = 8;
@@ -639,24 +642,59 @@ impl Socket {
     }
 }
 
+/// An Upstream's idle connections, shared with the timer that expires them.
+struct Idle {
+    shards: [[Mutex<VecDeque<Cached>>; SHARDS]; Transport::SOCKETS],
+    count: [AtomicUsize; Transport::SOCKETS],
+    https: doh::Pool,
+}
+
+impl Idle {
+    fn expire(&self, expire: Duration, max_age: Duration) {
+        for (shards, count) in self.shards.iter().zip(&self.count) {
+            if count.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            for shard in shards {
+                let mut queue = shard.lock().unwrap();
+                let before = queue.len();
+                queue.retain(|conn| {
+                    conn.used.elapsed() <= expire
+                        && (max_age.is_zero() || conn.created.elapsed() <= max_age)
+                });
+                count.fetch_sub(before - queue.len(), Ordering::Relaxed);
+            }
+        }
+        self.https.retain(expire, max_age);
+    }
+
+    fn clear(&self) {
+        for (shards, count) in self.shards.iter().zip(&self.count) {
+            for shard in shards {
+                let mut queue = shard.lock().unwrap();
+                count.fetch_sub(queue.len(), Ordering::Relaxed);
+                queue.clear();
+            }
+        }
+        self.https.clear();
+    }
+}
+
 pub struct Proxy {
     address: SocketAddr,
-    shards: [[Mutex<VecDeque<Cached>>; SHARDS]; Transport::SOCKETS],
+    idle: Arc<Idle>,
+    sweeper: OnceLock<AbortHandle>,
     expire: Duration,
     max_age: Duration,
     max_idle_conns: usize,
     udp_max_uses: u32,
-    idle: [AtomicUsize; Transport::SOCKETS],
     stopped: AtomicBool,
-    started: Instant,
-    next_sweep: AtomicU64,
     read_timeout: Duration,
     average_dial_nanos: AtomicI64,
     source_address: Option<IpAddr>,
     tls: Option<Tls>,
     quic: Option<Arc<Doq>>,
     https: Option<Https>,
-    https_pool: doh::Pool,
     metrics: Option<Metrics>,
     health: Health,
 }
@@ -673,22 +711,25 @@ impl Proxy {
     pub fn new(address: SocketAddr) -> Self {
         Self {
             address,
-            shards: std::array::from_fn(|_| std::array::from_fn(|_| Mutex::new(VecDeque::new()))),
+            idle: Arc::new(Idle {
+                shards: std::array::from_fn(|_| {
+                    std::array::from_fn(|_| Mutex::new(VecDeque::new()))
+                }),
+                count: std::array::from_fn(|_| AtomicUsize::new(0)),
+                https: doh::Pool::default(),
+            }),
+            sweeper: OnceLock::new(),
             expire: EXPIRE,
             max_age: Duration::ZERO,
             max_idle_conns: 0,
             udp_max_uses: UDP_MAX_USES,
-            idle: std::array::from_fn(|_| AtomicUsize::new(0)),
             stopped: AtomicBool::new(false),
-            started: Instant::now(),
-            next_sweep: AtomicU64::new(EXPIRE.as_nanos() as u64),
             read_timeout: READ_TIMEOUT,
             average_dial_nanos: AtomicI64::new(15_000_000_000),
             source_address: None,
             tls: None,
             quic: None,
             https: None,
-            https_pool: doh::Pool::default(),
             metrics: None,
             health: Health::new(address, 2),
         }
@@ -705,50 +746,32 @@ impl Proxy {
         if let Some(doq) = &self.quic {
             doq.set_expire(expire);
         }
-        self.next_sweep
-            .store(self.sweep_deadline(), Ordering::Relaxed);
+        self.restart_sweeper();
     }
 
-    fn sweep_deadline(&self) -> u64 {
-        self.started
-            .elapsed()
-            .as_nanos()
-            .saturating_add(self.expire.as_nanos())
-            .min(u128::from(u64::MAX)) as u64
+    // RFC 7766 §6.2.3: Close idle connections on a timer, not only when another Query arrives.
+    fn start_sweeper(&self) {
+        self.sweeper.get_or_init(|| {
+            let idle = Arc::downgrade(&self.idle);
+            let (expire, max_age) = (self.expire, self.max_age);
+            // shortcut: one tick per `expire`, so a connection lives up to twice that, as with CoreDNS's ticker; tick faster if that is too long.
+            tokio::spawn(async move {
+                loop {
+                    sleep(expire.max(SWEEP_FLOOR)).await;
+                    // The Proxy is gone: stop ticking.
+                    let Some(idle) = idle.upgrade() else { return };
+                    idle.expire(expire, max_age);
+                }
+            })
+            .abort_handle()
+        });
     }
 
-    fn sweep(&self) {
-        let now = self.started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-        let next = self.next_sweep.load(Ordering::Relaxed);
-        if now < next
-            || self
-                .next_sweep
-                .compare_exchange(
-                    next,
-                    self.sweep_deadline(),
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                )
-                .is_err()
-        {
-            return;
+    // The next exchange starts a timer with the new settings.
+    fn restart_sweeper(&mut self) {
+        if let Some(sweeper) = self.sweeper.take() {
+            sweeper.abort();
         }
-        // shortcut: without traffic expired sockets remain until stop; add a timer if idle cleanup is required.
-        for (protocol, shard) in self
-            .shards
-            .iter()
-            .enumerate()
-            .flat_map(|(p, s)| s.iter().map(move |s| (p, s)))
-        {
-            let mut queue = shard.lock().unwrap();
-            let before = queue.len();
-            queue.retain(|conn| {
-                conn.used.elapsed() <= self.expire
-                    && (self.max_age.is_zero() || conn.created.elapsed() <= self.max_age)
-            });
-            self.idle[protocol].fetch_sub(before - queue.len(), Ordering::Relaxed);
-        }
-        self.https_pool.retain(self.expire, self.max_age);
     }
 
     /// Stop probes and close all idle Upstream connections.
@@ -758,17 +781,10 @@ impl Proxy {
         if let Some(doq) = &self.quic {
             doq.stop();
         }
-        for (protocol, shard) in self
-            .shards
-            .iter()
-            .enumerate()
-            .flat_map(|(p, s)| s.iter().map(move |s| (p, s)))
-        {
-            let mut queue = shard.lock().unwrap();
-            self.idle[protocol].fetch_sub(queue.len(), Ordering::Relaxed);
-            queue.clear();
+        if let Some(sweeper) = self.sweeper.get() {
+            sweeper.abort();
         }
-        self.https_pool.clear();
+        self.idle.clear();
     }
 
     /// Limit idle connections per Transport for this Upstream; zero means unlimited.
@@ -787,6 +803,7 @@ impl Proxy {
         if let Some(doq) = &self.quic {
             doq.set_max_age(max_age);
         }
+        self.restart_sweeper();
     }
 
     /// Set the Response read timeout (two seconds by default).
@@ -907,13 +924,7 @@ impl Proxy {
         if source == self.source_address {
             return;
         }
-        for shard in self.shards.iter_mut().flatten() {
-            shard.get_mut().unwrap().clear();
-        }
-        for idle in &self.idle {
-            idle.store(0, Ordering::Relaxed);
-        }
-        self.https_pool.clear();
+        self.idle.clear();
         self.source_address = source;
         if let Some(doq) = &self.quic {
             doq.set_source_address(source);
@@ -988,7 +999,6 @@ impl Proxy {
         if self.stopped.load(Ordering::Acquire) {
             return Err(Error::Stopped);
         }
-        self.sweep();
         if let Some(doq) = &self.quic {
             // CoreDNS v1.15.0 plugin/pkg/proxy/connect.go Connect: a DoQ Upstream always uses DoQ.
             let result = self.exchange_quic(doq, query, response).await;
@@ -997,6 +1007,7 @@ impl Proxy {
             }
             return result;
         }
+        self.start_sweeper();
         // RFC 7766 §5: DNS forwarders must support both UDP and TCP transport.
         // CoreDNS v1.15.0 plugin/pkg/proxy/connect.go: a TLS-configured Upstream always uses TLS.
         // RFC 5625 §4.4.1: Forward an incoming TCP query upstream over TCP.
@@ -1136,11 +1147,11 @@ impl Proxy {
         let protocol = transport.index();
         let shard = SHARD.with(|index| *index);
         let cached = {
-            let mut queue = self.shards[protocol][shard].lock().unwrap();
+            let mut queue = self.idle.shards[protocol][shard].lock().unwrap();
             loop {
                 match queue.pop_front() {
                     Some(cached) => {
-                        self.idle[protocol].fetch_sub(1, Ordering::Relaxed);
+                        self.idle.count[protocol].fetch_sub(1, Ordering::Relaxed);
                         // RFC 7828 §3: Expire pooled connections by time spent idle.
                         if cached.used.elapsed() <= self.expire
                             && (self.max_age.is_zero() || cached.created.elapsed() <= self.max_age)
@@ -1238,11 +1249,11 @@ impl Proxy {
             (Transport::Tcp | Transport::Tls | Transport::Https | Transport::Quic, max) => max,
         };
         if !spent {
-            let mut queue = self.shards[protocol][shard].lock().unwrap();
+            let mut queue = self.idle.shards[protocol][shard].lock().unwrap();
             // RFC 7828 §3.2.2: TIMEOUT zero forbids reusing this TCP connection.
             if (transport == Transport::Udp || !close_after)
                 && !self.stopped.load(Ordering::Acquire)
-                && self.idle[protocol]
+                && self.idle.count[protocol]
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                         (max_idle == 0 || count < max_idle).then(|| count + 1)
                     })

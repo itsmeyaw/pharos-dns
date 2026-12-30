@@ -14,7 +14,7 @@
 - Unlike CoreDNS, which accepts any HTTP status, a non-2xx status from a DoH Upstream is a failed exchange (RFC 8484 §4.2.1), so it counts toward `max_fails` and the next Upstream is tried.
 - A warm DoH exchange allocates nothing in Pharos: request bodies and GET targets are built in pooled buffers. hyper and `http` still allocate per request (header map and, for GET, the target `Uri`), so the DoH path is not allocation-free like UDP and TCP; `proxy_https_allocations` shows it costs the same as a bare hyper client.
 - The proxy retries a truncated UDP Response over TCP only when `prefer_udp` is set, as CoreDNS's `forward` does.
-- Idle sockets are swept across shards at most once per expiry interval on Query traffic. Unlike CoreDNS’s periodic cleanup, an idle Proxy retains expired sockets until another Query or shutdown.
+- Idle UDP, TCP, DoT and DoH connections are closed by one timer per Upstream that ticks every `expire` (at least every 100ms), with or without Query traffic (RFC 7766 §6.2.3), so a connection lives up to twice `expire`, as with CoreDNS's ticker. A DoQ connection is closed by the next Query after `expire`, else by the QUIC idle timeout.
 - Upstream TSIG Messages retain their original ID rather than rewriting the signed Message.
 - Proxy metric RCODE series are initialized on first observation, allocating once per distinct RCODE.
 - Connections rotate FIFO within each worker shard rather than in one global FIFO.

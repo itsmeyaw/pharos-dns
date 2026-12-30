@@ -16,19 +16,6 @@ async fn bind_pair(ip: std::net::IpAddr) -> (tokio::net::TcpListener, UdpSocket)
     panic!("no free same-port TCP/UDP pair on {ip}");
 }
 
-// Ephemeral TCP and UDP port spaces are independent, so a same-port pair can collide: retry on a fresh port.
-fn bind_pair_std(ip: std::net::IpAddr) -> (std::net::TcpListener, std::net::UdpSocket) {
-    for _ in 0..16 {
-        let tcp = std::net::TcpListener::bind((ip, 0)).unwrap();
-        match std::net::UdpSocket::bind(tcp.local_addr().unwrap()) {
-            Ok(udp) => return (tcp, udp),
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
-            Err(error) => panic!("bind UDP: {error}"),
-        }
-    }
-    panic!("no free same-port TCP/UDP pair on {ip}");
-}
-
 #[tokio::test]
 async fn exchanges_a_query_with_a_udp_upstream() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -854,69 +841,32 @@ async fn stop_closes_idle_connections_and_rejects_queries() {
     upstream.await.unwrap();
 }
 
-#[test]
-fn activity_on_another_worker_sweeps_expired_sockets() {
-    use std::{
-        io::{Read, Write},
-        net::UdpSocket as StdUdp,
-        sync::{Arc, mpsc},
-        time::{Duration, Instant},
-    };
-    let (tcp, server) = bind_pair_std(std::net::Ipv4Addr::LOCALHOST.into());
-    server
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
+#[tokio::test]
+async fn idle_udp_socket_closes_without_further_queries() {
+    use std::time::Duration;
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut proxy = Proxy::new(server.local_addr().unwrap());
-    let expire = Duration::from_millis(40);
-    proxy.set_expire(expire);
-    let proxy = Arc::new(proxy);
-    let (peers_tx, peers_rx) = mpsc::channel();
-    let upstream = std::thread::spawn(move || {
+    proxy.set_expire(Duration::from_millis(40));
+    let upstream = tokio::spawn(async move {
         let mut wire = [0; 512];
-        let (len, peer) = server.recv_from(&mut wire).unwrap();
-        peers_tx.send(peer).unwrap();
+        let (len, peer) = server.recv_from(&mut wire).await.unwrap();
         wire[2] |= 0x80;
-        server.send_to(&wire[..len], peer).unwrap();
-        let (mut stream, _) = tcp.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        // RFC 1035 §4.2.2: TCP DNS messages use a two-octet length prefix.
-        let mut length = [0; 2];
-        stream.read_exact(&mut length).unwrap();
-        let len = usize::from(u16::from_be_bytes(length));
-        stream.read_exact(&mut wire[..len]).unwrap();
-        wire[2] |= 0x80;
-        stream.write_all(&length).unwrap();
-        stream.write_all(&wire[..len]).unwrap();
+        server.send_to(&wire[..len], peer).await.unwrap();
+        peer
     });
-    let exchange = |proxy: Arc<Proxy>, transport| {
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            runtime.block_on(async {
-                proxy
-                    .exchange(QUERY, &mut [0; 512], transport, Options::default())
-                    .await
-                    .unwrap();
-            });
-        })
-    };
-    exchange(Arc::clone(&proxy), Transport::Udp).join().unwrap();
-    let first = peers_rx.recv().unwrap();
-    assert!(StdUdp::bind(first).is_err());
-    let started = Instant::now();
-    while started.elapsed() <= expire {
-        std::thread::yield_now();
-    }
-    exchange(Arc::clone(&proxy), Transport::Tcp).join().unwrap();
-    assert!(
-        StdUdp::bind(first).is_ok(),
-        "inactive worker's expired socket stayed open"
-    );
-    upstream.join().unwrap();
+    proxy
+        .exchange(QUERY, &mut [0; 512], Transport::Udp, Options::default())
+        .await
+        .unwrap();
+    let source = upstream.await.unwrap();
+    // RFC 7766 §6.2.3: the port is free again although no other Query arrived.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while UdpSocket::bind(source).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("expired socket stayed open");
 }
 
 #[tokio::test]
@@ -1229,4 +1179,32 @@ async fn rrsig_ttls_follow_their_covered_rrset() {
     // RFC 4035 §2.2: the NS signature takes the NS TTL; the A signature keeps its own.
     assert_eq!(ttls, [90, 90, 90, 30]);
     upstream.await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_tcp_connection_closes_without_further_queries() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut proxy = Proxy::new(listener.local_addr().unwrap());
+    proxy.set_expire(Duration::from_millis(100));
+    let upstream = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut wire = vec![0; usize::from(stream.read_u16().await.unwrap())];
+        stream.read_exact(&mut wire).await.unwrap();
+        wire[2] |= 0x80;
+        stream.write_u16(wire.len() as u16).await.unwrap();
+        stream.write_all(&wire).await.unwrap();
+        // RFC 7766 §6.2.3: the client closes the idle connection by itself.
+        stream.read(&mut [0; 1]).await.unwrap()
+    });
+    proxy
+        .exchange(QUERY, &mut [0; 512], Transport::Tcp, Options::default())
+        .await
+        .unwrap();
+    let read = tokio::time::timeout(Duration::from_secs(3), upstream)
+        .await
+        .expect("idle connection stayed open")
+        .unwrap();
+    assert_eq!(read, 0);
 }
