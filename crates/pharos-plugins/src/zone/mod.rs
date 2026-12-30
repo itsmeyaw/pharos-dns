@@ -844,6 +844,20 @@ fn canonical_cmp(left: &[u8], right: &[u8]) -> std::cmp::Ordering {
     ac.cmp(&bc)
 }
 
+fn copy_record(
+    builder: &mut MessageBuilder<'_, Vec<u8>>,
+    section: Section,
+    rr: pharos_proto::Record<'_>,
+) -> Result<(), pharos_server::Error> {
+    let data = rr.data().map_err(|_| pharos_server::Error::InvalidQuery)?;
+    builder
+        .record_with(section, rr.name, rr.rtype, rr.class, rr.ttl, |writer| {
+            data.write(writer)
+        })
+        .map_err(pharos_server::Error::Build)?;
+    Ok(())
+}
+
 fn write_set(
     builder: &mut MessageBuilder<'_, Vec<u8>>,
     zone: &Zone,
@@ -1158,6 +1172,13 @@ impl Zone {
             None
         };
         let external = lookup.as_ref().and_then(|wire| Message::parse(wire).ok());
+        // RFC 2308 §2.2: an empty reply with NS and no SOA is a Referral, not NODATA.
+        let referral = external.filter(|response| {
+            response.rcode() == Rcode::NOERROR
+                && response.answer_count() == 0
+                && response.authorities().any(|rr| rr.rtype == Type::NS)
+                && !response.authorities().any(|rr| rr.rtype == Type::SOA)
+        });
         // RFC 4592 §4.7: Never synthesize an NSEC RR at a wildcard-expanded owner.
         let wildcard_nsec = synthesized && question.qtype == Type::NSEC;
         // RFC 7344 §3.1: CDS is served as a regular resource record type.
@@ -1341,17 +1362,7 @@ impl Zone {
             }
             if let Some(response) = external {
                 for rr in response.answers() {
-                    let data = rr.data().map_err(|_| pharos_server::Error::InvalidQuery)?;
-                    builder
-                        .record_with(
-                            Section::Answer,
-                            rr.name,
-                            rr.rtype,
-                            rr.class,
-                            rr.ttl,
-                            |writer| data.write(writer),
-                        )
-                        .map_err(pharos_server::Error::Build)?;
+                    copy_record(&mut builder, Section::Answer, rr)?;
                 }
             }
             // RFC 2308 §2.1.1: Authoritative NXDOMAIN responses use SOA without NS records.
@@ -1369,7 +1380,12 @@ impl Zone {
                 Type::SOA
             };
             let authority_owner = cut.map_or(zone.apex.as_wire(), |rr| rr.owner.as_wire());
-            if !(cut.is_none()
+            if let Some(response) = referral {
+                // RFC 1034 §4.3.2: pass on the alias target's delegation.
+                for rr in response.authorities() {
+                    copy_record(&mut builder, Section::Authority, rr)?;
+                }
+            } else if !(cut.is_none()
                 && name.eq_ignore_ascii_case(zone.apex.as_wire())
                 && question.qtype == Type::NS)
             {
@@ -1533,6 +1549,15 @@ impl Zone {
                             )?;
                         }
                     }
+                }
+            }
+            // RFC 9471 §3: pass on the alias target's glue with its delegation.
+            if let Some(response) = referral {
+                for rr in response
+                    .additionals()
+                    .filter(|rr| matches!(rr.rtype, Type::A | Type::AAAA))
+                {
+                    copy_record(&mut builder, Section::Additional, rr)?;
                 }
             }
             // RFC 6672 §3.2: Add useful Additional records from local zone data when available.

@@ -683,8 +683,10 @@ impl Cache {
         if response.rcode() == Rcode::NXDOMAIN && has_soa {
             response_type = ResponseType::NxDomain;
         }
-        let incomplete = response_type == ResponseType::Positive
-            && response.answer_count() > 0
+        let incomplete = matches!(
+            response_type,
+            ResponseType::Positive | ResponseType::Referral
+        ) && response.answer_count() > 0
             && !answers_question(&response);
         // RFC 2308 §2.2: NODATA can include CNAMEs and an SOA in the authority section.
         if incomplete && has_soa {

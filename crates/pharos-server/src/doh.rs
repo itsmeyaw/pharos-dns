@@ -230,10 +230,12 @@ pub fn max_age(response: &[u8], now: i64) -> u32 {
     let Ok(message) = Message::parse(response) else {
         return MINIMAL_TTL;
     };
-    let cacheable = matches!(
-        typify_response(Some(&message), now),
-        ResponseType::Positive | ResponseType::NxDomain | ResponseType::NoData
-    );
+    let cacheable = match typify_response(Some(&message), now) {
+        ResponseType::Positive | ResponseType::NxDomain | ResponseType::NoData => true,
+        // RFC 8484 §5.1: a CNAME into a Referral still has Answer TTLs to honour.
+        ResponseType::Referral => message.answer_count() > 0,
+        _ => false,
+    };
     // RFC 8484 §5.1: freshness MUST NOT exceed the smallest Answer TTL, whatever the RCODE.
     let mut records = message
         .answers()

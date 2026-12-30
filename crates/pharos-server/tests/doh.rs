@@ -246,6 +246,16 @@ fn max_age_is_the_lowest_ttl_capped_at_one_hour() {
     assert_eq!(doh::max_age(&response_wire(&[0], &[]), 0), 0);
 }
 
+// RFC 8484 §5.1: freshness must not exceed the Answer TTL, also for a CNAME into a Referral.
+#[test]
+fn max_age_of_an_alias_into_a_referral_is_the_lowest_ttl() {
+    // `a. CNAME b.` with TTL 2, then `b. NS .` with TTL 60.
+    let wire = b"\0\0\x84\0\0\x01\0\x01\0\x01\0\0\x01a\0\0\x01\0\x01\
+        \x01a\0\0\x05\0\x01\0\0\0\x02\0\x03\x01b\0\
+        \x01b\0\0\x02\0\x01\0\0\0\x3c\0\x01\0";
+    assert_eq!(doh::max_age(wire, 0), 2);
+}
+
 #[test]
 fn max_age_falls_back_to_five_seconds() {
     // No records at all, a SERVFAIL, and an unparsable body.
