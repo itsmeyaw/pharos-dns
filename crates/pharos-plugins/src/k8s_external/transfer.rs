@@ -245,7 +245,8 @@ fn non_headless<'a>(
     seen: &mut HashMap<Seen<'a>, usize>,
 ) -> Result<(), Error> {
     seen.clear();
-    let mut bare_seen = false;
+    // Queries weigh an SRV by the address and port pairs that its owner name matches.
+    let addresses = published(&service.external_ips).count();
     for ip in published(&service.external_ips) {
         let alias = normalized_ip(ip).is_none();
         // RFC 5936 §2.2: suppress repeated address RRs in the AXFR stream.
@@ -258,9 +259,10 @@ fn non_headless<'a>(
                 continue;
             }
             // RFC 1034 §3.6.2: no SRV next to a CNAME.
-            if !alias && !bare_seen {
-                snapshot.srv(base, base, port.port, 100)?;
-                bare_seen = true;
+            // RFC 5936 §3: one SRV per port number at the Service name, as Queries answer.
+            if !alias && seen.insert(Seen::BarePort(port.port), 0).is_none() {
+                let weight = weight(addresses * service.ports.len());
+                snapshot.srv(base, base, port.port, weight)?;
             }
             if seen
                 .insert(
@@ -279,7 +281,8 @@ fn non_headless<'a>(
                 } else {
                     base
                 };
-                snapshot.srv(owner, target, port.port, 100)?;
+                // The API server keeps port names unique, so one port matches this owner.
+                snapshot.srv(owner, target, port.port, weight(addresses))?;
             }
         }
     }
@@ -445,9 +448,11 @@ enum Seen<'a> {
     Address(CaseInsensitive<'a>),
     EndpointAddress(Label<'a>, CaseInsensitive<'a>),
     Bare(Target<'a>, i32),
+    BarePort(i32),
     EndpointBare(Target<'a>, i32),
     Named(CaseInsensitive<'a>, CaseInsensitive<'a>, i32, Label<'a>),
     Count(CaseInsensitive<'a>, CaseInsensitive<'a>),
+    EndpointCount(Label<'a>),
 }
 
 fn headless<'a, I>(
@@ -463,8 +468,11 @@ where
 {
     seen.clear();
     let mut total = 0;
-    for (_, port) in entries() {
+    for (address, port) in entries() {
         total += 1;
+        *seen
+            .entry(Seen::EndpointCount(Label(address, pod_names)))
+            .or_default() += 1;
         *seen
             .entry(Seen::Count(
                 CaseInsensitive(&port.name),
@@ -564,7 +572,9 @@ where
             )
             .is_some();
         if !duplicate_endpoint_srv {
-            snapshot.srv(endpoint, target, port.port, 100)?;
+            // RFC 5936 §3: the weight a Query for this endpoint name gives.
+            let count = seen[&Seen::EndpointCount(Label(address, pod_names))];
+            snapshot.srv(endpoint, target, port.port, weight(count))?;
         }
         if !duplicate_named {
             let count =
@@ -599,10 +609,10 @@ fn scratch_capacity<'a>(
         let needed = if headless && service.external_ips.is_empty() && service.headless() {
             entries(index, service)
                 .count()
-                .checked_mul(4)
+                .checked_mul(7)
                 .ok_or(Error::ResponseBufferTooSmall)?
         } else if !service.external_ips.is_empty() {
-            service.ports.len()
+            service.external_ips.len() + 2 * service.ports.len()
         } else {
             0
         };

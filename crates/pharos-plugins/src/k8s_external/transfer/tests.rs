@@ -199,7 +199,8 @@ fn soa_only_ixfr_does_not_scan_services_for_scratch() {
                 false
             )
             .unwrap(),
-            2
+            // 2 addresses, and a bare and a named entry for each of 2 ports.
+            6
         );
     });
 }
@@ -287,7 +288,8 @@ fn external_service_preserves_coredns_ttls_and_duplicates() {
                         cname_count += 1;
                     }
                     Rdata::Srv { port, weight, .. } => {
-                        assert_eq!((rr.ttl, port, weight), (37, 80, 100));
+                        assert_eq!((rr.ttl, weight), (37, 50));
+                        assert!(port == 80 || port == 443);
                         bare_srv += 1;
                     }
                     _ => {}
@@ -299,7 +301,7 @@ fn external_service_preserves_coredns_ttls_and_duplicates() {
         }
     }
     // RFC 1034 §3.6.2: the hostname next to an address is not published.
-    assert_eq!((a_count, cname_count, bare_srv, named_srv), (1, 0, 1, 2));
+    assert_eq!((a_count, cname_count, bare_srv, named_srv), (1, 0, 2, 2));
 }
 
 #[test]
@@ -329,7 +331,7 @@ fn non_headless_many_ports_and_ips_preserve_name_seen_order() {
         port: 1000 + i,
     }));
     let mut snapshot = fixture_snapshot(&plugin, &zone);
-    let mut seen = HashMap::with_capacity(service.ports.len());
+    let mut seen = HashMap::with_capacity(service.external_ips.len() + 2 * service.ports.len());
     let capacity = seen.capacity();
     non_headless(
         &mut snapshot,
@@ -379,12 +381,13 @@ fn non_headless_many_ports_and_ips_preserve_name_seen_order() {
         }
         expected.push(format!("{base} A {ip}"));
         for (port_index, port) in service.ports.iter().enumerate() {
-            if ip_index == 0 && port_index == 1 {
-                expected.push(format!("{base} SRV 100 1000 {base}"));
+            if ip_index == 0 && port_index > 0 {
+                // Every port number is distinct, so each has a bare SRV: 100 / (2 * 201), at least 1.
+                expected.push(format!("{base} SRV 1 {} {base}", port.port));
             }
             if ip_index == 0 && port_index > 0 && port_index % 2 == 1 {
                 expected.push(format!(
-                    "_{}._tcp.{base} SRV 100 {} {base}",
+                    "_{}._tcp.{base} SRV 50 {} {base}",
                     port.name, port.port
                 ));
             }
@@ -665,7 +668,7 @@ fn headless_many_repeated_endpoints_and_ports_preserve_order() {
         })
         .collect();
     let mut snapshot = fixture_snapshot(&plugin, &zone);
-    let mut seen = HashMap::with_capacity(addresses.len() * ports.len() * 4);
+    let mut seen = HashMap::with_capacity(addresses.len() * ports.len() * 7);
     let capacity = seen.capacity();
     headless(
         &mut snapshot,
@@ -717,7 +720,8 @@ fn headless_many_repeated_endpoints_and_ports_preserve_order() {
                 expected.push(format!("{endpoint} A {ip}"));
             }
             if i < 24 && p != 1 {
-                expected.push(format!("{endpoint} SRV 100 {} {endpoint}", port.port));
+                // Each node has 2 addresses with 4 ports: 100 / 8.
+                expected.push(format!("{endpoint} SRV 12 {} {endpoint}", port.port));
             }
             if i < 24 && p != 1 {
                 let name = port.name.to_ascii_lowercase();
@@ -1225,6 +1229,184 @@ async fn transfer_reads_unfiltered_services_and_headless_endpoints() {
         }
     }
     assert!(web && head && srv && !cname);
+    lifecycle.run(Phase::Shutdown).await.unwrap();
+    task.abort();
+}
+
+// RFC 5936 §3: a transferred Zone holds what Queries answer from it.
+#[tokio::test]
+async fn axfr_agrees_with_queries_on_srv() {
+    use pharos_server::{Context, Lifecycle, Metadata, Phase, Transport};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                let n = socket.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..n]);
+                let (kind, items) = if request.contains("/services") {
+                    (
+                        "ServiceList",
+                        r#"[{"metadata":{"name":"web","namespace":"prod"},"spec":{"externalIPs":["192.0.2.1","192.0.2.2"],"ports":[{"name":"http","protocol":"TCP","port":80},{"name":"https","protocol":"TCP","port":443},{"name":"dns","protocol":"UDP","port":53},{"name":"dns-tcp","protocol":"TCP","port":53},{"protocol":"TCP","port":9}]}},{"metadata":{"name":"db","namespace":"prod"},"spec":{"clusterIP":"None","ports":[{"name":"http","protocol":"TCP","port":80},{"name":"https","protocol":"TCP","port":443}]}},{"metadata":{"name":"shadow","namespace":"dns"},"spec":{"externalIPs":["192.0.2.3"],"ports":[{"name":"http","protocol":"TCP","port":80}]}}]"#,
+                    )
+                } else if request.contains("/endpointslices") {
+                    (
+                        "EndpointSliceList",
+                        r#"[{"metadata":{"name":"db-1","namespace":"prod","labels":{"kubernetes.io/service-name":"db"}},"addressType":"IPv4","ports":[{"name":"http","protocol":"TCP","port":80},{"name":"https","protocol":"TCP","port":443},{"protocol":"TCP","port":9}],"endpoints":[{"addresses":["10.1.0.1"],"hostname":"a"},{"addresses":["10.1.0.2"],"hostname":"b"}]}]"#,
+                    )
+                } else {
+                    (
+                        "NamespaceList",
+                        r#"[{"metadata":{"name":"prod"}},{"metadata":{"name":"dns"}}]"#,
+                    )
+                };
+                let body = if request.contains("watch=true") {
+                    String::new()
+                } else {
+                    format!(
+                        r#"{{"apiVersion":"v1","kind":"{kind}","metadata":{{"resourceVersion":"1"}},"items":{items}}}"#
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let text = format!(
+        ".:53 {{\n kubernetes cluster.local {{\n  endpoint http://{server}\n  startup_timeout 3s\n }}\n}}"
+    );
+    let blocks = parse("Corefile", &text).unwrap();
+    let config = crate::kubernetes::setup::parse(
+        &mut Cursor::new("Corefile", &blocks[0].directives["kubernetes"]),
+        &["."],
+    )
+    .unwrap();
+    let kubernetes = crate::kubernetes::Kubernetes::new(config).unwrap();
+    let mut lifecycle = Lifecycle::default();
+    kubernetes.register_hooks(&mut lifecycle);
+    lifecycle.run(Phase::Startup).await.unwrap();
+    let blocks = parse(
+        "Corefile",
+        ".:53 {\n k8s_external example.com {\n  headless\n }\n}",
+    )
+    .unwrap();
+    let config = super::super::setup::parse(
+        &mut Cursor::new("Corefile", &blocks[0].directives["k8s_external"]),
+        &["."],
+    )
+    .unwrap();
+    let mut external = External::new(config).unwrap();
+    external.bind_kubernetes(&kubernetes);
+    let zone: Name = "example.com.".parse().unwrap();
+
+    let srv = |rr: pharos_proto::Record<'_>| match rr.data().unwrap() {
+        Rdata::Srv {
+            priority,
+            weight,
+            port,
+            target,
+        } => Some(format!("{} {priority} {weight} {port} {target}", rr.name)),
+        _ => None,
+    };
+    let mut stream = external
+        .transfer(request(&zone, Type::AXFR, 0, Protocol::Tcp))
+        .unwrap()
+        .unwrap();
+    let mut wire = Vec::new();
+    let mut transferred = Vec::new();
+    while stream.next(&mut wire).unwrap() {
+        for rr in Message::parse(&wire).unwrap().answers() {
+            transferred.extend(srv(rr));
+        }
+    }
+
+    // Each expected SRV is "priority weight port target"; unnamed port 9 has none.
+    for (name, expected) in [
+        (
+            "web.prod.example.com.",
+            &[
+                "0 10 443 web.prod.example.com.",
+                "0 10 53 web.prod.example.com.",
+                "0 10 80 web.prod.example.com.",
+            ][..],
+        ),
+        (
+            "_http._tcp.web.prod.example.com.",
+            &["0 50 80 web.prod.example.com."][..],
+        ),
+        (
+            "db.prod.example.com.",
+            &[
+                "0 16 443 a.db.prod.example.com.",
+                "0 16 443 b.db.prod.example.com.",
+                "0 16 80 a.db.prod.example.com.",
+                "0 16 80 b.db.prod.example.com.",
+            ][..],
+        ),
+        (
+            "_http._tcp.db.prod.example.com.",
+            &[
+                "0 50 80 a.db.prod.example.com.",
+                "0 50 80 b.db.prod.example.com.",
+            ][..],
+        ),
+        (
+            "a.db.prod.example.com.",
+            &[
+                "0 33 443 a.db.prod.example.com.",
+                "0 33 80 a.db.prod.example.com.",
+            ][..],
+        ),
+    ] {
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|data| format!("{name} {data}"))
+            .collect();
+        let owner: Name = name.parse().unwrap();
+        let mut query = Vec::with_capacity(512);
+        let mut b = pharos_proto::MessageBuilder::new(&mut query, 512, 1, 0).unwrap();
+        b.question(
+            NameRef::parse(owner.as_wire(), 0).unwrap(),
+            Type::SRV,
+            Class::IN,
+        )
+        .unwrap();
+        let _ = b.finish();
+        let mut response = Vec::with_capacity(4096);
+        let mut slots = [None; 8];
+        let mut cx = Context {
+            query: Message::parse(&query).unwrap(),
+            client: "127.0.0.1:1234".parse().unwrap(),
+            local: "127.0.0.1:53".parse().unwrap(),
+            transport: Transport::Dns,
+            protocol: Protocol::Udp,
+            domain: &zone,
+            metadata: Metadata::new(&mut slots),
+            response: &mut response,
+            max_response_size: 4096,
+        };
+        external.answer(&mut cx).await.unwrap();
+        let mut answered: Vec<_> = Message::parse(&response)
+            .unwrap()
+            .answers()
+            .filter_map(srv)
+            .collect();
+        answered.sort();
+        assert_eq!(answered, expected);
+        let mut transferred: Vec<_> = transferred
+            .iter()
+            .filter(|record| record.split(' ').next() == Some(name))
+            .collect();
+        transferred.sort();
+        assert_eq!(transferred, expected.iter().collect::<Vec<_>>(), "{name}");
+    }
     lifecycle.run(Phase::Shutdown).await.unwrap();
     task.abort();
 }
