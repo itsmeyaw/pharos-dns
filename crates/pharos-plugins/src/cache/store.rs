@@ -82,6 +82,7 @@ pub(super) struct Item {
 pub(super) struct Hit {
     pub key: u64,
     pub stale: bool,
+    pub failure: bool,
     pub refresh: Option<Instant>,
     pub generation: Instant,
 }
@@ -116,6 +117,29 @@ impl Store {
             .items
             .get(&key)
             .is_some_and(|item| item.stored == stored)
+    }
+
+    /// How long the resolution failure cached at `key` still suppresses upstream Queries.
+    pub(super) fn failure_remaining(&self, key: u64) -> Option<Duration> {
+        let shard = self.shards[key as usize & 255].lock().unwrap();
+        let item = shard.items.get(&key).filter(|item| item.failure)?;
+        Duration::from_secs(u64::from(item.ttl))
+            .checked_sub(item.stored.elapsed())
+            .filter(|remaining| !remaining.is_zero())
+    }
+
+    /// Whether any entry's refresh is still in flight.
+    #[cfg(test)]
+    pub(super) fn refreshing(&self) -> bool {
+        self.shards.iter().any(|shard| {
+            shard.lock().unwrap().items.values().any(|item| {
+                item.refreshing
+                    || item
+                        .last_known_good
+                        .as_ref()
+                        .is_some_and(|old| old.refreshing)
+            })
+        })
     }
 
     pub(super) fn next_failure_ttl(&self, key: u64, base: u32) -> u32 {
@@ -351,8 +375,10 @@ impl Store {
             item.last_hit = Some(now);
         }
         let threshold = (u64::from(item.ttl) * config.prefetch_percentage as u64).div_ceil(100);
+        // RFC 9520 §3.2: never prefetch a cached resolution failure before it expires.
         let wanted = stale
-            || (config.prefetch_amount > 0
+            || (!item.failure
+                && config.prefetch_amount > 0
                 && item.hits >= config.prefetch_amount
                 && u64::from(item.ttl) - elapsed <= threshold);
         let refresh =
@@ -365,6 +391,7 @@ impl Store {
         Some(Hit {
             key: item_key,
             stale,
+            failure: item.failure,
             refresh,
             generation,
         })

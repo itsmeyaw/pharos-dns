@@ -1,6 +1,9 @@
 use super::*;
 use pharos_proto::{Class, MessageBuilder};
 
+#[cfg(feature = "plugin-forward")]
+mod refresh;
+
 fn query(qtype: Type) -> Vec<u8> {
     let name = NameRef::parse(b"\x01x\0", 0).unwrap();
     let mut wire = Vec::with_capacity(64);

@@ -247,25 +247,14 @@ impl Plugin for Cache {
             false,
             can_grow,
         ) {
-            if cx.response[3] & 15 == 2 {
-                if let Some(positive) =
-                    self.success
-                        .serve(keys, &query, cx.response, &self.config, false, can_grow)
-                {
-                    if let Some(stored) = denial.refresh {
-                        self.denial.finish_refresh(
-                            denial.key,
-                            stored,
-                            std::time::Duration::ZERO,
-                            true,
-                        );
-                    }
-                    Some((false, positive))
-                } else {
-                    Some((true, denial))
-                }
-            } else {
-                Some((true, denial))
+            // RFC 8767 §4: a SERVFAIL or REFUSED leaves the positive answer in place.
+            let positive = denial.failure.then(|| {
+                self.success
+                    .serve(keys, &query, cx.response, &self.config, false, can_grow)
+            });
+            match positive.flatten() {
+                Some(positive) => Some((false, positive)),
+                None => Some((true, denial)),
             }
         } else {
             self.success
@@ -280,7 +269,10 @@ impl Plugin for Cache {
             // RFC 8767 §4: an expired cache entry triggers a source refresh attempt.
             if let Some(stored) = hit.refresh {
                 let store = if denial { &self.denial } else { &self.success };
-                if !query.can_set_ad_in_wire() {
+                // RFC 9520 §3.2: send no outgoing Query while a matching failure is cached.
+                if let Some(remaining) = self.denial.failure_remaining(keys.exact) {
+                    store.finish_refresh(hit.key, stored, remaining, false);
+                } else if !query.can_set_ad_in_wire() {
                     store.finish_refresh(hit.key, stored, self.config.stale_recheck, false);
                 } else if let Some(chain) = self.chain.get().and_then(Weak::upgrade) {
                     if (!hit.stale || !self.config.verify)
