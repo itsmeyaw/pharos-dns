@@ -2142,3 +2142,53 @@ async fn older_serial_does_not_renew_expire() {
     assert!(!zone.expired.load(Ordering::Relaxed));
     task.abort();
 }
+
+// RFC 1035 §3.3.13: EXPIRE is an upper limit, even before the first refresh is due.
+#[tokio::test(start_paused = true)]
+async fn expire_shorter_than_refresh_applies_on_time() {
+    let _clock = hold_clock();
+    let soa = [1, 600, 40, 100, 60];
+    let (listener, _, zone, task) = running_secondary(soa).await;
+    advance(99).await;
+    assert_no_connection(&listener).await;
+    assert!(!zone.expired.load(Ordering::Relaxed));
+    advance(1).await;
+    assert_no_connection(&listener).await;
+    assert!(zone.expired.load(Ordering::Relaxed));
+    advance(500).await;
+    answer_soa(&listener, soa).await;
+    assert_no_connection(&listener).await;
+    assert!(!zone.expired.load(Ordering::Relaxed));
+    task.abort();
+}
+
+// RFC 1035 §3.3.13: work in flight does not move the limit; its late success revives the Zone.
+#[tokio::test(start_paused = true)]
+async fn expire_applies_during_a_slow_check_and_transfer() {
+    let _clock = hold_clock();
+    let soa = [1, 100, 40, 102, 60];
+    let newer = [2, 100, 40, 102, 60];
+    let (listener, _, zone, task) = running_secondary(soa).await;
+    let expired = || zone.expired.load(Ordering::Relaxed);
+    advance(100).await;
+    let mut socket = connection(&listener).await;
+    advance(2).await;
+    assert_no_connection(&listener).await;
+    assert!(expired(), "served past EXPIRE during the SOA check");
+    respond(&mut socket, NOERROR, &[Type::SOA], soa).await;
+    closed(socket).await;
+    assert_no_connection(&listener).await;
+    assert!(!expired());
+    advance(100).await;
+    let mut socket = connection(&listener).await;
+    respond(&mut socket, NOERROR, &[Type::SOA], newer).await;
+    advance(2).await;
+    assert_no_connection(&listener).await;
+    assert!(expired(), "served past EXPIRE during the AXFR");
+    respond(&mut socket, NOERROR, ZONE, newer).await;
+    while zone.current.load().as_ref().unwrap().serial() != Some(2) {
+        tokio::task::yield_now().await;
+    }
+    assert!(!expired());
+    task.abort();
+}

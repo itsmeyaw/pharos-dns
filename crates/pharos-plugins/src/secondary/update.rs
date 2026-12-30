@@ -501,6 +501,7 @@ pub(super) fn confirm(zone: &SecondaryZone, next: Option<Arc<crate::zone::Zone>>
     let expire = timers(zone).2;
     *expire_at = tokio::time::Instant::now() + expire;
     zone.expired.store(false, Ordering::Relaxed);
+    zone.confirmed.notify_one();
 }
 
 // RFC 1034 §4.3.5: a migrated copy keeps its deadline and expiry.
@@ -512,12 +513,28 @@ pub(super) fn preserve(old: &SecondaryZone, new: &SecondaryZone) {
     *new.expire_at.lock().unwrap() = *expire_at;
 }
 
-pub(super) fn expire_if_due(zone: &SecondaryZone) {
+/// Expire a copy that is due; otherwise return its deadline.
+pub(super) fn expire_if_due(zone: &SecondaryZone) -> Option<tokio::time::Instant> {
     let expire_at = zone.expire_at.lock().unwrap();
-    if tokio::time::Instant::now() < *expire_at || zone.current.load().is_none() {
-        return;
+    zone.current.load().as_ref()?;
+    if tokio::time::Instant::now() < *expire_at {
+        return Some(*expire_at);
     }
     zone.expired.store(true, Ordering::Relaxed);
+    None
+}
+
+// RFC 1035 §3.3.13: EXPIRE is an upper limit, so its timer runs beside the refresh loop and its work in flight.
+async fn expire(zone: &SecondaryZone) {
+    loop {
+        match expire_if_due(zone) {
+            Some(deadline) => tokio::select! {
+                () = tokio::time::sleep_until(deadline) => {}
+                () = zone.confirmed.notified() => {}
+            },
+            None => zone.confirmed.notified().await,
+        }
+    }
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -528,10 +545,14 @@ impl Drop for AbortOnDrop {
     }
 }
 
-// RFC 5936 §1.2: maintain zone coherence through periodic AXFR and NOTIFY-triggered transfers.
 pub(super) async fn run(shared: Arc<Shared>, zone: Arc<SecondaryZone>) {
-    let notify_shared = Arc::clone(&shared);
-    let notify_zone = Arc::clone(&zone);
+    tokio::join!(expire(&zone), refresh(&shared, &zone));
+}
+
+// RFC 5936 §1.2: maintain zone coherence through periodic AXFR and NOTIFY-triggered transfers.
+async fn refresh(shared: &Arc<Shared>, zone: &Arc<SecondaryZone>) {
+    let notify_shared = Arc::clone(shared);
+    let notify_zone = Arc::clone(zone);
     let _notify_task = AbortOnDrop(tokio::spawn(async move {
         loop {
             notify_zone.notify.notified().await;
@@ -581,11 +602,9 @@ pub(super) async fn run(shared: Arc<Shared>, zone: Arc<SecondaryZone>) {
     }));
     let mut delay = Duration::from_millis(250);
     // RFC 9432 §5.1: Retry transfers so catalog processing resumes after success.
-    while let Err(error) = transfer(&shared, &zone).await {
-        // RFC 1034 §4.3.5: a copy kept over a Restart or a catalog migration still expires.
-        expire_if_due(&zone);
+    while let Err(error) = transfer(shared, zone).await {
         let kept = zone.current.load().is_some();
-        let wait = if kept { timers(&zone).1 } else { delay };
+        let wait = if kept { timers(zone).1 } else { delay };
         // RFC 9432 §5.1: Log transfer failures with errors to identify broken catalogs.
         pharos_server::logging::log(
             "WARN",
@@ -604,13 +623,11 @@ pub(super) async fn run(shared: Arc<Shared>, zone: Arc<SecondaryZone>) {
         delay = (delay * 2).min(Duration::from_secs(10));
     }
     'restart: loop {
-        let (refresh, retry, _) = timers(&zone);
+        let (refresh, retry, _) = timers(zone);
         // RFC 1034 §4.3.5: wait REFRESH before checking for a new serial.
         let mut next = tokio::time::Instant::now() + refresh;
         let mut retry_active = false;
         loop {
-            // RFC 1034 §4.3.5: EXPIRE runs from the last check or transfer that confirmed the copy.
-            let expire_at = *zone.expire_at.lock().unwrap();
             let jitter = tokio::select! {
                 _ = tokio::time::sleep_until(next) => if retry_active { 2000 } else { 5000 },
                 _ = zone.retry.notified() => {
@@ -621,18 +638,14 @@ pub(super) async fn run(shared: Arc<Shared>, zone: Arc<SecondaryZone>) {
                     }
                     continue;
                 }
-                _ = tokio::time::sleep_until(expire_at), if retry_active && !zone.expired.load(Ordering::Relaxed) => {
-                    expire_if_due(&zone);
-                    continue;
-                }
             };
             if jitter > 0 {
                 tokio::time::sleep(Duration::from_millis(u64::from(random_delay(jitter)))).await;
             }
-            match should_transfer(&zone).await {
+            match should_transfer(zone).await {
                 Ok(Some((primary, socket))) => {
                     // RFC 9103 §6.3.1: Reuse the checked socket when the Zone lock is available.
-                    match transfer_on_connection(&shared, &zone, primary, socket, None).await {
+                    match transfer_on_connection(shared, zone, primary, socket, None).await {
                         Ok(()) => continue 'restart,
                         Err(error) => pharos_server::logging::log(
                             "WARN",
