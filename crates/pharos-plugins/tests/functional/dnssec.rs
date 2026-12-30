@@ -1242,6 +1242,16 @@ async fn referral_below_a_zone_cut_proves_the_cut() {
     verify_signatures(&reply.authorities().collect::<Vec<_>>());
 }
 
+// RFC 9077 §3.2: the NSEC TTL is the lesser of SOA TTL (3600) and SOA.MINIMUM (120).
+#[cfg(feature = "plugin-file")]
+#[tokio::test]
+async fn referral_nsec_uses_the_negative_ttl_of_the_zone_soa() {
+    let wire = signed_zone_query(&name("sub.miek.nl."), Type::A).await;
+    let reply = Message::parse(&wire).unwrap();
+    assert_eq!(nsec_records(&reply)[0].4, 120);
+    verify_signatures(&reply.authorities().collect::<Vec<_>>());
+}
+
 // RFC 4035 §3.1.1: every signed Answer RRset carries its RRSIG, also before an NXDOMAIN.
 // RFC 6604 §3 and RFC 9824 §3.1: the last query cycle denies the target with NOERROR.
 #[cfg(feature = "plugin-file")]
@@ -1374,4 +1384,151 @@ async fn referral_signs_the_nsec_it_already_carries() {
         [Type::NS, Type::NSEC, Type::RRSIG]
     );
     verify_signatures(&reply.authorities().collect::<Vec<_>>());
+}
+
+/// Counts the SOA Queries reaching the chain, which only the Self Lookup of a Referral sends here.
+#[cfg(feature = "plugin-file")]
+struct CountSoa(Chain, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(feature = "plugin-file")]
+impl pharos_server::Chain for CountSoa {
+    async fn serve(&self, cx: &mut Context<'_, '_>) -> Outcome {
+        if cx.query.questions().next().unwrap().qtype == Type::SOA {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.0.serve(cx).await
+    }
+
+    fn is_empty(&self) -> bool {
+        false
+    }
+}
+
+// RFC 9077 §3.2: only an uncached signed Referral needs the Zone's SOA.
+#[cfg(feature = "plugin-file")]
+#[tokio::test]
+async fn only_an_uncached_do_referral_looks_up_the_zone_soa() {
+    use pharos_server::{Action, Handler, ListenerKey, Router, Server};
+    use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering};
+
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dnssec");
+    let text = format!(
+        "miek.nl {{\n dnssec {{\n key file {fixtures}/Kmiek.nl.+013+59725\n }}\n file {fixtures}/denial.zone\n}}"
+    );
+    let chain = configure::<Chain>(&parse("Corefile", &text).unwrap(), directives())
+        .unwrap()
+        .remove(0)
+        .config;
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let key = ListenerKey {
+        transport: Transport::Dns,
+        address: "127.0.0.1:53".parse().unwrap(),
+    };
+    let mut router = Router::default();
+    router.add(
+        key,
+        name("miek.nl."),
+        Some(CountSoa(chain, Arc::clone(&lookups))),
+        vec![],
+    );
+    let server = Arc::new(Server::new(router, key));
+    let mut unsigned = Vec::with_capacity(512);
+    let mut builder = MessageBuilder::new(&mut unsigned, 512, 1, 0x100).unwrap();
+    let below = name("sub.miek.nl.");
+    builder
+        .question(
+            NameRef::parse(below.as_wire(), 0).unwrap(),
+            Type::A,
+            Class::IN,
+        )
+        .unwrap();
+    let _ = builder.finish();
+    let signed = do_query(&name("sub.miek.nl."), Type::A, Class::IN);
+    let other = do_query(&name("www.sub.miek.nl."), Type::A, Class::IN);
+    for (query, expected) in [(&unsigned, 0), (&signed, 1), (&signed, 1), (&other, 2)] {
+        let mut response = Vec::with_capacity(65535);
+        assert_eq!(
+            Handler::handle_shared(
+                &server,
+                query,
+                "127.0.0.1:1234".parse().unwrap(),
+                Protocol::Udp,
+                &mut response,
+            )
+            .await,
+            Action::Respond
+        );
+        assert_eq!(lookups.load(Ordering::SeqCst), expected);
+    }
+}
+
+/// Serves a Referral through `dnssec`; the Zone's SOA Query fails.
+struct NoZoneSoa(Chain, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl pharos_server::Chain for NoZoneSoa {
+    async fn serve(&self, cx: &mut Context<'_, '_>) -> Outcome {
+        if cx.query.questions().next().unwrap().qtype == Type::SOA {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Outcome::Unanswered(pharos_proto::Rcode::SERVFAIL);
+        }
+        self.0
+            .dnssec
+            .as_ref()
+            .unwrap()
+            .serve(cx, Referral(false))
+            .await
+    }
+
+    fn is_empty(&self) -> bool {
+        false
+    }
+}
+
+// RFC 9077 §3.2: with no SOA the NSEC TTL is 0, and the guess is not cached.
+#[tokio::test]
+async fn referral_without_a_zone_soa_gets_ttl_zero_and_is_not_cached() {
+    use pharos_server::{Action, Handler, ListenerKey, Router, Server};
+    use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering};
+
+    let base = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/dnssec/Kmiek.nl.+013+59725"
+    );
+    let text = format!("miek.nl {{\n dnssec {{\n key file {base}\n }}\n}}");
+    let chain = configure::<Chain>(&parse("Corefile", &text).unwrap(), directives())
+        .unwrap()
+        .remove(0)
+        .config;
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let key = ListenerKey {
+        transport: Transport::Dns,
+        address: "127.0.0.1:53".parse().unwrap(),
+    };
+    let mut router = Router::default();
+    router.add(
+        key,
+        name("miek.nl."),
+        Some(NoZoneSoa(chain, Arc::clone(&lookups))),
+        vec![],
+    );
+    let server = Arc::new(Server::new(router, key));
+    let query = do_query(&name("sub.miek.nl."), Type::A, Class::IN);
+    for expected in [1, 2] {
+        let mut wire = Vec::with_capacity(65535);
+        assert_eq!(
+            Handler::handle_shared(
+                &server,
+                &query,
+                "127.0.0.1:1234".parse().unwrap(),
+                Protocol::Udp,
+                &mut wire,
+            )
+            .await,
+            Action::Respond
+        );
+        let reply = Message::parse(&wire).unwrap();
+        assert_eq!(nsec_records(&reply)[0].4, 0);
+        verify_signatures(&reply.authorities().collect::<Vec<_>>());
+        assert_eq!(lookups.load(Ordering::SeqCst), expected);
+    }
 }

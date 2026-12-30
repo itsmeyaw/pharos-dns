@@ -201,6 +201,27 @@ fn chain_end<'a>(message: &Message<'a>, mut name: NameRef<'a>) -> NameRef<'a> {
     name
 }
 
+// RFC 9077 §3.2: the NSEC TTL is the lesser of the SOA TTL and SOA.MINIMUM.
+fn negative_ttl(soa: &Record<'_>) -> Option<u32> {
+    match soa.data() {
+        Ok(Rdata::Soa { minimum, .. }) => Some(soa.ttl.min(minimum)),
+        _ => None,
+    }
+}
+
+// RFC 9077 §3.2: a Referral carries no SOA, so ask the Plugin Chain for the Zone's.
+// shortcut: one uncached SOA lookup per new signed Referral QNAME; cache the TTL with the Zone's
+// signatures if profiles show it under Referral load.
+async fn zone_negative_ttl(cx: &Context<'_, '_>, zone: &Name) -> Option<u32> {
+    let wire = cx.self_lookup(zone, Type::SOA).await.ok()?;
+    let reply = Message::parse(&wire).ok()?;
+    let apex = NameRef::parse(zone.as_wire(), 0).ok()?;
+    let soa = reply
+        .answers()
+        .find(|rr| rr.rtype == Type::SOA && rr.name == apex)?;
+    negative_ttl(&soa)
+}
+
 impl Dnssec {
     // The longest signed Zone strictly above a delegation.
     fn parent_zone(&self, cut: NameRef<'_>) -> Option<&Name> {
@@ -214,7 +235,7 @@ impl Dnssec {
     }
 
     // RFC 4033 §3.1: Sign RRsets in configured zones for origin authentication and integrity.
-    pub(super) fn sign_response(&self, cx: &mut Context<'_, '_>) -> Result<(), Error> {
+    pub(super) async fn sign_response(&self, cx: &mut Context<'_, '_>) -> Result<(), Error> {
         let max_size =
             Self::ensure_response_capacity(cx.response, cx.protocol, cx.max_response_size)?;
         let now = SystemTime::now()
@@ -286,6 +307,7 @@ impl Dnssec {
                     .any(|rr| rr.rtype == Type::NSEC && rr.name == *name)
         });
         let mut lie_wire = Vec::new();
+        let mut cacheable = true;
         if let Some((name, zone)) = proof {
             // shortcut: CoreDNS-style spans are not checked against zone inventory; validate when authoritative names are available.
             let lie = black_lie(
@@ -301,14 +323,13 @@ impl Dnssec {
                 },
             )
             .map_err(|_| Error::InvalidQuery)?;
-            // RFC 9077 §3.2: Synthetic NSEC TTL is min(SOA TTL, SOA.MINIMUM).
-            let ttl = if let Some(soa) = soa {
-                match soa.data().map_err(|_| Error::InvalidQuery)? {
-                    Rdata::Soa { minimum, .. } => soa.ttl.min(minimum),
-                    _ => return Err(Error::InvalidQuery),
-                }
-            } else {
-                message.authorities().next().ok_or(Error::InvalidQuery)?.ttl
+            let ttl = match soa {
+                Some(soa) => negative_ttl(&soa).ok_or(Error::InvalidQuery)?,
+                // RFC 9077 §3.2: with no SOA to read, TTL 0 never outlives the negative TTL.
+                None => zone_negative_ttl(cx, zone).await.unwrap_or_else(|| {
+                    cacheable = false;
+                    0
+                }),
             };
             let mut lie_builder =
                 MessageBuilder::new(&mut lie_wire, 65535, 0, 0).map_err(Error::Build)?;
@@ -625,7 +646,7 @@ impl Dnssec {
             metrics.miss(attempted_sets);
         }
         // CoreDNS plugin/dnssec: cache only RRsets that produced signatures.
-        if signed_sets > 0 {
+        if signed_sets > 0 && cacheable {
             let mut cache = self.cache.lock().map_err(|_| Error::PluginPanic)?;
             cache.insert(
                 &original[2..],

@@ -1,7 +1,7 @@
 use super::{CacheEntry, SigCache};
 
-#[test]
-fn poisoned_signature_cache_reports_plugin_panic() {
+#[tokio::test]
+async fn poisoned_signature_cache_reports_plugin_panic() {
     use pharos_corefile::{configure, parse};
     use pharos_proto::{Class, Message, MessageBuilder, Name, NameRef, Type};
     use pharos_server::{Context, Error, Metadata, Protocol, Transport};
@@ -35,11 +35,11 @@ fn poisoned_signature_cache_reports_plugin_panic() {
         response: &mut response,
         max_response_size: 512,
     };
-    assert_eq!(dnssec.sign_response(&mut cx), Err(Error::PluginPanic));
+    assert_eq!(dnssec.sign_response(&mut cx).await, Err(Error::PluginPanic));
 }
 
-#[test]
-fn signature_cache_separates_original_ttls() {
+#[tokio::test]
+async fn signature_cache_separates_original_ttls() {
     use pharos_corefile::{configure, parse};
     use pharos_proto::{Class, Message, MessageBuilder, Name, NameRef, Rdata, Section, Type};
     use pharos_server::{Context, Metadata, Protocol, Transport};
@@ -86,7 +86,7 @@ fn signature_cache_separates_original_ttls() {
             )
             .unwrap();
         let _ = builder.finish();
-        dnssec.sign_response(&mut cx).unwrap();
+        dnssec.sign_response(&mut cx).await.unwrap();
         let message = Message::parse(cx.response).unwrap();
         let sig = message
             .answers()
@@ -105,8 +105,8 @@ fn signature_cache_separates_original_ttls() {
     }
 }
 
-#[test]
-fn empty_response_does_not_evict_a_signed_response() {
+#[tokio::test]
+async fn empty_response_does_not_evict_a_signed_response() {
     use pharos_corefile::{configure, parse};
     use pharos_proto::{Class, Message, MessageBuilder, Name, NameRef, Section, Type};
     use pharos_server::{Context, Metadata, Protocol, Transport};
@@ -155,7 +155,7 @@ fn empty_response_does_not_evict_a_signed_response() {
                 .unwrap();
         }
         let _ = builder.finish();
-        dnssec.sign_response(&mut cx).unwrap();
+        dnssec.sign_response(&mut cx).await.unwrap();
     }
     let cache = dnssec.cache.lock().unwrap();
     assert_eq!(cache.map.len(), 1);

@@ -64,7 +64,7 @@ impl Plugin for Dnssec {
         // RFC 4035 §3.1: DO responses from signed zones include required DNSSEC records.
         // RFC 9824 §5: Queries without DO get no compact denial, so NXDOMAIN is preserved.
         if do_bit && outcome == Outcome::Response {
-            return match self.sign_response(cx) {
+            return match self.sign_response(cx).await {
                 Ok(()) => Outcome::Response,
                 Err(error) => Outcome::Error(error),
             };
