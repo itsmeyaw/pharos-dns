@@ -233,6 +233,10 @@ impl ResponseOpt<'_, '_> {
                 let len = usize::from(u16::from_be_bytes([rest[2], rest[3]])) + 4;
                 let (option, tail) = rest.split_at(len);
                 rest = tail;
+                // RFC 7828 §3.3.2: a keepalive TIMEOUT describes one session; never relay another's.
+                if code == 11 {
+                    continue;
+                }
                 // RFC 7871 §12.1: A server includes ECS in every response to an ECS query.
                 if code == 8 {
                     // RFC 7871 §7.2.2: echo ECS only when the Query supplied a valid option.

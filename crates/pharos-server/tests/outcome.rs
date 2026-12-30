@@ -706,3 +706,67 @@ fn truncated_signed_response_keeps_the_opt() {
     assert!(message.opt().is_some());
     key.verify(&response, NOW, Some(mac), 0).unwrap();
 }
+
+/// A Query for `a. IN A` with an OPT carrying `options`, advertising `size`.
+fn edns_query_with(size: u16, options: &[u8]) -> Vec<u8> {
+    let mut wire = query(true);
+    wire[22..24].copy_from_slice(&size.to_be_bytes());
+    wire[28..30].copy_from_slice(&(options.len() as u16).to_be_bytes());
+    wire.extend_from_slice(options);
+    wire
+}
+
+/// Append an OPT with `options` to `response`.
+fn push_opt(response: &mut Vec<u8>, options: &[u8]) {
+    response[11] += 1;
+    response.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0]);
+    response.extend_from_slice(&(options.len() as u16).to_be_bytes());
+    response.extend_from_slice(options);
+}
+
+/// `count` 150-octet TXT Answers followed by an OPT with `options`.
+fn response_with_options(count: usize, options: &[u8]) -> Vec<u8> {
+    let mut wire = response(count);
+    push_opt(&mut wire, options);
+    wire
+}
+
+fn finished(query: &[u8], protocol: Protocol, mut response: Vec<u8>) -> Vec<u8> {
+    let action = finish_outcome(
+        Message::parse(query).unwrap(),
+        protocol,
+        Outcome::Response,
+        &mut response,
+        |e| panic!("{e}"),
+    );
+    assert_eq!(action, Action::Respond);
+    response
+}
+
+fn options_of(response: &[u8]) -> &[u8] {
+    Message::parse(response)
+        .unwrap()
+        .opt()
+        .unwrap()
+        .options()
+        .as_bytes()
+}
+
+// RFC 7828 §3.3.2: the Upstream's keepalive timeout describes another session and is not relayed.
+#[test]
+fn upstream_tcp_keepalive_is_not_relayed() {
+    let other = [0, 3, 0, 1, b'x'];
+    let keepalive = [0, 11, 0, 2, 0, 100];
+    let upstream = [&keepalive[..], &other].concat();
+    for (query_options, protocol) in [
+        (&[][..], Protocol::Udp),
+        (&[0, 11, 0, 0][..], Protocol::Tcp),
+    ] {
+        let response = finished(
+            &edns_query_with(1232, query_options),
+            protocol,
+            response_with_options(1, &upstream),
+        );
+        assert_eq!(options_of(&response), &other);
+    }
+}
