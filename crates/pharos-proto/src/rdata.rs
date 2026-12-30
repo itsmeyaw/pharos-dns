@@ -1007,10 +1007,10 @@ impl<'a> Rdata<'a> {
                     if !rest.is_empty() {
                         return Err(RdataError);
                     }
+                    // RFC 5155 §4.1.2: keep the received Flags; whoever uses NSEC3PARAM ignores nonzero.
                     Ok(Self::Nsec3param {
                         hash_algorithm,
-                        // RFC 5155 §4.1.2: Ignore non-zero flags on received NSEC3PARAM RRs.
-                        flags: 0,
+                        flags,
                         iterations,
                         salt,
                     })
@@ -1379,13 +1379,13 @@ impl<'a> Rdata<'a> {
             }
             Self::Nsec3param {
                 hash_algorithm,
-                flags: _,
+                flags,
                 iterations,
                 salt,
             } => {
                 // RFC 5155 §4.2: NSEC3PARAM carries algorithm, flags, iterations, and salt.
-                // RFC 5155 §4.1.2: Ignore received flags and emit the required zero value.
-                writer.write_bytes(&[*hash_algorithm, 0])?;
+                // RFC 3597 §3: relay received Flags unchanged.
+                writer.write_bytes(&[*hash_algorithm, *flags])?;
                 writer.write_bytes(&iterations.to_be_bytes())?;
                 // RFC 5155 §4.1.4: Salt Length counts the following salt octets.
                 write_character_string(writer, salt)
