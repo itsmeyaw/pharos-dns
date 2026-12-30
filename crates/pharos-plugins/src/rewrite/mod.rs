@@ -1849,6 +1849,7 @@ fn build_cname_response(
     let mut bare = BARE_OPT;
     let opt = reserve_opt(&mut builder, &response, cx.query, rcode, &mut bare)?;
     // RFC 1035 §3.3.1: CNAME RDATA contains the canonical domain name for its alias owner.
+    let mut retargeted = false;
     for rr in response.answers() {
         let data = rr.data().map_err(|_| ServerError::InvalidQuery)?;
         if let Rdata::Cname(value) = data {
@@ -1869,6 +1870,7 @@ fn build_cname_response(
                 })
                 .map_err(ServerError::Build)?;
             if replace {
+                retargeted = true;
                 break;
             }
         }
@@ -1881,9 +1883,12 @@ fn build_cname_response(
             })
             .map_err(ServerError::Build)?;
     }
+    // RFC 1034 §4.3.2; RFC 4035 §3.1.3: once Answer ends at the new target, Authority and
+    // Additional (SOA, NS, proofs, glue) are the target's. OPT stays the client's (RFC 6891 §6.1.1).
+    let rest = if retargeted { lookup } else { response };
     for (section, records) in [
-        (Section::Authority, response.authorities()),
-        (Section::Additional, response.additionals()),
+        (Section::Authority, rest.authorities()),
+        (Section::Additional, rest.additionals()),
     ] {
         for rr in records.filter(|rr| copied_in_place(rr.rtype, opt)) {
             let data = rr.data().map_err(|_| ServerError::InvalidQuery)?;

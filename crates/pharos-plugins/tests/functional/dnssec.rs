@@ -1695,6 +1695,92 @@ fn plain_query(name: &Name, qtype: Type) -> Vec<u8> {
     wire
 }
 
+/// Owner, TYPE and RDATA of Authority and Additional, without the signatures and OPT.
+fn proof_records(reply: &Message<'_>) -> Vec<(Name, Type, Vec<u8>)> {
+    reply
+        .authorities()
+        .chain(reply.additionals())
+        .filter(|rr| !matches!(rr.rtype, Type::OPT | Type::RRSIG))
+        .map(|rr| {
+            let mut rdata = Vec::new();
+            if let pharos_proto::Rdata::Nsec { next, bitmap } = rr.data().unwrap() {
+                rdata.extend_from_slice(next.to_name().as_wire());
+                rdata.extend_from_slice(bitmap);
+            }
+            (rr.name.to_name(), rr.rtype, rdata)
+        })
+        .collect()
+}
+
+// RFC 1034 §4.3.2; RFC 6604 §3: after a `rewrite` CNAME, the RCODE, Authority and Additional
+// are those of the new target, so DO and non-DO clients get what a query for the target gets.
+#[cfg(all(feature = "plugin-file", feature = "plugin-rewrite"))]
+#[tokio::test]
+async fn rewritten_cname_carries_the_proof_of_the_new_target() {
+    use pharos_proto::Rcode;
+    // (new target, QTYPE, RCODE without DO)
+    for (target, qtype, rcode) in [
+        ("absent.miek.nl.", Type::A, Rcode::NXDOMAIN),
+        ("ns.miek.nl.", Type::AAAA, Rcode::NOERROR),
+        ("ns.miek.nl.", Type::A, Rcode::NOERROR),
+        ("sub.miek.nl.", Type::A, Rcode::NOERROR),
+    ] {
+        let server = zone_server(&format!("rewrite cname www.miek.nl. {target}"));
+        for dnssec_ok in [false, true] {
+            let ask_for = async |qname: &str| {
+                let qname = name(qname);
+                let query = if dnssec_ok {
+                    do_query(&qname, qtype, Class::IN)
+                } else {
+                    plain_query(&qname, qtype)
+                };
+                ask(&server, &query).await
+            };
+            let wire = ask_for("alias.miek.nl.").await;
+            let reply = Message::parse(&wire).unwrap();
+            let direct = ask_for(target).await;
+            let direct = Message::parse(&direct).unwrap();
+            let case = format!("{target} {qtype:?} DO={dnssec_ok}");
+            // RFC 9824 §5.1: without the CO flag, a compact denial keeps NOERROR.
+            let expected = if dnssec_ok { Rcode::NOERROR } else { rcode };
+            assert_eq!(reply.rcode(), expected, "{case}");
+            assert_eq!(direct.rcode(), expected, "{case}");
+            assert_eq!(proof_records(&reply), proof_records(&direct), "{case}");
+            assert_eq!(reply.opt().is_some(), dnssec_ok, "{case}");
+            if dnssec_ok {
+                verify_signatures(&reply.authorities().collect::<Vec<_>>());
+            }
+            let proofs = nsec_records(&reply);
+            if dnssec_ok && rcode == Rcode::NXDOMAIN {
+                assert_eq!(proofs[0].0, name(target), "{case}");
+                assert_eq!(proofs[0].2[..], NXNAME_BITMAP, "{case}");
+            } else if dnssec_ok && qtype == Type::AAAA {
+                assert_eq!(proofs[0].0, name(target), "{case}");
+                assert!(proofs[0].2.len() < NXNAME_BITMAP.len(), "{case}");
+            }
+        }
+    }
+}
+
+// RFC 4035 §3.1.1: a proof that does not fit sets TC.
+#[cfg(all(feature = "plugin-file", feature = "plugin-rewrite"))]
+#[tokio::test]
+async fn rewritten_cname_sets_tc_when_the_proof_does_not_fit() {
+    let label = "a".repeat(63);
+    let server = zone_server(&format!(
+        "rewrite cname www.miek.nl. {label}.{label}.{label}.miek.nl."
+    ));
+    let mut query = do_query(&name("alias.miek.nl."), Type::A, Class::IN);
+    // The OPT CLASS is the UDP payload size.
+    let class = query.len() - 8;
+    query[class..class + 2].copy_from_slice(&512u16.to_be_bytes());
+    let wire = ask(&server, &query).await;
+    let reply = Message::parse(&wire).unwrap();
+    assert!(wire.len() <= 512, "{}", wire.len());
+    assert!(reply.tc());
+    assert!(reply.opt().is_some());
+}
+
 // RFC 9824 §5.1: DNS64 follows a CNAME to a missing name; without CO, DO keeps NOERROR.
 #[cfg(all(feature = "plugin-file", feature = "plugin-dns64"))]
 #[tokio::test]
