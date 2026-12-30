@@ -1,4 +1,7 @@
-use pharos_proto::{Name, Type, zone::parse_rdata};
+use pharos_proto::{
+    Name, Type,
+    zone::{ZoneError, ZoneParser, ZoneRecord, parse_rdata},
+};
 
 fn parse(rtype: Type, fields: &[&str]) -> Result<Vec<u8>, pharos_proto::zone::RdataParseError> {
     parse_rdata(rtype, fields, &"example.".parse::<Name>().unwrap())
@@ -285,4 +288,34 @@ fn dnskey_accepts_registered_algorithm_mnemonic() {
         parse(Type::DNSKEY, &["257", "03", "RSASHA256", "AQID"]).unwrap(),
         [1, 1, 3, 8, 1, 2, 3]
     );
+}
+
+fn zone(text: &str) -> Result<Vec<ZoneRecord>, ZoneError> {
+    ZoneParser::new(text.as_bytes(), "example.".parse().unwrap(), "strict").collect()
+}
+
+// RFC 1035 §5.1: `\X` needs a non-digit X; a digit starts a three-digit `\DDD`.
+#[test]
+fn short_decimal_escapes_are_rejected_in_names_and_generic_data() {
+    for text in [
+        r"a\1 60 IN A 192.0.2.1",
+        r"a\12b 60 IN A 192.0.2.1",
+        "$ORIGIN a\\1.\nb 60 IN A 192.0.2.1",
+        "$GENERATE 1-1 a\\1 60 A 192.0.2.1",
+        r"a 60 IN TYPE65280 \# 1 0\1",
+    ] {
+        assert!(zone(text).is_err(), "{text}");
+    }
+    let path = std::env::temp_dir().join(format!("pharos-escape-{}.zone", std::process::id()));
+    std::fs::write(&path, "b 60 IN A 192.0.2.1\n").unwrap();
+    let mut parser = ZoneParser::new(
+        std::io::Cursor::new(format!("$INCLUDE {} a\\1.\n", path.display())),
+        "example.".parse().unwrap(),
+        "include",
+    );
+    parser.set_include_allowed(true);
+    let included = parser.collect::<Result<Vec<_>, _>>();
+    std::fs::remove_file(&path).unwrap();
+    assert!(included.is_err(), "{included:?}");
+    assert!(zone(r"a\001\.b 60 IN A 192.0.2.1").is_ok());
 }

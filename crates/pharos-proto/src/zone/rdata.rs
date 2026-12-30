@@ -111,6 +111,11 @@ fn parse_rdata_inner(
     if fields.is_empty() && rtype != Type::APL {
         return Err("missing RDATA".into());
     }
+    // RFC 1035 §5.1: a short decimal escape is malformed, also in generic RDATA words.
+    if let Some(field) = bad.iter().position(|&invalid| invalid) {
+        *index = field;
+        return Err(INVALID_ESCAPE.into());
+    }
     // RFC 3597 §5: generic RDATA can represent any RR type, including known types.
     if fields.first() == Some(&r"\#") {
         if fields.len() < 2 {
@@ -139,10 +144,6 @@ fn parse_rdata_inner(
         }
         // RFC 3597 §5: valid generic RDATA for known types stays byte-for-byte unchanged.
         return Ok(data);
-    }
-    if let Some(field) = bad.iter().position(|&invalid| invalid) {
-        *index = field;
-        return Err(INVALID_ESCAPE.into());
     }
     if let Some(result) = legacy::parse(rtype, fields, bad, raw_non_ascii, origin, timestamp_now)
         .or_else(|| advanced::parse(rtype, fields, bad, raw_non_ascii, origin))

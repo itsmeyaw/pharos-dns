@@ -368,11 +368,7 @@ impl<R: BufRead> ZoneParser<R> {
                     return Err(err_at(2, "invalid origin"));
                 }
                 reject_quote(&tokens[1])?;
-                if has_raw_non_ascii(&tokens[1].raw) {
-                    return Err(err_at(1, "non-ASCII octet must be escaped"));
-                }
-                self.origin = Name::parse(&normalize_escapes(&tokens[1]), &self.origin)
-                    .map_err(|e| err_at(1, &e.to_string()))?;
+                self.origin = parse_name(&tokens[1], &self.origin).map_err(|e| err_at(1, &e))?;
             // RFC 2308 §4: $TTL sets the default TTL for following non-SIG records without one.
             } else if tokens[0].eq_ignore_ascii_case("$TTL") {
                 if tokens.len() != 2 {
@@ -413,11 +409,7 @@ impl<R: BufRead> ZoneParser<R> {
                 };
                 let file = File::open(&path).map_err(|e| err_at(1, &e.to_string()))?;
                 let origin = if tokens.len() == 3 {
-                    if has_raw_non_ascii(&tokens[2].raw) {
-                        return Err(err_at(2, "non-ASCII octet must be escaped"));
-                    }
-                    Name::parse(&normalize_escapes(&tokens[2]), &self.origin)
-                        .map_err(|e| err_at(2, &e.to_string()))?
+                    parse_name(&tokens[2], &self.origin).map_err(|e| err_at(2, &e))?
                 } else {
                     self.origin.clone()
                 };
@@ -477,12 +469,7 @@ impl<R: BufRead> ZoneParser<R> {
             self.owner.clone().ok_or_else(|| err("missing owner"))?
         } else {
             i += 1;
-            // RFC 4343 §2.1: Raw non-ASCII octets in owner names need escapes.
-            if has_raw_non_ascii(&tokens[0].raw) {
-                return Err(err_at(0, "non-ASCII octet must be escaped"));
-            }
-            Name::parse(&normalize_escapes(&tokens[0]), &self.origin)
-                .map_err(|e| err(&e.to_string()))?
+            parse_name(&tokens[0], &self.origin).map_err(|e| err(&e))?
         };
         // RFC 1712 §4: omitted TTL and class default to the last defined value.
         let mut ttl = self.ttl;
@@ -661,6 +648,18 @@ impl<R: BufRead> ZoneParser<R> {
             rdata,
         }))
     }
+}
+
+fn parse_name(token: &Token, origin: &Name) -> Result<Name, String> {
+    // RFC 4343 §2.1: Raw non-ASCII octets in owner and directive names need escapes.
+    if has_raw_non_ascii(&token.raw) {
+        return Err("non-ASCII octet must be escaped".into());
+    }
+    // RFC 1035 §5.1: `\X` needs a non-digit X; a digit starts a three-digit `\DDD`.
+    if has_invalid_digit_escape(token) {
+        return Err("invalid escape in name".into());
+    }
+    Name::parse(&normalize_escapes(token), origin).map_err(|e| e.to_string())
 }
 
 // RFC 1035 §5.1: quoted text represents character-strings in master files.
