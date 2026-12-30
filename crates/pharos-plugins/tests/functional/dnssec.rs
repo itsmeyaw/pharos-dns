@@ -1299,6 +1299,16 @@ async fn stub_reply_for(wire: &[u8], next: impl Next + Send) -> Vec<u8> {
     response
 }
 
+// RFC 1035 §3.2.5: ANY is a QCLASS, never the CLASS of a record.
+#[tokio::test]
+async fn denial_for_class_any_uses_class_in() {
+    let wire = do_query(&name("missing.miek.nl."), Type::A, Class::ANY);
+    let reply = stub_reply_for(&wire, Negative(true)).await;
+    let reply = Message::parse(&reply).unwrap();
+    assert_eq!(nsec_records(&reply)[0].3, Class::IN);
+    verify_signatures(&reply.authorities().collect::<Vec<_>>());
+}
+
 struct ProvenReferral;
 impl Next for ProvenReferral {
     async fn run(self, cx: &mut Context<'_, '_>) -> Outcome {

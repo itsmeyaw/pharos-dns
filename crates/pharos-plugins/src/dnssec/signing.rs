@@ -299,7 +299,8 @@ impl Dnssec {
                     Section::Answer,
                     owner,
                     Type::NSEC,
-                    question.qclass,
+                    // RFC 1035 §3.2.5: ANY is a QCLASS only; the signed data is class IN.
+                    Class::IN,
                     ttl,
                     |writer| lie.rdata().write(writer),
                 )
