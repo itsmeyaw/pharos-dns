@@ -3,6 +3,7 @@ use crate::{serial::serial_at_least, transfer::TransferRequest};
 use pharos_kubernetes::object::{Endpoints, Port};
 use pharos_proto::{FixedBuffer, Rdata};
 use pharos_server::{Error, Stream};
+use std::{collections::HashSet, hash::BuildHasher};
 
 #[derive(Default)]
 pub(super) struct Notifier {
@@ -138,6 +139,10 @@ struct Snapshot<'a> {
     pod_names: bool,
     bytes: Option<Vec<u8>>,
     size: usize,
+    records: usize,
+    // shortcut: a randomly seeded 64-bit hash stands for each sent RR. A collision, about 3 in 100
+    // million per transfer of a million records, leaves one record out; keep the octets if that matters.
+    sent: HashSet<u64>,
 }
 
 impl Snapshot<'_> {
@@ -174,6 +179,28 @@ impl Snapshot<'_> {
             return Err(Error::ResponseBufferTooSmall);
         }
         let wire = builder.finish();
+        // The sizing pass counts repeats too, so `sent` and the snapshot are each reserved once.
+        self.records += 1;
+        // RFC 5936 §2.2: transmit each RR once; RFC 2181 §5: its TTL is not part of its identity.
+        if kind != Type::SOA && self.bytes.is_some() {
+            // The owner starts after the header and the Question.
+            let mut end = 12
+                + self
+                    .zone
+                    .labels()
+                    .map(|label| label.len() + 1)
+                    .sum::<usize>()
+                + 5;
+            while wire[end] != 0 && wire[end] < 0xc0 {
+                end += 1 + usize::from(wire[end]);
+            }
+            end += if wire[end] == 0 { 1 } else { 2 };
+            let (identity, rest) = wire.split_at(end + 4);
+            let key = self.sent.hasher().hash_one((identity, &rest[4..]));
+            if !self.sent.insert(key) {
+                return Ok(());
+            }
+        }
         self.size = self
             .size
             .checked_add(wire.len() + 2)
@@ -202,6 +229,29 @@ impl Snapshot<'_> {
             }
             Ok(())
         })
+    }
+
+    fn glue(
+        &mut self,
+        index: &Index,
+        plugin: &Kubernetes,
+        include: impl Fn(NameRef<'_>) -> bool,
+    ) -> Result<(), Error> {
+        let mut err = None;
+        visit_ns(
+            index,
+            &plugin.local_ips,
+            self.zone,
+            &plugin.config,
+            |name, ip| {
+                if err.is_none() && include(name) {
+                    err = self
+                        .address_with_ttl(name, scratch::IpText::new(ip).as_str(), 0)
+                        .err();
+                }
+            },
+        );
+        err.map_or(Ok(()), Err)
     }
 
     fn address(&mut self, owner: NameRef<'_>, ip: &str) -> Result<bool, Error> {
@@ -434,7 +484,6 @@ fn generate(
     }
 
     // RFC 1995 §6: An unknown IXFR version falls back to a full zone transfer.
-    let mut n = 0usize;
     let mut err = None;
     visit_ns(
         index,
@@ -442,22 +491,7 @@ fn generate(
         snapshot.zone,
         &plugin.config,
         |name, _| {
-            let mut previous = 0usize;
-            let mut seen = false;
-            visit_ns(
-                index,
-                &plugin.local_ips,
-                snapshot.zone,
-                &plugin.config,
-                |other, _| {
-                    if previous < n && other == name {
-                        seen = true;
-                    }
-                    previous += 1;
-                },
-            );
-            n += 1;
-            if !seen && err.is_none() {
+            if err.is_none() {
                 err = snapshot
                     .record(snapshot.zone, Type::NS, snapshot.ttl, |w| {
                         w.write_name(name)
@@ -469,23 +503,10 @@ fn generate(
     if let Some(err) = err {
         return Err(err);
     }
-    let mut err = None;
-    visit_ns(
-        index,
-        &plugin.local_ips,
-        snapshot.zone,
-        &plugin.config,
-        |name, ip| {
-            if err.is_none() {
-                err = snapshot
-                    .address_with_ttl(name, scratch::IpText::new(ip).as_str(), 0)
-                    .err();
-            }
-        },
-    );
-    if let Some(err) = err {
-        return Err(err);
-    }
+    let mut ns_wire = [0; 255];
+    let default_ns = child(&[b"ns", b"dns"], snapshot.zone, &mut ns_wire)
+        .ok_or(Error::Build(BuildError::InvalidRdata))?;
+    snapshot.glue(index, plugin, |name| name == default_ns)?;
 
     // RFC 1035 §3.5 and RFC 3596 §2.5: reverse zones end in in-addr.arpa or ip6.arpa.
     let label_count = snapshot.zone.labels().count();
@@ -560,6 +581,8 @@ fn generate(
             }
         }
     }
+    // RFC 5936 §2.2: Service addresses go first, so a glue copy of one (TTL 0) is the one dropped.
+    snapshot.glue(index, plugin, |name| name != default_ns)?;
     // RFC 9103 §7.9.1: The final AXoT response repeats the opening SOA.
     snapshot.soa(current)
 }
@@ -615,6 +638,8 @@ impl crate::transfer::Transferer for Kubernetes {
                 pod_names: self.config.endpoint_pod_names,
                 bytes: None,
                 size: 0,
+                records: 0,
+                sent: HashSet::new(),
             };
             // RFC 5936 §3.1: Generate AXFR Answer records from this immutable Store snapshot.
             generate(&mut snapshot, index, self, serial, current, multi)?;
@@ -622,6 +647,10 @@ impl crate::transfer::Transferer for Kubernetes {
             let mut bytes = Vec::new();
             bytes
                 .try_reserve_exact(snapshot.size)
+                .map_err(|_| Error::ResponseBufferTooSmall)?;
+            snapshot
+                .sent
+                .try_reserve(snapshot.records)
                 .map_err(|_| Error::ResponseBufferTooSmall)?;
             snapshot.bytes = Some(bytes);
             snapshot.size = 0;

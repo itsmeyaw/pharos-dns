@@ -95,9 +95,12 @@ fn large_zone_spans_bounded_messages_without_losing_records() {
     let zone: Name = "cluster.local.".parse().unwrap();
     let mut snapshot = snapshot(&zone);
     snapshot.soa(1).unwrap();
-    for _ in 0..4000 {
+    for i in 0..4000 {
         snapshot
-            .address(NameRef::parse(zone.as_wire(), 0).unwrap(), "192.0.2.1")
+            .address(
+                NameRef::parse(zone.as_wire(), 0).unwrap(),
+                &format!("192.0.{}.{}", i / 256, i % 256),
+            )
             .unwrap();
     }
     snapshot.soa(1).unwrap();
@@ -149,6 +152,8 @@ fn snapshot(zone: &Name) -> Snapshot<'_> {
         pod_names: false,
         bytes: Some(Vec::new()),
         size: 0,
+        records: 0,
+        sent: Default::default(),
     }
 }
 

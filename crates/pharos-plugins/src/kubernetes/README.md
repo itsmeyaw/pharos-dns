@@ -31,6 +31,7 @@
 - Pharos treats non-positive `startup_timeout` as an immediate timeout; CoreDNS's startup ticker panics for those values.
 - Pharos lowercases the zone when matching NS queries at the zone and `ns.dns.<zone>`, so mixed-case queries are answered (RFC 4343). CoreDNS compares the lowercased name with the zone in the query's case (`handler.go:22,53`, `ns.go:11`) and answers NODATA or NXDOMAIN.
 - Glue for NS answers and `ns.dns.<zone>` addresses are deduplicated (RFC 2181 §5); CoreDNS repeats glue when a local address is in several EndpointSlices of one Service.
+- Zone Transfers send each RR once (RFC 5936 §2.2), comparing owner, type and data but not TTL: an address that several EndpointSlices repeat, the SRV of a dual-stack endpoint, one port number on two protocols, and glue that is also a Service record. CoreDNS v1.15.0 repeats them.
 - The initial list is a consistent paginated list of 500 objects per page (kube-runtime default), served from etcd; CoreDNS uses a streaming WatchList or a `resourceVersion=0` read from the API server's cache. This never returns older data, but costs more etcd load when many DNS Pods restart together.
 - The CA file is read once when the API client is created; a rotated CA needs a restart.
 - An ExternalName name returns its CNAME for every query type (RFC 1034 §4.3.2 step 3a). CoreDNS returns it only for CNAME, A and AAAA queries and answers NODATA for other types such as TXT, SRV, MX and HTTPS (`kubernetes.go:116-121,168-185`). A/AAAA responses use the target lookup's final RCODE and carry its Authority records on negative answers.
@@ -48,7 +49,7 @@
 - Kubernetes sends NOTIFY after the initial sync, when the transfer Plugin is rebound, and on data changes (RFC 1996 §§3.1, 4.1); CoreDNS's Kubernetes Plugin does not send NOTIFY.
 - Zone Transfers encode the entire Zone synchronously under the store's read lock before sending. Memory and worker time therefore grow with Zone size; CoreDNS streams the transfer in batches.
 - Forward-zone transfers include the `dns-version` TXT record; reverse-zone PTR records are not yet reconstructed in the transfer snapshot.
-- Zone Transfers allocate one encoded snapshot and one shared Stream producer, not per record. macOS also allocates the producer's mutex on first use.
+- Zone Transfers allocate one encoded snapshot, one set of sent records and one shared Stream producer, not per record. macOS also allocates the producer's mutex on first use.
 - Kubernetes NOTIFY coalesces changes received while an earlier NOTIFY is being sent, then sends again for the latest state.
 
 ## Sources

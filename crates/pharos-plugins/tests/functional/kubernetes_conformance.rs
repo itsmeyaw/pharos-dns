@@ -300,3 +300,35 @@ async fn cluster_set_ip_has_no_per_cluster_records() {
     );
     stop(chain, server).await;
 }
+
+// RFC 5936 §2.2: each RR is transmitted only once.
+#[tokio::test]
+async fn zone_transfer_sends_each_record_once() {
+    let (chain, server) = chain(Objects {
+        // A dual-stack headless Service, and one port number on two protocols.
+        services: r#"{"metadata":{"name":"web","namespace":"prod"},"spec":{"type":"ClusterIP","clusterIP":"None","ports":[{"name":"http","protocol":"TCP","port":80}]}},{"metadata":{"name":"dns","namespace":"prod"},"spec":{"type":"ClusterIP","clusterIP":"10.0.0.10","ports":[{"name":"dns","protocol":"UDP","port":53},{"name":"dns-tcp","protocol":"TCP","port":53}]}}"#,
+        slices: r#"{"metadata":{"name":"v4","namespace":"prod","labels":{"kubernetes.io/service-name":"web"}},"addressType":"IPv4","ports":[{"name":"http","protocol":"TCP","port":80}],"endpoints":[{"addresses":["10.1.0.1"],"hostname":"a"}]},{"metadata":{"name":"v4-again","namespace":"prod","labels":{"kubernetes.io/service-name":"web"}},"addressType":"IPv4","ports":[{"name":"http","protocol":"TCP","port":80}],"endpoints":[{"addresses":["10.1.0.1"],"hostname":"a"}]},{"metadata":{"name":"v6","namespace":"prod","labels":{"kubernetes.io/service-name":"web"}},"addressType":"IPv6","ports":[{"name":"http","protocol":"TCP","port":80}],"endpoints":[{"addresses":["2001:db8::1"],"hostname":"a"}]}"#,
+        ..Objects::default()
+    })
+    .await;
+    let mut records = transfer(&chain, "cluster.local.");
+    // The closing SOA repeats the opening one by design (RFC 5936 §2.2).
+    records.pop();
+    records.sort();
+    let mut unique = records.clone();
+    unique.dedup();
+    assert_eq!(records, unique);
+    for record in [
+        "web.prod.svc.cluster.local. A 10.1.0.1",
+        "a.web.prod.svc.cluster.local. A 10.1.0.1",
+        "a.web.prod.svc.cluster.local. AAAA 2001:db8::1",
+        "_http._tcp.web.prod.svc.cluster.local. SRV 80 a.web.prod.svc.cluster.local.",
+        "dns.prod.svc.cluster.local. SRV 53 dns.prod.svc.cluster.local.",
+    ] {
+        assert!(
+            records.iter().any(|sent| sent == record),
+            "missing {record}: {records:#?}"
+        );
+    }
+    stop(chain, server).await;
+}
