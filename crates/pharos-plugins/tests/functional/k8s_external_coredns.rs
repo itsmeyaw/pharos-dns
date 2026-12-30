@@ -18,6 +18,7 @@ const SERVICES: &str = r#"[
  {"metadata":{"name":"svc-multi-host","namespace":"testns"},"spec":{"type":"LoadBalancer","clusterIP":"10.0.0.5","externalIPs":["lb.example.net"],"ports":[{"name":"http","protocol":"TCP","port":80},{"name":"https","protocol":"TCP","port":443}]}},
  {"metadata":{"name":"mixed","namespace":"testns"},"spec":{"type":"LoadBalancer","clusterIP":"10.0.0.4","externalIPs":["192.0.2.1"],"ports":[{"name":"http","protocol":"TCP","port":80},{"name":"https","protocol":"TCP","port":443}]},"status":{"loadBalancer":{"ingress":[{"hostname":"one.target.test"},{"ip":"2001:db8::1"},{"ip":"192.0.2.2"},{"ip":"2001:0db8:0:0:0:0:0:1"},{"hostname":"two.target.test"},{"ip":"2001:db8::2"},{"ip":"192.0.2.1"}]}}},
  {"metadata":{"name":"aliases","namespace":"testns"},"spec":{"type":"LoadBalancer","clusterIP":"10.0.0.6","ports":[{"name":"http","protocol":"TCP","port":80}]},"status":{"loadBalancer":{"ingress":[{"hostname":"z.target.test"},{"hostname":""},{"hostname":"B.target.test"},{"hostname":"a.target.test"}]}}},
+ {"metadata":{"name":"spelled","namespace":"testns"},"spec":{"type":"LoadBalancer","clusterIP":"10.0.0.7","externalIPs":["2001:0DB8:0:0:0:0:0:99","::ffff:192.0.2.99"]},"status":{"loadBalancer":{"ingress":[{"ip":"2001:db8::99"},{"ip":"192.0.2.99"}]}}},
  {"metadata":{"name":"svc-headless","namespace":"testns"},"spec":{"type":"ClusterIP","clusterIP":"None","ports":[{"name":"http","protocol":"TCP","port":80}]}},
  {"metadata":{"name":"dns-service","namespace":"kube-system"},"spec":{"clusterIP":"10.0.0.111","externalIPs":["127.0.0.1"]}}
 ]"#;
@@ -533,10 +534,7 @@ async fn mixed_order_scenario() {
     // RFC 1034 §3.6.2: a CNAME cannot sit next to addresses, so the hostnames are not published.
     for (kind, expected) in [
         (Type::A, vec!["A 192.0.2.1", "A 192.0.2.2"]),
-        (
-            Type::AAAA,
-            vec!["AAAA 2001:db8::1", "AAAA 2001:db8::1", "AAAA 2001:db8::2"],
-        ),
+        (Type::AAAA, vec!["AAAA 2001:db8::1", "AAAA 2001:db8::2"]),
     ] {
         let mut query = Vec::with_capacity(512);
         let mut builder = MessageBuilder::new(&mut query, 512, 1, 0x100).unwrap();
@@ -758,6 +756,60 @@ async fn only_in_and_any_classes_get_external_data() {
                 assert_eq!(records.count(), 0, "{name} {class:?}");
             }
         }
+    }
+    lifecycle.run(Phase::Shutdown).await.unwrap();
+    task.abort();
+}
+
+// RFC 5952 §4: one address has many spellings; answers and reverse names use one.
+#[tokio::test]
+async fn external_addresses_are_found_and_answered_once_however_spelled() {
+    let (endpoint, task) = api(local_ip()).await;
+    let text = format!(
+        ".:0 {{\n k8s_external example.com in-addr.arpa ip6.arpa\n kubernetes cluster.local {{\n  endpoint {endpoint}\n  startup_timeout 3s\n }}\n}}"
+    );
+    let (mut configured, lifecycle) =
+        servers(configure::<Chain>(&parse("Corefile", &text).unwrap(), directives()).unwrap())
+            .unwrap();
+    lifecycle.run(Phase::Startup).await.unwrap();
+    let (_, server) = configured.drain().next().unwrap();
+    for case in [
+        case!(
+            "spelled.testns.example.com.",
+            A,
+            NOERROR,
+            ["spelled.testns.example.com. A 192.0.2.99"],
+            [],
+            []
+        ),
+        case!(
+            "spelled.testns.example.com.",
+            AAAA,
+            NOERROR,
+            ["spelled.testns.example.com. AAAA 2001:db8::99"],
+            [],
+            []
+        ),
+        case!(
+            "99.2.0.192.in-addr.arpa.",
+            PTR,
+            NOERROR,
+            ["99.2.0.192.in-addr.arpa. PTR spelled.testns.example.com."],
+            [],
+            []
+        ),
+        case!(
+            "9.9.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.",
+            PTR,
+            NOERROR,
+            [
+                "9.9.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa. PTR spelled.testns.example.com."
+            ],
+            [],
+            []
+        ),
+    ] {
+        check(&server, &case).await;
     }
     lifecycle.run(Phase::Shutdown).await.unwrap();
     task.abort();
