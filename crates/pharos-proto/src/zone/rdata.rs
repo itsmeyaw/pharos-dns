@@ -837,7 +837,7 @@ fn generic_rdata(rtype: Type, data: &[u8]) -> Result<Vec<u8>, String> {
                 }
             }
             // RFC 8005 §5: Generic HIP RDATA is 4-octet header, HIT, public key, then RVS names.
-            b'h' if !missing => {
+            b'h' => {
                 let hit = usize::from(out[0]);
                 let key = usize::from(u16::from_be_bytes([out[2], out[3]]));
                 let size = hit + key;
@@ -847,7 +847,6 @@ fn generic_rdata(rtype: Type, data: &[u8]) -> Result<Vec<u8>, String> {
                     pos = generic_name(data, pos, &mut out)?;
                 }
             }
-            b'h' => {}
             // RFC 3123 §4: An APL item carries family, prefix, negation, length, and address data.
             b'q' => {
                 while pos < data.len() {

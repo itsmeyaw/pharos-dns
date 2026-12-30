@@ -476,3 +476,12 @@ fn generic_gateway_types_require_the_gateway() {
     }
     assert!(parse(Type::IPSECKEY, &[r"\#", "3", "0a0002"]).is_ok());
 }
+
+// RFC 8005 §5: the HIT and public key lengths in the header state octets that must follow.
+#[test]
+fn generic_hip_requires_the_octets_its_lengths_state() {
+    for data in ["01020000", "00020001", "10020084"] {
+        assert!(parse(Type::HIP, &[r"\#", "4", data]).is_err(), "{data}");
+    }
+    assert!(parse(Type::HIP, &[r"\#", "6", "01020001aabb"]).is_ok());
+}
