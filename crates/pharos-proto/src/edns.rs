@@ -189,6 +189,7 @@ impl<'a> Opt<'a> {
             copy_all: existing.is_some(),
             registered: false,
             query_ecs,
+            ede_limit: usize::MAX,
         }
     }
 
@@ -213,6 +214,7 @@ pub struct ResponseOpt<'a, 'b> {
     copy_all: bool,
     registered: bool,
     query_ecs: Option<&'a [u8]>,
+    ede_limit: usize,
 }
 
 impl ResponseOpt<'_, '_> {
@@ -220,6 +222,24 @@ impl ResponseOpt<'_, '_> {
     #[must_use]
     pub const fn udp_payload_size(&self) -> u16 {
         self.source.size
+    }
+
+    /// Keeps at most `limit` octets of each Extended DNS Error's data: 2 keeps the INFO-CODE
+    /// without EXTRA-TEXT, and 0 drops the option.
+    #[must_use]
+    pub const fn limit_ede(mut self, limit: usize) -> Self {
+        self.ede_limit = limit;
+        self
+    }
+
+    /// The data length of `option` as written: shorter than stored only for a limited EDE.
+    fn data_len(&self, option: &[u8]) -> usize {
+        // RFC 8914 §2: EDE is option code 15.
+        if option[..2] == [0, 15] {
+            (option.len() - 4).min(self.ede_limit)
+        } else {
+            option.len() - 4
+        }
     }
 
     // RFC 6891 §6.1.2: selected options retain received order, though their order has no meaning.
@@ -234,7 +254,7 @@ impl ResponseOpt<'_, '_> {
                 let (option, tail) = rest.split_at(len);
                 rest = tail;
                 // RFC 7828 §3.3.2: a keepalive TIMEOUT describes one session; never relay another's.
-                if code == 11 {
+                if code == 11 || (code == 15 && self.ede_limit == 0) {
                     continue;
                 }
                 // RFC 7871 §12.1: A server includes ECS in every response to an ECS query.
@@ -264,7 +284,10 @@ impl ResponseOpt<'_, '_> {
     /// Number of wire octets needed for this OPT.
     #[must_use]
     pub fn wire_len(&self) -> usize {
-        11 + self.selected().map(<[u8]>::len).sum::<usize>()
+        11 + self
+            .selected()
+            .map(|option| 4 + self.data_len(option))
+            .sum::<usize>()
     }
 
     /// Append this Response OPT to a caller-owned Message buffer.
@@ -281,7 +304,10 @@ impl ResponseOpt<'_, '_> {
                 output.push(0);
                 output.extend_from_slice(&option[8..]);
             } else {
-                output.extend_from_slice(option);
+                let len = self.data_len(option);
+                output.extend_from_slice(&option[..2]);
+                output.extend_from_slice(&(len as u16).to_be_bytes());
+                output.extend_from_slice(&option[4..4 + len]);
             }
         }
         Ok(())

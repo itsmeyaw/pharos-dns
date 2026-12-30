@@ -460,6 +460,7 @@
 - An unsupported EDNS version gets BADVERS before any other check, including an unimplemented opcode, QDCOUNT above one, a refused class and TKEY (RFC 6891 §6.1.3); CoreDNS v1.15.0 answers NOTIMP or FORMERR for the first two without looking at the version.
 - An Upstream's `edns-tcp-keepalive` option is removed from the Response, and Pharos sends none of its own; CoreDNS relays it (RFC 7828 §3.3.2).
 - A Query with a non-zero ECS SCOPE PREFIX-LENGTH is answered, and its option is echoed with scope 0. CoreDNS echoes the received scope; BIND returns FORMERR. RFC 7871 §6 says only that the field "MUST be set to 0" in Queries.
+- A Response over the UDP limit loses its EDE EXTRA-TEXT first, then the EDE option (with TC set), before any record (RFC 8914 §3); CoreDNS truncates records and keeps EDE.
 - DSO session Primary TLVs are unsupported; the Listener suppresses ID-zero DSO requests without inspecting their Primary TLV (RFC 8490 §5.4.1).
 - The DNS Listener silently drops datagrams or TCP messages shorter than the 12-octet DNS header: no Message ID is guaranteed, and a reply to a one-byte datagram would amplify 12x. RFC 5625 §6.3 allows dropping intrinsically malformed packets (MAY) though it prefers a synthesized error (SHOULD); CoreDNS/miekg/dns likewise drops headers it cannot unpack. Messages with a complete header and malformed body receive FORMERR.
 - TKEY QTYPE Queries return NOTIMP before Plugin dispatch, including QCLASS=ANY, because the server has no TKEY service; RFC 2930 §3 permits NOTIMP or REFUSED.

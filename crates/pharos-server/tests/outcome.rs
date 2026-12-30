@@ -803,3 +803,57 @@ fn echoed_client_subnet_has_scope_zero() {
     );
     assert_eq!(options_of(&error), &zeroed);
 }
+
+fn ede(text_len: usize) -> Vec<u8> {
+    let mut option = vec![0, 15];
+    option.extend_from_slice(&(text_len as u16 + 2).to_be_bytes());
+    option.extend_from_slice(&[0, 6]);
+    option.extend(std::iter::repeat_n(b'e', text_len));
+    option
+}
+
+// RFC 8914 §3: EDE is dropped, EXTRA-TEXT first, before other data.
+#[test]
+fn oversized_ede_loses_its_text_before_any_answer() {
+    let query = edns_query_with(512, &[]);
+    let response = finished(&query, Protocol::Udp, response_with_options(2, &ede(200)));
+    let message = Message::parse(&response).unwrap();
+    assert!(response.len() <= 512);
+    assert!(!message.tc());
+    assert_eq!(message.answer_count(), 2);
+    assert_eq!(options_of(&response), &[0, 15, 0, 2, 0, 6]);
+}
+
+// RFC 8914 §3: dropping the EDE option itself sets TC.
+#[test]
+fn ede_that_does_not_fit_without_text_is_dropped_and_sets_tc() {
+    // Three answers take 512 - 19 - 3 * 162 = 7 octets short of room for an OPT with a bare EDE.
+    let mut upstream = response(2);
+    let name = NameRef::parse(&[1, b'a', 0], 0).unwrap();
+    let used = upstream.len();
+    let rdata = vec![42; 512 - 11 - used - name.wire_len() - 10 - 3];
+    upstream[7] = 3;
+    upstream.extend_from_slice(&[1, b'a', 0, 0, 16, 0, 1, 0, 0, 0, 10]);
+    upstream.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    upstream.extend_from_slice(&rdata);
+    push_opt(&mut upstream, &ede(4));
+    let response = finished(&edns_query_with(512, &[]), Protocol::Udp, upstream);
+    let message = Message::parse(&response).unwrap();
+    assert!(response.len() <= 512);
+    assert_eq!(message.answer_count(), 3);
+    assert!(options_of(&response).is_empty());
+    assert!(message.tc());
+}
+
+// RFC 8914 §3: an EDE larger than the whole UDP budget never turns into SERVFAIL.
+#[test]
+fn ede_larger_than_the_udp_limit_does_not_fail_the_response() {
+    let response = finished(
+        &edns_query_with(512, &[]),
+        Protocol::Udp,
+        response_with_options(1, &ede(600)),
+    );
+    let message = Message::parse(&response).unwrap();
+    assert_eq!(message.rcode(), Rcode::NOERROR);
+    assert_eq!(message.answer_count(), 1);
+}

@@ -262,11 +262,29 @@ fn scrub(
     // RFC 6891 §6.1.1: an EDNS request requires an OPT record in the response.
     // RFC 7828 §3.3.1: UDP keepalive has no effect; only registered options are echoed.
     // RFC 6891 §6.2.6: Process EDNS options when forming the forwarder's client response.
-    let response_opt = query
+    let mut response_opt = query
         .opt()
         .map(|opt| opt.response_registered(existing, rcode));
     // RFC 5001 §3.4: Count NSID option bytes in the OPT length of the size budget.
-    let opt_len = response_opt.map_or(0, |opt| opt.wire_len());
+    let mut opt_len = response_opt.map_or(0, |opt| opt.wire_len());
+    // RFC 8914 §3: give up EDE before any other data, its EXTRA-TEXT first; TC marks a dropped one.
+    let records_end = wire.len() - existing.map_or(0, |opt| 11 + opt.options().as_bytes().len());
+    let mut ede_limit = usize::MAX;
+    let mut dropped_ede = false;
+    if let Some(opt) = response_opt.as_mut()
+        && records_end + opt_len > limit
+    {
+        ede_limit = 2;
+        *opt = opt.limit_ede(ede_limit);
+        opt_len = opt.wire_len();
+        if records_end + opt_len > limit {
+            ede_limit = 0;
+            *opt = opt.limit_ede(ede_limit);
+            let without = opt.wire_len();
+            dropped_ede = without < opt_len;
+            opt_len = without;
+        }
+    }
     // RFC 6891 §7: a truncated EDNS response must retain the question and OPT record.
     let budget = limit
         .checked_sub(opt_len)
@@ -341,7 +359,7 @@ fn scrub(
         missing_glue = omits_in_domain_glue(message, counts[3]);
     }
     // RFC 2181 §9 and RFC 4035 §3.1.1: optional Additional omissions alone do not set TC.
-    let truncated = missing_glue || counts[1..3] != original[1..3];
+    let truncated = dropped_ede || missing_glue || counts[1..3] != original[1..3];
     let existing_options_len = existing.map(|opt| opt.options().as_bytes().len());
     if response_opt.is_some() {
         counts[3] += 1;
@@ -359,12 +377,17 @@ fn scrub(
             None => {
                 wire.truncate(end);
                 opt.response_registered(None, rcode)
+                    .limit_ede(ede_limit)
                     .encode(wire)
                     .map_err(Error::Build)?;
             }
-            Some(len) if len <= 512 => encode_preserved_opt::<512>(opt, rcode, end, wire)?,
-            Some(len) if len <= 4096 => encode_preserved_opt::<4096>(opt, rcode, end, wire)?,
-            Some(_) => encode_preserved_opt::<65535>(opt, rcode, end, wire)?,
+            Some(len) if len <= 512 => {
+                encode_preserved_opt::<512>(opt, rcode, ede_limit, end, wire)?;
+            }
+            Some(len) if len <= 4096 => {
+                encode_preserved_opt::<4096>(opt, rcode, ede_limit, end, wire)?;
+            }
+            Some(_) => encode_preserved_opt::<65535>(opt, rcode, ede_limit, end, wire)?,
         }
     } else {
         wire.truncate(end);
@@ -386,6 +409,7 @@ fn scrub(
 fn encode_preserved_opt<const N: usize>(
     query: Opt<'_>,
     rcode: Rcode,
+    ede_limit: usize,
     end: usize,
     wire: &mut Vec<u8>,
 ) -> Result<(), Error> {
@@ -406,6 +430,7 @@ fn encode_preserved_opt<const N: usize>(
     wire.truncate(end);
     query
         .response_registered(Some(existing), rcode)
+        .limit_ede(ede_limit)
         .encode(wire)
         .map_err(Error::Build)
 }
