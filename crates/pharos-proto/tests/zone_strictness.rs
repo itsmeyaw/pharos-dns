@@ -319,3 +319,15 @@ fn short_decimal_escapes_are_rejected_in_names_and_generic_data() {
     assert!(included.is_err(), "{included:?}");
     assert!(zone(r"a\001\.b 60 IN A 192.0.2.1").is_ok());
 }
+
+// RFC 1035 §3.3.10: NULL RRs are not allowed in master files.
+#[test]
+fn null_records_are_rejected() {
+    for text in [
+        r"a 60 IN NULL \# 1 ab",
+        r"a 60 IN TYPE10 \# 1 ab",
+        r"a 60 IN NULL \# 0",
+    ] {
+        assert!(zone(text).is_err(), "{text}");
+    }
+}

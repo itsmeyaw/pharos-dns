@@ -515,6 +515,10 @@ impl<R: BufRead> ZoneParser<R> {
         if class != Class::IN && matches!(rtype, Type::NSAP | Type::PX) {
             return Err(err_at(i - 1, "record type requires IN class"));
         }
+        // RFC 1035 §3.3.10: NULL RRs are not allowed in master files.
+        if rtype == Type::NULL {
+            return Err(err_at(i - 1, "NULL records are not allowed in zone files"));
+        }
         // RFC 1035 §§3.3.4-5: obsolete MD/MF RRs should be rejected from master files.
         if matches!(rtype, Type::MD | Type::MF) {
             return Err(err_at(i - 1, "obsolete record type"));
