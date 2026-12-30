@@ -111,6 +111,17 @@ fn nxdomain_may_carry_cname_answers() {
     assert_eq!(typify(&wire, 100), ResponseType::NxDomain);
 }
 
+#[test]
+fn nxdomain_may_carry_a_dname_and_its_cname() {
+    let dname = (Section::Answer, Type::DNAME, &b"\x01a\0"[..]);
+    let cname = (Section::Answer, Type::CNAME, &b"\x01a\0"[..]);
+    let address = (Section::Answer, Type::A, &[192, 0, 2, 1][..]);
+    let wire = response(0x8003, Type::A, &[dname, cname], false);
+    assert_eq!(typify(&wire, 100), ResponseType::NxDomain);
+    let wire = response(0x8003, Type::A, &[dname, cname, address], false);
+    assert_eq!(typify(&wire, 100), ResponseType::OtherError);
+}
+
 /// A NOERROR Response to `alias.a.test.` whose Answer is a CNAME to `host.b.test.`.
 fn alias_response(qtype: Type, authority: &[(&str, Type)]) -> Vec<u8> {
     let mut wire = Vec::new();
