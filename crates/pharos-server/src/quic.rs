@@ -281,26 +281,9 @@ impl Buffers {
 
 struct Connections {
     active: AtomicUsize,
-    /// Handshakes in progress; they count against `max_connections` before a connection exists.
-    pending: Arc<AtomicUsize>,
     buffers: Buffers,
     /// Query and Response buffers of HTTP/3 requests.
     pool: Arc<Pool>,
-}
-
-struct Pending(Arc<AtomicUsize>);
-
-impl Pending {
-    fn new(counter: &Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::Relaxed);
-        Self(Arc::clone(counter))
-    }
-}
-
-impl Drop for Pending {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
 }
 
 struct ActiveGuard<'a>(&'a AtomicUsize);
@@ -321,7 +304,6 @@ pub(crate) fn spawn<H: Handler>(
     tokio::spawn(async move {
         let state = Arc::new(Connections {
             active: AtomicUsize::new(0),
-            pending: Arc::new(AtomicUsize::new(0)),
             buffers: Buffers::new(),
             pool: Arc::default(),
         });
@@ -368,22 +350,27 @@ pub(crate) fn spawn<H: Handler>(
                             current
                         }
                     };
-                    // RFC 9250 §5.3, RFC 9000 §8.1.2: at the limit, make the client prove its address with Retry
-                    // before it holds a handshake slot, then refuse.
-                    if current.options.max_connections != 0
-                        && state.pending.load(Ordering::Relaxed) >= current.options.max_connections
-                    {
-                        // RFC 9001 §4.7: use QUIC Retry, not TLS HelloRetryRequest.
-                        if incoming.may_retry() {
+                    let max = current.options.max_connections;
+                    if max != 0 {
+                        // Each handshake and connection is one task that only this loop adds and reaps,
+                        // so the length misses none, as two counters read one after the other could.
+                        let held = connections.len();
+                        // RFC 9250 §5.3, RFC 9000 §8.1.2: from half the limit, make a client prove its
+                        // address with Retry before it holds a slot, so spoofed sources cannot fill it.
+                        if !incoming.remote_address_validated() && held >= max / 2 {
+                            // RFC 9001 §4.7: use QUIC Retry, not TLS HelloRetryRequest.
                             // RFC 9000 §8.1.1: Retry tokens are marked, unlike NEW_TOKEN.
                             let _ = incoming.retry();
-                        } else {
+                            continue;
+                        }
+                        // RFC 9250 §5.5.2: handshakes share the limit with open connections; one more
+                        // is let through, to be closed with the reason.
+                        if held > max {
                             // RFC 9000 §5.2.2: refuse() closes with CONNECTION_REFUSED.
                             incoming.refuse();
+                            continue;
                         }
-                        continue;
                     }
-                    let handshake = Pending::new(&state.pending);
                     // The identity is chosen per connection so a Reload applies to new connections.
                     // RFC 9250 §4.1: accept DoQ connections through QUIC.
                     let Ok(connecting) = incoming.accept_with(Arc::new(current.config.clone())) else {
@@ -395,7 +382,6 @@ pub(crate) fn spawn<H: Handler>(
                         (Arc::clone(&handler), Arc::clone(&socket)),
                         current,
                         Arc::clone(&state),
-                        handshake,
                         shutdown.clone(),
                     ));
                 }
@@ -415,7 +401,6 @@ async fn serve_connection<H: Handler>(
     (handler, socket): (Arc<H>, Arc<Socket<H>>),
     shared: Arc<Shared>,
     state: Arc<Connections>,
-    handshake: Pending,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let connection = tokio::select! {
@@ -426,7 +411,6 @@ async fn serve_connection<H: Handler>(
             Err(_) => return,
         },
     };
-    drop(handshake);
     // CoreDNS v1.15.0 core/dnsserver/server_quic.go ServeQUIC: a connection over the limit is closed with code 0.
     // CoreDNS server_https3.go limitQUICListener.Accept: HTTP/3 closes it with H3_EXCESSIVE_LOAD instead.
     let count = state.active.fetch_add(1, Ordering::Relaxed) + 1;

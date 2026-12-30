@@ -15,9 +15,10 @@ use pharos_server::{
     tls::{ClientAuth, ClientOptions, ServerOptions, ServerTls, client_config},
 };
 use quinn::{
-    ClientConfig, Connection, ConnectionError, Endpoint, VarInt, crypto::rustls::QuicClientConfig,
+    ClientConfig, Connection, ConnectionError, Endpoint, TransportErrorCode, VarInt,
+    crypto::rustls::QuicClientConfig,
 };
-use tokio::{sync::Notify, time::timeout};
+use tokio::{net::UdpSocket, sync::Notify, time::timeout};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER: &str = "quic://127.0.0.1:0";
@@ -334,6 +335,101 @@ async fn stream_limit_blocks_extra_streams() {
             .await
             .is_err()
     );
+    listeners.shutdown().await.unwrap();
+}
+
+/// A handshake that never completes: the relay passes the client's datagrams on and holds back the
+/// server's, except a Retry when `validate` lets the client prove its address. Also returns whether
+/// the server's last word was a Retry.
+async fn half_open(server: SocketAddr, validate: bool) -> (Endpoint, bool) {
+    let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    back.connect(server).await.unwrap();
+    let endpoint = client_endpoint(b"doq");
+    let connecting = endpoint
+        .connect(front.local_addr().unwrap(), "localhost")
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = connecting.await;
+    });
+    let mut datagram = [0; 65535];
+    let mut reply = [0; 65535];
+    let retried = timeout(TEST_TIMEOUT, async {
+        let mut client = None;
+        loop {
+            tokio::select! {
+                received = front.recv_from(&mut datagram) => {
+                    let (length, from) = received.unwrap();
+                    client = Some(from);
+                    back.send(&datagram[..length]).await.unwrap();
+                }
+                length = back.recv(&mut reply) => {
+                    let length = length.unwrap();
+                    // RFC 9000 §17.2.5: a Retry is a long header packet of type 3.
+                    let retry = reply[0] & 0xf0 == 0xf0;
+                    if !(validate && retry) {
+                        break retry;
+                    }
+                    front.send_to(&reply[..length], client.unwrap()).await.unwrap();
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    (endpoint, retried)
+}
+
+// RFC 9250 §5.5.2: at the limit one more handshake may learn why it is closed; others are refused.
+// RFC 9000 §5.2.2: a server refuses a connection with CONNECTION_REFUSED.
+#[tokio::test]
+async fn handshakes_count_against_the_limit_with_active_connections() {
+    let mut handler = Doq::new(&Registry::default());
+    handler.quic.max_connections = 2;
+    let (listeners, address) = listening(handler).await;
+    let (_first_endpoint, first) = connect(address).await;
+    let (_second_endpoint, second) = connect(address).await;
+    let ok = query(0, &[]);
+    assert_eq!(exchange(&first, &ok).await, ok);
+    assert_eq!(exchange(&second, &ok).await, ok);
+    let _held = half_open(address, true).await;
+    let endpoint = client_endpoint(b"doq");
+    let refused = timeout(
+        TEST_TIMEOUT,
+        endpoint.connect(address, "localhost").unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            &refused,
+            Err(ConnectionError::ConnectionClosed(close))
+                if close.error_code == TransportErrorCode::CONNECTION_REFUSED
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(exchange(&first, &ok).await, ok);
+    listeners.shutdown().await.unwrap();
+}
+
+// RFC 9000 §8.1.2: from half the limit a Retry keeps unproven addresses from holding a slot.
+#[tokio::test]
+async fn unvalidated_handshakes_do_not_lock_out_real_clients() {
+    let mut handler = Doq::new(&Registry::default());
+    handler.quic.max_connections = 4;
+    let (listeners, address) = listening(handler).await;
+    let mut held = Vec::new();
+    let mut retried = Vec::new();
+    for _ in 0..4 {
+        let (endpoint, retry) = half_open(address, false).await;
+        held.push(endpoint);
+        retried.push(retry);
+    }
+    let (_endpoint, connection) = connect(address).await;
+    let ok = query(0, &[]);
+    assert_eq!(exchange(&connection, &ok).await, ok);
+    // Below half the limit a handshake costs no extra round trip.
+    assert_eq!(retried, [false, false, true, true]);
     listeners.shutdown().await.unwrap();
 }
 
