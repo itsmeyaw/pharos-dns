@@ -23,5 +23,11 @@ See the [CoreDNS secondary documentation](https://github.com/coredns/coredns/tre
 - An expired Zone answers SERVFAIL to Queries, AXFR and IXFR (RFC 1034 §4.3.5). The copy stays in
   memory, unused, so an unchanged serial can revive it without a transfer. CoreDNS still transfers an
   expired Zone to its own Secondary Servers.
+- Known gap (RFC 9432 §5.2), shared with CoreDNS: a catalog member clashes only with Zones of this
+  `secondary` block. A member named like a Zone of another Plugin (`file`, `auto`, `hosts`,
+  `kubernetes`, `etcd` and so on) or of another Server Block is still added and transferred. Plugins
+  earlier in the Plugin Order answer first, but the member answers what they let Fallthrough, shadows a
+  later `etcd` Zone and, for AXFR, a `dynupdate` Zone. Restrict `catalog <suffix>...` so that members
+  cannot name a locally configured Zone.
 - SOA checks and AXFR are not TSIG-signed, matching CoreDNS; RFC 5936 §6 recommends TSIG for AXFR (RFC 8945).
 - No IXFR client (RFC 1995): every change costs a full AXFR (RFC 5936).
