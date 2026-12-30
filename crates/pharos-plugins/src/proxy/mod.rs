@@ -382,7 +382,13 @@ fn rrsets_ttl_normalization(message: &Message<'_>, wire: &[u8]) -> Result<TtlNor
         .chain(message.authorities())
         .chain(message.additionals())
         .filter(|record| !matches!(record.rtype, Type::OPT | Type::TSIG));
-    if ordinary.next().is_none() || ordinary.next().is_none() {
+    // RFC 8945 §5.5: A TSIG Response is relayed unchanged; rewriting a TTL would break its MAC.
+    if ordinary.next().is_none()
+        || ordinary.next().is_none()
+        || message
+            .additionals()
+            .any(|record| record.rtype == Type::TSIG)
+    {
         return Ok(TtlNormalization {
             records: 0,
             changed: false,

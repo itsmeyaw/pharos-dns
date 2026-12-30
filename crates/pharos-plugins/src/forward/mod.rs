@@ -57,6 +57,27 @@ fn should_preserve_tsig_response(query_signed: bool, response: &[u8]) -> bool {
     query_signed && TsigRecord::parse(response).is_ok()
 }
 
+// The offset of a Response's final TSIG RR.
+fn final_tsig(response: &Message<'_>) -> Option<usize> {
+    // RFC 8945 §5.1: the TSIG RR is the last record of the Additional section.
+    response
+        .additionals()
+        .last()
+        .filter(|record| record.rtype == Type::TSIG)
+        .map(|record| record.name.offset())
+}
+
+// RFC 4035 §4.6: Ignore AD from an upstream without a secure channel.
+// RFC 8945 §5.3.1: clearing it breaks a TSIG MAC, so a TSIG the client cannot verify goes with it.
+fn clear_ad(response: &mut Vec<u8>, tsig: Option<usize>) {
+    response[3] &= !0x20;
+    if let Some(start) = tsig {
+        let additionals = u16::from_be_bytes([response[10], response[11]]) - 1;
+        response[10..12].copy_from_slice(&additionals.to_be_bytes());
+        response.truncate(start);
+    }
+}
+
 /// Multiple forward Directives form one contiguous Plugin Chain segment.
 #[derive(Default)]
 pub struct Forward {
@@ -625,7 +646,7 @@ impl Plugin for Forward {
                         continue;
                     }
                 };
-                let (mut rcode, mut answer_count, mut preserve_tsig_response) = {
+                let (mut rcode, mut answer_count, mut preserve_tsig_response, mut tsig) = {
                     let response =
                         Message::parse(&wire[..exchange.len]).expect("proxy validated Response");
                     (
@@ -635,6 +656,7 @@ impl Plugin for Forward {
                             matches!(query_mode, QueryMode::Signed),
                             &wire[..exchange.len],
                         ),
+                        response.ad().then(|| final_tsig(&response)).flatten(),
                     )
                 };
                 // RFC 7871 §7.1.3: Keep the original REFUSED candidate when fallback fails.
@@ -665,6 +687,7 @@ impl Plugin for Forward {
                                 .expect("proxy validated ECS-free Response");
                             rcode = response.rcode();
                             answer_count = response.answer_count();
+                            tsig = response.ad().then(|| final_tsig(&response)).flatten();
                             preserve_tsig_response = should_preserve_tsig_response(
                                 matches!(query_mode, QueryMode::Signed),
                                 &wire[..exchange.len],
@@ -695,8 +718,7 @@ impl Plugin for Forward {
                 if use_refused_fallback {
                     // RFC 8945 §§4.3, 5.3.1: Rewriting the Response invalidates its TSIG MAC.
                     if !preserve_tsig_response {
-                        // RFC 4035 §4.6: Ignore AD from an upstream without a secure channel.
-                        cx.response[3] &= !0x20;
+                        clear_ad(cx.response, tsig);
                     }
                     // RFC 8945 §5.5: Listener clears AD if it re-signs this forwarded Response.
                     cx.metadata.mark_forwarded_response();
@@ -711,8 +733,7 @@ impl Plugin for Forward {
                 // RFC 8945 §§4.3, 5.3.1: Rewriting the Response invalidates its TSIG MAC.
                 // RFC 2535 §6.1: Clear AD from forwarded responses without transaction security.
                 if !preserve_tsig_response {
-                    // RFC 4035 §4.6: Ignore AD from an upstream without a secure channel.
-                    cx.response[3] &= !0x20;
+                    clear_ad(cx.response, tsig);
                 }
                 // RFC 8945 §5.5: Listener clears AD if it re-signs this forwarded Response.
                 cx.metadata.mark_forwarded_response();

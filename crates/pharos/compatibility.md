@@ -148,6 +148,7 @@
 - `forward { allow_special }` permits upstream resolution for `.test` and RFC 6303 reverse names. `forward` returns NXDOMAIN for `.invalid`; an earlier explicit file Zone retains precedence (RFC 6761 §§6.1, 6.2, 6.4).
 - `forward` supports `tls://`, `quic://` and `https://` Upstreams with `tls`, `tls_servername` and (for `https://`) `doh_method`; `grpc://` and `unix://` Upstreams fail setup. A non-2xx HTTP status from a DoH Upstream fails the exchange (RFC 8484 §4.2.1); CoreDNS accepts it. An `https://HOST/path` Upstream fails setup, as in CoreDNS: the request path is always `/dns-query` (issue #180). An `https://IP%NAME` zone sets the TLS server name; CoreDNS ignores it for HTTPS. Building a DoH request allocates in hyper, so the warm DoH path is not allocation-free. AD is also cleared on Responses from `tls://`, `quic://` and `https://` Upstreams (RFC 4035 §4.6, issue #110); CoreDNS preserves it. TLS server names are lowercased, so `tls://IP%Name` and `tls://IP%name` are one Upstream, likewise `quic://` and `https://`. A `quic://` Upstream uses one QUIC connection, so `max_idle_conns` does not apply to it (see the forward Plugin notes).
 - A `resolver` lookup whose TCP Response is still marked TC fails instead of using the partial addresses (RFC 2181 §9).
+- A Response to an unsigned forwarded Query that carries both a TSIG and AD reaches the client without either (RFC 4035 §4.6, RFC 8945 §5.3.1); CoreDNS relays both.
 - **Partial**: Without the optional `local` Plugin, cache/forward may send `localhost.` queries upstream rather than synthesize loopback/negative answers (RFC 6761 §6.3).
 
 ## header
@@ -623,5 +624,5 @@
 - `forward` clamps `max_connect_attempts` to 1–3 per upstream/transport; zero means one. Unsigned ECS Queries reserve one attempt for the RFC 7871 §7.3 retry. Configured three therefore allows only two ECS-bearing attempts (RFC 9520 §3.1; CoreDNS default is `2n`).
 - Mismatched upstream responses are discarded; if no valid response arrives, clients receive SERVFAIL rather than FORMERR (RFC 1035 §4.1.1).
 - ECS response FAMILY/SOURCE/ADDRESS are validated, longer SCOPE is accepted, outgoing SCOPE is zero, and REFUSED retries without ECS. TSIG-signed Queries are not rewritten and do not receive the ECS retry; SIG(0)-signed Queries do not receive the retry either (RFC 7871 §§6,7.1.3,7.3; RFC 7828 §3.2.1; RFC 2931 §3.1).
-- Cross-section repeated RRsets are relayed unchanged because RFC 2181 §5.5 is SHOULD NOT. Mixed-TTL RRsets are normalized to their lowest TTL.
+- Cross-section repeated RRsets are relayed unchanged because RFC 2181 §5.5 is SHOULD NOT. Mixed-TTL RRsets are normalized to their lowest TTL; TSIG Responses keep their TTLs.
 - UDP source sockets remain pooled and reuse ports for warmed zero-allocation forwarding; unpredictable source-port rotation remains deferred to issue #109 (RFC 5452 §9.2).
