@@ -220,6 +220,12 @@ impl<'a, B: MessageBuffer> MessageBuilder<'a, B> {
         result
     }
 
+    /// Returns whether the size limit was reached, after which nothing more is written.
+    #[must_use]
+    pub const fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
     /// Adds a Question. If it cannot fit, it is rolled back, TC is set, and writing stops.
     pub fn question(
         &mut self,

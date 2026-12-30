@@ -1530,34 +1530,47 @@ impl Zone {
             }
             // RFC 9471 §§3.1–3.3: Add available in-zone A and AAAA glue to referrals.
             // RFC 1034 §4.3.2: Referrals include available address glue.
+            let mut missing_glue = false;
             if let Some(cut) = cut {
-                // RFC 9471 §3.2: Include available in-zone glue for sibling nameservers.
-                for ns in zone.records_at(cut.owner.as_wire(), Type::NS) {
-                    if !contains(&ns.rdata, &zone.apex) {
-                        continue;
-                    }
-                    if let Ok(owner) = NameRef::parse(&ns.rdata, 0) {
-                        for kind in [Type::A, Type::AAAA] {
-                            write_set(
-                                &mut builder,
-                                zone,
-                                &ns.rdata,
-                                owner,
-                                kind,
-                                Section::Additional,
-                                dnssec,
-                            )?;
+                // RFC 9471 §3.2: Include available in-zone glue for sibling nameservers, after
+                // the in-domain glue that must not be crowded out (§3.1).
+                for in_domain in [true, false] {
+                    for ns in zone.records_at(cut.owner.as_wire(), Type::NS) {
+                        if !contains(&ns.rdata, &zone.apex)
+                            || contains(&ns.rdata, &cut.owner) != in_domain
+                        {
+                            continue;
+                        }
+                        if let Ok(owner) = NameRef::parse(&ns.rdata, 0) {
+                            for kind in [Type::A, Type::AAAA] {
+                                let found = write_set(
+                                    &mut builder,
+                                    zone,
+                                    &ns.rdata,
+                                    owner,
+                                    kind,
+                                    Section::Additional,
+                                    dnssec,
+                                )?;
+                                // RFC 9471 §3.1: TC marks in-domain glue that did not fit.
+                                missing_glue |= in_domain && found && builder.is_stopped();
+                            }
                         }
                     }
                 }
             }
             // RFC 9471 §3: pass on the alias target's glue with its delegation.
             if let Some(response) = referral {
+                // RFC 2181 §5.2: a Referral holds one NS RRset, so its first owner names the delegation.
+                let delegation = response.authorities().find(|ns| ns.rtype == Type::NS);
                 for rr in response
                     .additionals()
                     .filter(|rr| matches!(rr.rtype, Type::A | Type::AAAA))
                 {
                     copy_record(&mut builder, Section::Additional, rr)?;
+                    // RFC 9471 §3.1: TC marks in-domain glue that did not fit.
+                    missing_glue |= builder.is_stopped()
+                        && delegation.is_some_and(|ns| rr.name.is_subdomain_of(ns.name));
                 }
             }
             // RFC 6672 §3.2: Add useful Additional records from local zone data when available.
@@ -1630,7 +1643,11 @@ impl Zone {
                     }
                 }
             }
-            let _ = builder.finish();
+            let wire = builder.finish();
+            if missing_glue {
+                // RFC 1035 §4.1.1: TC.
+                wire[2] |= 0x02;
+            }
             Ok(())
         })();
         result.map_or_else(Outcome::Error, |()| Outcome::Response)

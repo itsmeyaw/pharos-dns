@@ -511,6 +511,7 @@
 - SOA serial zero is accepted on initial load and reload (RFC 1982 §7); CoreDNS's file loader uses zero as its initial no-change sentinel.
 - Overlong DNAME substitution returns YXDOMAIN with one DNAME and no Self Lookup (RFC 6672 §2.2). The earlier Pharos path returned SERVFAIL and could recurse through Self Lookup.
 - Zone RRset TTLs are normalized to the minimum, duplicate RRs are suppressed, and available sibling nameserver glue is included (RFC 2181 §§5.1–5.2; RFC 9471 §3.2).
+- A Referral whose in-domain glue does not fit sets TC, whether Pharos built it or relays it; sibling glue is written after it and left out without TC (RFC 9471 §§3.1–3.2). CoreDNS v1.15.0 `request.Scrub` drops Additional records without setting TC.
 - An optional Additional RRset that does not fit is omitted whole, never cut short (RFC 2181 §9); CoreDNS v1.15.0 can return part of one. When trimming a Response whose Additional RRsets interleave (or exceed 64 runs) and hold over 128 records, Pharos drops the whole Additional section instead of comparing them.
 
 - **Cache**

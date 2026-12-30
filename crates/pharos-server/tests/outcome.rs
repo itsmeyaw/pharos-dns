@@ -628,15 +628,23 @@ fn scrubbed(mut response: Vec<u8>) -> Vec<u8> {
 }
 
 // RFC 2181 §9: an optional Additional RRset is omitted whole, without TC.
+// RFC 9471 §3.1: a Referral sets TC when in-domain glue does not fit; sibling glue is optional.
 #[test]
-fn truncation_omits_whole_additional_rrsets() {
-    let response = scrubbed(response_with_glue(false, "child.example."));
-    let message = Message::parse(&response).unwrap();
-    assert!(!message.tc());
-    assert_eq!(message.additional_count(), 2);
-    assert!(
-        message
-            .additionals()
-            .all(|rr| rr.name.to_string().starts_with("ns1."))
-    );
+fn truncation_omits_whole_additional_rrsets_and_flags_missing_in_domain_glue() {
+    for (referral, server_zone, tc) in [
+        (false, "child.example.", false),
+        (true, "child.example.", true),
+        (true, "sibling.example.", false),
+    ] {
+        let response = scrubbed(response_with_glue(referral, server_zone));
+        let message = Message::parse(&response).unwrap();
+        assert_eq!(message.tc(), tc, "{referral} {server_zone}");
+        assert_eq!(message.additional_count(), 2, "{referral} {server_zone}");
+        assert!(
+            message
+                .additionals()
+                .all(|rr| rr.name.to_string().starts_with("ns1.")),
+            "{referral} {server_zone}"
+        );
+    }
 }

@@ -101,7 +101,7 @@ pub fn typify_response(message: Option<&Message<'_>>, now: i64) -> ResponseType 
     for rr in message.authorities() {
         soa |= rr.rtype == Type::SOA;
         // RFC 2308 §2.2: behind a CNAME, only NS at or above the target refers it onwards.
-        ns |= rr.rtype == Type::NS && alias.is_none_or(|target| at_or_below(target, rr.name));
+        ns |= rr.rtype == Type::NS && alias.is_none_or(|target| target.is_subdomain_of(rr.name));
     }
     if soa && rcode == Rcode::NOERROR {
         ResponseType::NoData
@@ -135,19 +135,6 @@ fn bare_alias_target<'a>(message: &Message<'a>) -> Option<NameRef<'a>> {
         }
     }
     target
-}
-
-// RFC 4343 §3: compare labels without regard to ASCII case.
-fn at_or_below(name: NameRef<'_>, zone: NameRef<'_>) -> bool {
-    name.labels()
-        .count()
-        .checked_sub(zone.labels().count())
-        .is_some_and(|extra| {
-            name.labels()
-                .skip(extra)
-                .zip(zone.labels())
-                .all(|(left, right)| left.eq_ignore_ascii_case(right))
-        })
 }
 
 // RFC 4034 §3.1.5 and RFC 1982 §3.2: compare RRSIG times with 32-bit serial arithmetic.

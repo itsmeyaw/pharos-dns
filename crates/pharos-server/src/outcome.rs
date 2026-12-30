@@ -293,6 +293,7 @@ fn scrub(
         counts[2] = authority_count;
         counts[3] = 0;
     }
+    let mut missing_glue = false;
     if !required_truncated && counts[3] < original[3] {
         // RFC 2181 §9: an optional Additional RRset split by the cutoff is omitted whole.
         let start = message
@@ -308,9 +309,10 @@ fn scrub(
             .additionals()
             .take_while(|record| record.rdata_offset + record.rdata.len() <= end)
             .count() as u16;
+        missing_glue = omits_in_domain_glue(message, counts[3]);
     }
     // RFC 2181 §9 and RFC 4035 §3.1.1: optional Additional omissions alone do not set TC.
-    let truncated = counts[1..3] != original[1..3];
+    let truncated = missing_glue || counts[1..3] != original[1..3];
     let existing_options_len = existing.map(|opt| opt.options().as_bytes().len());
     if response_opt.is_some() {
         counts[3] += 1;
@@ -410,6 +412,25 @@ fn rrset_key<'a>(record: &pharos_proto::Record<'a>) -> RrsetKey<'a> {
             _ => 0,
         },
     }
+}
+
+// RFC 9471 §3.1: a Referral must set TC when in-domain glue does not fit.
+fn omits_in_domain_glue(message: Message<'_>, kept: u16) -> bool {
+    // RFC 2181 §5.2: a Referral holds one NS RRset, so its first owner names the delegation.
+    let Some(delegation) = message.authorities().find(|rr| rr.rtype == Type::NS) else {
+        return false;
+    };
+    let qtype = message.questions().next().map(|question| question.qtype);
+    message.rcode() == Rcode::NOERROR
+        && message.answers().all(|rr| {
+            Some(rr.rtype) != qtype && matches!(rr.rtype, Type::CNAME | Type::DNAME | Type::RRSIG)
+        })
+        && !message.authorities().any(|rr| rr.rtype == Type::SOA)
+        && message
+            .additionals()
+            .skip(usize::from(kept))
+            .filter(|rr| matches!(rr.rtype, Type::A | Type::AAAA))
+            .any(|glue| glue.name.is_subdomain_of(delegation.name))
 }
 
 // RFC 2181 §9: Contiguous RRsets cannot overlap; only a key seen on both sides of the cutoff can

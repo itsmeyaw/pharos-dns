@@ -466,6 +466,21 @@ impl<'a> NameRef<'a> {
         wire.push(0);
         Name { wire }
     }
+
+    // RFC 4343 §3: compare labels without regard to ASCII case.
+    /// Returns whether this name is at or below `domain`.
+    #[must_use]
+    pub fn is_subdomain_of(&self, domain: NameRef<'_>) -> bool {
+        self.labels()
+            .count()
+            .checked_sub(domain.labels().count())
+            .is_some_and(|extra| {
+                self.labels()
+                    .skip(extra)
+                    .zip(domain.labels())
+                    .all(|(left, right)| left.eq_ignore_ascii_case(right))
+            })
+    }
 }
 
 /// One physical part of a validated name encoding.
