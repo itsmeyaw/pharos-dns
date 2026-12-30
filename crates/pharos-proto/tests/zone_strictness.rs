@@ -388,3 +388,26 @@ fn query_and_meta_type_codes_are_rejected_as_zone_data() {
         assert!(zone(text).is_ok(), "{text}");
     }
 }
+
+// RFC 4034 §5.1.4, RFC 4509 §2.2, RFC 6605 §2: SHA-1, SHA-256 and SHA-384 digests are fixed.
+#[test]
+fn ds_format_digests_have_the_length_of_their_type() {
+    for rtype in [Type::DS, Type::CDS, Type::DLV, Type::TA] {
+        for (digest_type, len) in [(1, 20), (2, 32), (4, 48)] {
+            for wrong in [1, len - 1, len + 1] {
+                let digest = "AB".repeat(wrong);
+                let fields = ["1", "8", &digest_type.to_string(), &digest];
+                assert!(parse(rtype, &fields).is_err(), "{rtype} {fields:?}");
+                let wire = format!("000108{digest_type:02x}{digest}");
+                let size = (wire.len() / 2).to_string();
+                let generic = [r"\#", &size, &wire];
+                assert!(parse(rtype, &generic).is_err(), "{rtype} {generic:?}");
+            }
+            let digest = "AB".repeat(len);
+            let fields = ["1", "8", &digest_type.to_string(), &digest];
+            assert!(parse(rtype, &fields).is_ok(), "{rtype} {fields:?}");
+        }
+    }
+    // RFC 8078 §4: the CDS delete signal uses digest type 0.
+    assert!(parse(Type::CDS, &["0", "0", "0", "00"]).is_ok());
+}

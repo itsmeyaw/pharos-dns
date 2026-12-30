@@ -145,11 +145,11 @@ fn legacy_security_and_opaque_data() {
     }
     for ty in [Type::DLV, Type::TA] {
         assert_eq!(
-            parse(ty, &["1", "RSASHA256", "2", "AABB"]).unwrap(),
-            [0, 1, 8, 2, 0xaa, 0xbb],
+            parse(ty, &["1", "RSASHA256", "0", "AABB"]).unwrap(),
+            [0, 1, 8, 0, 0xaa, 0xbb],
             "{ty}"
         );
-        assert_eq!(parse(ty, &["1", "8", "2"]).unwrap(), [0, 1, 8, 2], "{ty}");
+        assert_eq!(parse(ty, &["1", "8", "0"]).unwrap(), [0, 1, 8, 0], "{ty}");
     }
     assert_eq!(
         parse(

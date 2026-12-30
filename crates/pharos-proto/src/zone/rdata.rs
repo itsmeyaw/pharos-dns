@@ -303,10 +303,7 @@ fn parse_rdata_inner(
             let digest_type = num!(2, number(fields[2]))?;
             out.push(digest_type);
             let digest = at!(hex_error_index(fields, 3), hex(&fields[3..].concat()))?;
-            // RFC 4509 §2.2: SHA-256 DS digest is exactly 32 octets.
-            if digest_type == 2 && digest.len() != 32 {
-                return Err("SHA-256 DS digest must be 32 octets".into());
-            }
+            ds_digest_length(digest_type, digest.len())?;
             out.extend(digest);
         }
         // RFC 4034 §2.2: DNSKEY flags are decimal and its public key uses Base64 presentation.
@@ -519,6 +516,24 @@ fn parse_rdata_inner(
     Ok(out)
 }
 
+// Checked when zone text creates the record; wire parsing keeps what it receives.
+fn ds_digest_length(digest_type: u8, len: usize) -> Result<(), String> {
+    // RFC 4034 §5.1.4, RFC 4509 §2.2 and RFC 6605 §2: SHA-1, SHA-256 and SHA-384 digest sizes.
+    let expected = match digest_type {
+        1 => 20,
+        2 => 32,
+        4 => 48,
+        _ => return Ok(()),
+    };
+    if len == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "DS digest type {digest_type} must be {expected} octets"
+        ))
+    }
+}
+
 // RFC 3597 §5: known RDATA is unpacked and re-encoded in its type's wire format.
 fn generic_rdata(rtype: Type, data: &[u8]) -> Result<Vec<u8>, String> {
     // RFC 7477 §2.1.1.2: CSYNC has two defined flags and needs a bitmap block.
@@ -544,6 +559,10 @@ fn generic_rdata(rtype: Type, data: &[u8]) -> Result<Vec<u8>, String> {
         if data.len() < 18 || expected.is_some_and(|size| data.len() - 6 != size) {
             return Err("invalid generic ZONEMD digest length".into());
         }
+    }
+    // RFC 4431 §2: DLV and TA share the DS layout, so the same digest lengths apply.
+    if matches!(rtype, Type::DS | Type::CDS | Type::DLV | Type::TA) && data.len() >= 4 {
+        ds_digest_length(data[3], data.len() - 4)?;
     }
     // Fields are integers, names, character strings, addresses, bitmaps, or opaque tails.
     let layout: &[u8] = match rtype.0 {
