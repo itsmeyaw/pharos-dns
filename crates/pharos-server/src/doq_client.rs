@@ -79,6 +79,9 @@ impl DoqClient {
         transport.max_concurrent_bidi_streams(VarInt::from_u32(0));
         transport.max_concurrent_uni_streams(VarInt::from_u32(0));
         transport.datagram_receive_buffer_size(None);
+        // RFC 9250 §5.4: pad Queries at the QUIC packet level, so their size does not show.
+        // RFC 9000 §19.1: pad datagrams to the MTU with PADDING frames.
+        transport.pad_to_mtu(true);
         // RFC 9250 §4.4: Configure an idle timeout for DoQ connections.
         transport.max_idle_timeout(IdleTimeout::try_from(idle).ok());
         // RFC 9250 §5.8: one Response, at most 65535 octets plus its length, may be buffered per stream.
