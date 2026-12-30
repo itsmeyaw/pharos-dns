@@ -3,7 +3,9 @@
 
 use pharos_corefile::{configure, parse};
 use pharos_plugins::{Chain, directives};
-use pharos_proto::{Class, Message, MessageBuilder, Name, NameRef, Rcode, Section, Type};
+use pharos_proto::{
+    Class, Message, MessageBuilder, Name, NameRef, Rcode, Section, TsigAlgorithm, TsigKey, Type,
+};
 use pharos_server::{Context, Metadata, Next, Outcome, Plugin, Protocol, Transport};
 
 struct AliasChain(pharos_plugins::rewrite::Rewrite, &'static str);
@@ -1072,6 +1074,91 @@ async fn ttl_rewrite_keeps_rrsig_ttls_per_covered_type() {
             .collect::<Vec<_>>(),
         [30, 30, 20]
     );
+}
+
+// An A record at TTL 60 under a TSIG, as `forward` relays a signed Upstream Response.
+fn signed_response(query: Message<'_>) -> Vec<u8> {
+    let q = query.questions().next().unwrap();
+    let mut wire = Vec::with_capacity(512);
+    // Sign as a Query and set QR afterwards: only the bytes matter here.
+    let mut builder = MessageBuilder::new(&mut wire, 512, query.id(), 0x0180).unwrap();
+    builder.question(q.name, q.qtype, q.qclass).unwrap();
+    builder
+        .record(
+            Section::Answer,
+            q.name,
+            Type::A,
+            Class::IN,
+            60,
+            &[192, 0, 2, 1],
+        )
+        .unwrap();
+    let _ = builder.finish();
+    let key = TsigKey::new(
+        "key.example.".parse().unwrap(),
+        TsigAlgorithm::Sha256,
+        b"secret",
+    );
+    key.sign(&mut wire, 1_700_000_000, 300, None).unwrap();
+    wire[2] |= 0x80;
+    wire
+}
+
+struct Signed;
+impl Next for Signed {
+    async fn run(self, cx: &mut Context<'_, '_>) -> Outcome {
+        let wire = signed_response(cx.query);
+        cx.response.extend_from_slice(&wire);
+        Outcome::Response
+    }
+}
+
+async fn serve_signed(rules: &str) -> (Vec<u8>, Vec<u8>) {
+    let config = format!(".:53 {{\n {rules}\n}}");
+    let chain = configure::<Chain>(&parse("Corefile", &config).unwrap(), directives())
+        .unwrap()
+        .remove(0)
+        .config;
+    let root: Name = ".".parse().unwrap();
+    let wire = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x07example\x03com\0\0\x01\0\x01";
+    let mut response = Vec::with_capacity(512);
+    let mut slots = [];
+    let mut cx = Context {
+        query: Message::parse(wire).unwrap(),
+        client: "127.0.0.1:1234".parse().unwrap(),
+        local: "127.0.0.1:53".parse().unwrap(),
+        transport: Transport::Dns,
+        protocol: Protocol::Udp,
+        domain: &root,
+        metadata: Metadata::new(&mut slots),
+        response: &mut response,
+        max_response_size: 512,
+    };
+    let rewrite = chain.rewrite.as_ref().unwrap();
+    assert_eq!(rewrite.serve(&mut cx, Signed).await, Outcome::Response);
+    let received = signed_response(Message::parse(wire).unwrap());
+    (response, received)
+}
+
+#[tokio::test]
+async fn ttl_rewrite_leaves_a_signed_response_unchanged() {
+    // RFC 8945 §5.5: the MAC covers every TTL, so the Response stays byte-identical.
+    let (sent, received) = serve_signed("rewrite ttl example.com. 30").await;
+    assert_eq!(sent, received);
+}
+
+#[tokio::test]
+async fn ttl_rewrite_never_changes_the_tsig_ttl() {
+    let (sent, _) = serve_signed(
+        "rewrite continue name example.com. internal.example.\n rewrite ttl internal.example. 30",
+    )
+    .await;
+    let message = Message::parse(&sent).unwrap();
+    // The name rule changed the Query, so the MAC cannot hold and the TTL rule applies.
+    assert_eq!(message.answers().next().unwrap().ttl, 30);
+    // RFC 8945 §4.2: the TSIG TTL is 0.
+    let tsig = message.additionals().find(|rr| rr.rtype == Type::TSIG);
+    assert_eq!(tsig.unwrap().ttl, 0);
 }
 
 #[tokio::test]
