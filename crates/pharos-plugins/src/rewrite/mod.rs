@@ -2702,10 +2702,10 @@ impl Plugin for Rewrite {
             for _ in 0..records.max(1) {
                 new = rewrite_rcode(new);
             }
-            // RFC 8945 §5.5: the MAC covers every TTL, so TTL rules leave the signed Response alone.
+            // RFC 8945 §5.5, RFC 2931 §3.1: the signature covers every TTL, so TTL rules leave the Response alone.
             if !query_rewritten
                 && new == response.rcode().0
-                && response.additionals().any(|rr| rr.rtype == Type::TSIG)
+                && crate::proxy::has_transaction_security(&response)
             {
                 return outcome;
             }

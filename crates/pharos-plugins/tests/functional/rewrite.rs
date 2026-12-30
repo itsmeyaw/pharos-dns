@@ -1076,8 +1076,8 @@ async fn ttl_rewrite_keeps_rrsig_ttls_per_covered_type() {
     );
 }
 
-// An A record at TTL 60 under a TSIG, as `forward` relays a signed Upstream Response.
-fn signed_response(query: Message<'_>) -> Vec<u8> {
+// An A record at TTL 60 under a TSIG or SIG(0), as `forward` relays a signed Upstream Response.
+fn signed_response(query: Message<'_>, sig0: bool) -> Vec<u8> {
     let q = query.questions().next().unwrap();
     let mut wire = Vec::with_capacity(512);
     // Sign as a Query and set QR afterwards: only the bytes matter here.
@@ -1094,26 +1094,34 @@ fn signed_response(query: Message<'_>) -> Vec<u8> {
         )
         .unwrap();
     let _ = builder.finish();
-    let key = TsigKey::new(
-        "key.example.".parse().unwrap(),
-        TsigAlgorithm::Sha256,
-        b"secret",
-    );
-    key.sign(&mut wire, 1_700_000_000, 300, None).unwrap();
+    if sig0 {
+        // RFC 2931 §3.1: a root SIG RR with Type Covered 0, a root signer and four signature octets.
+        wire[11] += 1;
+        wire.extend_from_slice(&[0, 0, 24, 0, 255, 0, 0, 0, 0, 0, 23]);
+        wire.extend_from_slice(&[0; 19]);
+        wire.extend_from_slice(&[1; 4]);
+    } else {
+        let key = TsigKey::new(
+            "key.example.".parse().unwrap(),
+            TsigAlgorithm::Sha256,
+            b"secret",
+        );
+        key.sign(&mut wire, 1_700_000_000, 300, None).unwrap();
+    }
     wire[2] |= 0x80;
     wire
 }
 
-struct Signed;
+struct Signed(bool);
 impl Next for Signed {
     async fn run(self, cx: &mut Context<'_, '_>) -> Outcome {
-        let wire = signed_response(cx.query);
+        let wire = signed_response(cx.query, self.0);
         cx.response.extend_from_slice(&wire);
         Outcome::Response
     }
 }
 
-async fn serve_signed(rules: &str) -> (Vec<u8>, Vec<u8>) {
+async fn serve_signed(rules: &str, sig0: bool) -> (Vec<u8>, Vec<u8>) {
     let config = format!(".:53 {{\n {rules}\n}}");
     let chain = configure::<Chain>(&parse("Corefile", &config).unwrap(), directives())
         .unwrap()
@@ -1135,22 +1143,28 @@ async fn serve_signed(rules: &str) -> (Vec<u8>, Vec<u8>) {
         max_response_size: 512,
     };
     let rewrite = chain.rewrite.as_ref().unwrap();
-    assert_eq!(rewrite.serve(&mut cx, Signed).await, Outcome::Response);
-    let received = signed_response(Message::parse(wire).unwrap());
+    assert_eq!(
+        rewrite.serve(&mut cx, Signed(sig0)).await,
+        Outcome::Response
+    );
+    let received = signed_response(Message::parse(wire).unwrap(), sig0);
     (response, received)
 }
 
 #[tokio::test]
 async fn ttl_rewrite_leaves_a_signed_response_unchanged() {
-    // RFC 8945 §5.5: the MAC covers every TTL, so the Response stays byte-identical.
-    let (sent, received) = serve_signed("rewrite ttl example.com. 30").await;
-    assert_eq!(sent, received);
+    // RFC 8945 §5.5, RFC 2931 §3.1: the signature covers every TTL, so the Response stays byte-identical.
+    for sig0 in [false, true] {
+        let (sent, received) = serve_signed("rewrite ttl example.com. 30", sig0).await;
+        assert_eq!(sent, received, "sig0: {sig0}");
+    }
 }
 
 #[tokio::test]
 async fn ttl_rewrite_never_changes_the_tsig_ttl() {
     let (sent, _) = serve_signed(
         "rewrite continue name example.com. internal.example.\n rewrite ttl internal.example. 30",
+        false,
     )
     .await;
     let message = Message::parse(&sent).unwrap();
