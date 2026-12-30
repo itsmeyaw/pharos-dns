@@ -1190,3 +1190,51 @@ async fn coredns_secondary_receives_plugin_axfr_stream() {
     assert!(saw_unsigned.load(std::sync::atomic::Ordering::SeqCst));
     primary.shutdown().await.unwrap();
 }
+
+async fn serve_transfer<C: Chain>(domain: &str, chain: C) -> Listener {
+    let key = ListenerKey {
+        transport: Transport::Dns,
+        address: "127.0.0.1:53".parse().unwrap(),
+    };
+    let mut router = Router::default();
+    router.add(key, domain.parse().unwrap(), Some(chain), vec![]);
+    Listener::bind("127.0.0.1:0".parse().unwrap(), Server::new(router, key))
+        .await
+        .unwrap()
+}
+
+async fn exchange(socket: &mut TcpStream, query: &[u8]) {
+    socket.write_u16(query.len() as u16).await.unwrap();
+    socket.write_all(query).await.unwrap();
+}
+
+async fn receive(socket: &mut TcpStream) -> Vec<u8> {
+    let length = timeout(Duration::from_secs(3), socket.read_u16())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut wire = vec![0; usize::from(length)];
+    socket.read_exact(&mut wire).await.unwrap();
+    wire
+}
+
+// RFC 5936 §2.2.1: a server not authoritative for the Zone answers NOTAUTH.
+#[tokio::test]
+async fn transfer_query_matching_no_server_block_is_notauth() {
+    let listener = serve_transfer("b.", Transfer).await;
+    let mut socket = TcpStream::connect(listener.local_addr()).await.unwrap();
+    for (qtype, rcode) in [
+        (252, Rcode::NOTAUTH),
+        (251, Rcode::NOTAUTH),
+        (1, Rcode::REFUSED),
+    ] {
+        let query = [
+            0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, qtype, 0, 1,
+        ];
+        exchange(&mut socket, &query).await;
+        let wire = receive(&mut socket).await;
+        assert_eq!(Message::parse(&wire).unwrap().rcode(), rcode, "{qtype}");
+    }
+    drop(socket);
+    listener.shutdown().await.unwrap();
+}

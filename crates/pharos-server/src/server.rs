@@ -619,6 +619,16 @@ impl<C: Chain> Server<C> {
             } else if query.opcode() == pharos_proto::Opcode::UPDATE {
                 // RFC 2136 §3.1.1: UPDATE outside server authority gets NOTAUTH.
                 Outcome::Unanswered(Rcode::NOTAUTH)
+            } else if query.opcode() == pharos_proto::Opcode::QUERY
+                && query.questions().next().is_some_and(|question| {
+                    matches!(
+                        question.qtype,
+                        pharos_proto::Type::AXFR | pharos_proto::Type::IXFR
+                    )
+                })
+            {
+                // RFC 5936 §2.2.1: a server not authoritative for the Zone answers NOTAUTH.
+                Outcome::Unanswered(Rcode::NOTAUTH)
             } else {
                 // RFC 5936 §4.1.2: Reply to AXFR for an unavailable zone without closing TCP.
                 // RFC 1035 §4.1.1: REFUSED means the server declines the requested operation.
