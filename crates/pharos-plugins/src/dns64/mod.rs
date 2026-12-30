@@ -11,7 +11,7 @@ use std::{
 };
 
 use pharos_corefile::{Cursor, Error};
-use pharos_proto::{Class, Message, MessageBuilder, Opcode, Rcode, Rdata, Section, Type};
+use pharos_proto::{Class, Message, MessageBuilder, Opcode, Rcode, Rdata, Record, Section, Type};
 use pharos_server::{Context, Error as ServerError, Next, Outcome, Plugin, Protocol};
 
 #[derive(Debug)]
@@ -114,6 +114,52 @@ fn is_excluded_aaaa(rdata: &[u8]) -> bool {
     Ipv6Addr::from(bytes).to_ipv4_mapped().is_some()
 }
 
+// RFC 6147 §§5.3.2–5.3.3: other records are returned unchanged.
+fn copy_record(
+    builder: &mut MessageBuilder<'_, Vec<u8>>,
+    section: Section,
+    rr: &Record<'_>,
+) -> Result<(), ServerError> {
+    let written = match rr.data() {
+        Ok(data) => builder.record_with(section, rr.name, rr.rtype, rr.class, rr.ttl, |writer| {
+            data.write(writer)
+        }),
+        // RFC 3597 §4: RDATA without names holds no compression pointer, so its octets can move.
+        Err(_) if has_no_names(rr.rtype) => {
+            builder.record(section, rr.name, rr.rtype, rr.class, rr.ttl, rr.rdata)
+        }
+        Err(_) if section == Section::Answer => return Err(ServerError::InvalidQuery),
+        // RFC 3597 §4: a pointer in moved RDATA would dangle; leave the record out.
+        Err(_) => return Ok(()),
+    };
+    written.map(drop).map_err(ServerError::Build)
+}
+
+// The types `Record::data` can reject whose RDATA holds no domain name.
+fn has_no_names(rtype: Type) -> bool {
+    matches!(
+        rtype,
+        Type::A
+            | Type::AAAA
+            | Type::TXT
+            | Type::HINFO
+            | Type::CAA
+            | Type::URI
+            | Type::DS
+            | Type::CDS
+            | Type::DNSKEY
+            | Type::CDNSKEY
+            | Type::NSEC3
+            | Type::NSEC3PARAM
+            | Type::TLSA
+            | Type::SSHFP
+            | Type::ZONEMD
+            | Type::EUI48
+            | Type::EUI64
+            | Type::CSYNC
+    )
+}
+
 fn filter_excluded_aaaa(cx: &mut Context<'_, '_>, original_wire: &[u8]) -> Result<(), ServerError> {
     let original = Message::parse(original_wire).map_err(|_| ServerError::InvalidQuery)?;
     let max = cx.max_response_size.max(512);
@@ -141,12 +187,7 @@ fn filter_excluded_aaaa(cx: &mut Context<'_, '_>, original_wire: &[u8]) -> Resul
             if section == Section::Answer && rr.rtype == Type::AAAA && is_excluded_aaaa(rr.rdata) {
                 continue;
             }
-            let data = rr.data().map_err(|_| ServerError::InvalidQuery)?;
-            builder
-                .record_with(section, rr.name, rr.rtype, rr.class, rr.ttl, |writer| {
-                    data.write(writer)
-                })
-                .map_err(ServerError::Build)?;
+            copy_record(&mut builder, section, &rr)?;
         }
     }
     let _ = builder.finish();
@@ -324,17 +365,7 @@ impl Plugin for Dns64 {
                             .map_err(ServerError::Build)?;
                     } else {
                         // RFC 6147 §5.3.3: Re-encode non-A Answer records, no AAAA synthesis.
-                        let data = rr.data().map_err(|_| ServerError::InvalidQuery)?;
-                        builder
-                            .record_with(
-                                Section::Answer,
-                                rr.name,
-                                rr.rtype,
-                                rr.class,
-                                rr.ttl,
-                                |writer| data.write(writer),
-                            )
-                            .map_err(ServerError::Build)?;
+                        copy_record(&mut builder, Section::Answer, &rr)?;
                     }
                 }
             }
@@ -346,12 +377,7 @@ impl Plugin for Dns64 {
                 // RFC 6147 §5.3.2: Do not synthesize records in the Additional section.
                 for rr in records {
                     // RFC 9460 §4.2.1: DNS64 leaves SvcParam IP hints unchanged.
-                    let data = rr.data().map_err(|_| ServerError::InvalidQuery)?;
-                    builder
-                        .record_with(section, rr.name, rr.rtype, rr.class, rr.ttl, |writer| {
-                            data.write(writer)
-                        })
-                        .map_err(ServerError::Build)?;
+                    copy_record(&mut builder, section, &rr)?;
                 }
             }
             let _ = builder.finish();

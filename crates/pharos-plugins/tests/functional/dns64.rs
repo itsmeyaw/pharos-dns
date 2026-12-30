@@ -7,7 +7,11 @@ use pharos_proto::{Class, Message, MessageBuilder, Name, NameRef, Rcode, Section
 use pharos_server::{
     Action, Context, Error, Handler, Metadata, Next, Outcome, Plugin, Protocol, Transport,
 };
-use std::net::Ipv6Addr;
+use std::{
+    net::Ipv6Addr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 struct ScriptedChain {
     dns64: pharos_plugins::dns64::Dns64,
@@ -994,4 +998,231 @@ async fn dns64_cname_cycle_returns_server_error_at_the_hop_limit() {
         Action::Respond
     );
     assert_eq!(Message::parse(&response).unwrap().rcode(), Rcode::SERVFAIL);
+}
+
+type Rr = (Section, &'static str, Type, Vec<u8>);
+
+enum Reply {
+    Wire(u16, Vec<Rr>),
+    Unanswered(Rcode),
+    NoNext,
+}
+
+/// Answers one lookup: the delay in seconds, then the reply.
+type Script = fn(&str, Type) -> (u64, Reply);
+
+struct Backend {
+    dns64: pharos_plugins::dns64::Dns64,
+    script: Script,
+    lookups: Arc<Mutex<Vec<(String, Type)>>>,
+}
+
+impl pharos_server::Chain for Backend {
+    async fn serve(&self, cx: &mut Context<'_, '_>) -> Outcome {
+        self.dns64.serve(cx, BackendNext(self)).await
+    }
+    fn is_empty(&self) -> bool {
+        false
+    }
+}
+
+struct BackendNext<'a>(&'a Backend);
+impl Next for BackendNext<'_> {
+    async fn run(self, cx: &mut Context<'_, '_>) -> Outcome {
+        let question = cx.query.questions().next().unwrap();
+        let name = question.name.to_string();
+        self.0
+            .lookups
+            .lock()
+            .unwrap()
+            .push((name.clone(), question.qtype));
+        let (delay, reply) = (self.0.script)(&name, question.qtype);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+        }
+        let (rcode, records) = match reply {
+            Reply::Wire(rcode, records) => (rcode, records),
+            Reply::Unanswered(code) => return Outcome::Unanswered(code),
+            Reply::NoNext => return Outcome::Error(Error::NoNextPlugin),
+        };
+        let mut builder =
+            MessageBuilder::new(cx.response, 4096, cx.query.id(), 0x8180 | rcode).unwrap();
+        builder
+            .question(question.name, question.qtype, question.qclass)
+            .unwrap();
+        for (section, owner, rtype, rdata) in records {
+            let owner: Name = owner.parse().unwrap();
+            builder
+                .record_with(
+                    section,
+                    owner.as_name_ref(),
+                    rtype,
+                    Class::IN,
+                    60,
+                    |writer| writer.write_bytes(&rdata),
+                )
+                .unwrap();
+        }
+        let _ = builder.finish();
+        Outcome::Response
+    }
+}
+
+fn an(owner: &'static str, rtype: Type, rdata: &[u8]) -> Rr {
+    (Section::Answer, owner, rtype, rdata.to_vec())
+}
+
+fn target(name: &str) -> Vec<u8> {
+    name.parse::<Name>().unwrap().as_wire().to_vec()
+}
+
+fn cname(owner: &'static str, to: &str) -> Rr {
+    an(owner, Type::CNAME, &target(to))
+}
+
+fn soa(owner: &'static str) -> Rr {
+    (Section::Authority, owner, Type::SOA, vec![0; 22])
+}
+
+const WKP_8888: [u8; 16] = [0, 100, 255, 155, 0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8];
+
+struct Asked {
+    response: Vec<u8>,
+    lookups: Vec<(String, Type)>,
+}
+
+impl Asked {
+    fn message(&self) -> Message<'_> {
+        Message::parse(&self.response).unwrap()
+    }
+
+    fn answers(&self) -> Vec<(String, Type, Vec<u8>)> {
+        self.message()
+            .answers()
+            .map(|rr| (rr.name.to_string(), rr.rtype, rr.rdata.to_vec()))
+            .collect()
+    }
+
+    fn types(&self) -> Vec<Type> {
+        self.message().answers().map(|rr| rr.rtype).collect()
+    }
+}
+
+async fn ask(dns64: &str, script: Script, name: &str, qtype: Type) -> Asked {
+    let text = format!(".:53 {{\n {dns64}\n}}");
+    let blocks = parse("Corefile", &text).unwrap();
+    let mut config = configure::<Chain>(&blocks, directives())
+        .unwrap()
+        .remove(0)
+        .config;
+    let lookups = Arc::new(Mutex::new(Vec::new()));
+    let backend = Backend {
+        dns64: config.dns64.take().unwrap(),
+        script,
+        lookups: Arc::clone(&lookups),
+    };
+    let key = pharos_server::ListenerKey {
+        transport: Transport::Dns,
+        address: "127.0.0.1:53".parse().unwrap(),
+    };
+    let mut router = pharos_server::Router::default();
+    router.add(key, ".".parse().unwrap(), Some(backend), vec![]);
+    let server = pharos_server::Server::new(router, key);
+    let name: Name = name.parse().unwrap();
+    let mut wire = Vec::with_capacity(512);
+    let mut builder = MessageBuilder::new(&mut wire, 512, 42, 0x100).unwrap();
+    builder
+        .question(name.as_name_ref(), qtype, Class::IN)
+        .unwrap();
+    let _ = builder.finish();
+    let mut response = Vec::with_capacity(65535);
+    let peer = "[::1]:1234".parse().unwrap();
+    assert_eq!(
+        server
+            .handle(&wire, peer, Protocol::Udp, &mut response)
+            .await,
+        Action::Respond
+    );
+    let lookups = lookups.lock().unwrap().clone();
+    Asked { response, lookups }
+}
+
+#[tokio::test]
+async fn undecodable_records_without_names_are_copied_unchanged() {
+    let asked = ask(
+        "dns64",
+        |_, qtype| {
+            if qtype == Type::AAAA {
+                return (0, Reply::Wire(0, vec![]));
+            }
+            // RFC 1035 §3.3.14: a TXT length octet that runs past RDLENGTH is malformed.
+            let bad_txt = [9, b'a'];
+            (
+                0,
+                Reply::Wire(
+                    0,
+                    vec![
+                        an("a.example.", Type::A, &[8, 8, 8, 8]),
+                        (
+                            Section::Authority,
+                            "a.example.",
+                            Type::TXT,
+                            bad_txt.to_vec(),
+                        ),
+                        (Section::Additional, "a.example.", Type::A, vec![1]),
+                    ],
+                ),
+            )
+        },
+        "a.example.",
+        Type::AAAA,
+    )
+    .await;
+    let message = asked.message();
+    assert_eq!(message.rcode(), Rcode::NOERROR);
+    assert_eq!(message.answers().next().unwrap().rdata, WKP_8888);
+    assert_eq!(message.authorities().next().unwrap().rdata, [9, b'a']);
+    assert_eq!(message.additionals().next().unwrap().rdata, [1]);
+}
+
+#[tokio::test]
+async fn undecodable_records_with_names_are_left_out_of_authority_and_additional() {
+    let asked = ask(
+        "dns64",
+        |_, qtype| {
+            if qtype == Type::AAAA {
+                return (0, Reply::Wire(0, vec![]));
+            }
+            // RFC 4025 §2.5: a type 3 gateway name must not use a compression pointer.
+            let pointer_gateway = vec![10, 3, 0, 0xc0, 0x0c];
+            (
+                0,
+                Reply::Wire(
+                    0,
+                    vec![
+                        an("a.example.", Type::A, &[8, 8, 8, 8]),
+                        (Section::Authority, "a.example.", Type::MX, vec![0]),
+                        (
+                            Section::Additional,
+                            "a.example.",
+                            Type::IPSECKEY,
+                            pointer_gateway,
+                        ),
+                        (Section::Additional, "a.example.", Type::A, vec![8, 8, 4, 4]),
+                    ],
+                ),
+            )
+        },
+        "a.example.",
+        Type::AAAA,
+    )
+    .await;
+    let message = asked.message();
+    assert_eq!(message.rcode(), Rcode::NOERROR);
+    assert_eq!(message.answers().next().unwrap().rdata, WKP_8888);
+    assert_eq!(message.authority_count(), 0);
+    assert_eq!(
+        message.additionals().map(|rr| rr.rtype).collect::<Vec<_>>(),
+        [Type::A]
+    );
 }

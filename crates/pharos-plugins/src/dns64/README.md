@@ -15,8 +15,11 @@
   and chain Vec. Queries that do not require synthesis do not allocate.
 - The A Self Lookup passes through the Listener's normal size and EDNS
   handling, unlike CoreDNS's in-process capture, so its result may be truncated
-  before synthesis. A malformed record in that
-  result produces SERVFAIL rather than being copied into the Response.
+  before synthesis.
+- A record that cannot be decoded is copied unchanged when its type carries no
+  domain name. Otherwise it is left out of Authority and Additional, because a
+  compression pointer in it cannot be relocated (RFC 3597 §4); in Answer it
+  still produces SERVFAIL (RFC 6147 §§5.3.2–5.3.3).
 
 ## Differential scenarios
 
