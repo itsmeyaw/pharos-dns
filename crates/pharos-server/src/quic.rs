@@ -601,14 +601,21 @@ async fn answer<H: Handler>(stream: &mut Stream<H>, buffers: &mut (Vec<u8>, Vec<
     let (query, response) = buffers;
     response.clear();
     // RFC 9250 §4.6: EDNS UDP message size is ignored; DoQ messages allow up to 65,535 octets.
-    let action = crate::conn::handle(
+    let chain = crate::conn::handle(
         &stream.handler,
         stream.tlv.as_deref(),
         query,
         stream.peer,
         response,
-    )
-    .await;
+    );
+    // RFC 9250 §4.4: a failed connection's transactions are abandoned; the Chain is dropped where it waits.
+    // shortcut: RFC 9250 §4.3.1 STOP_SENDING is noticed only by the write below, as quinn's watch for
+    // it allocates per Query; watch it here once quinn offers one that does not.
+    let action = tokio::select! {
+        biased;
+        action = chain => action,
+        _ = stream.connection.closed() => return,
+    };
     // A dropped Query or a Zone Transfer has no DoQ Response here.
     let (Action::Respond, Ok(length)) = (action, u16::try_from(response.len())) else {
         return fail(&mut stream.send, metrics);

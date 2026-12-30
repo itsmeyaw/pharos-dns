@@ -4,7 +4,10 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -15,8 +18,8 @@ use pharos_server::{
     tls::{ClientAuth, ClientOptions, ServerOptions, ServerTls, client_config},
 };
 use quinn::{
-    ClientConfig, Connection, ConnectionError, Endpoint, TransportErrorCode, VarInt,
-    crypto::rustls::QuicClientConfig,
+    ClientConfig, Connection, ConnectionError, Endpoint, RecvStream, SendStream,
+    TransportErrorCode, VarInt, crypto::rustls::QuicClientConfig,
 };
 use tokio::{net::UdpSocket, sync::Notify, time::timeout};
 
@@ -48,7 +51,7 @@ struct Doq {
     metrics: Option<QuicMetrics>,
     gate: Option<Arc<Notify>>,
     delay: Duration,
-    calls: Arc<std::sync::atomic::AtomicUsize>,
+    calls: Arc<AtomicUsize>,
 }
 
 impl Doq {
@@ -430,6 +433,77 @@ async fn unvalidated_handshakes_do_not_lock_out_real_clients() {
     assert_eq!(exchange(&connection, &ok).await, ok);
     // Below half the limit a handshake costs no extra round trip.
     assert_eq!(retried, [false, false, true, true]);
+    listeners.shutdown().await.unwrap();
+}
+
+/// A Listener whose one worker is held by a Query the Chain never finishes.
+async fn holding_one_query(
+    registry: &Registry,
+) -> (
+    ListenerRegistry,
+    SocketAddr,
+    Arc<Notify>,
+    Arc<AtomicUsize>,
+    (Endpoint, Connection),
+    (SendStream, RecvStream),
+) {
+    let mut handler = Doq::new(registry);
+    handler.quic.worker_pool_size = 1;
+    let gate = Arc::new(Notify::new());
+    handler.gate = Some(Arc::clone(&gate));
+    let calls = Arc::clone(&handler.calls);
+    let (listeners, address) = listening(handler).await;
+    let client = connect(address).await;
+    let (mut send, recv) = client.1.open_bi().await.unwrap();
+    send.write_all(&frame(&query(0, &[]))).await.unwrap();
+    send.finish().unwrap();
+    called(&calls, 1).await;
+    (listeners, address, gate, calls, client, (send, recv))
+}
+
+async fn called(calls: &AtomicUsize, count: usize) {
+    timeout(TEST_TIMEOUT, async {
+        while calls.load(Ordering::Relaxed) < count {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the worker is still held");
+}
+
+// RFC 9250 §4.4: the transactions of a failed connection are abandoned, which frees their workers.
+#[tokio::test]
+async fn closing_the_connection_abandons_the_running_query() {
+    let (listeners, address, gate, calls, (_endpoint, connection), _stream) =
+        holding_one_query(&Registry::default()).await;
+    connection.close(VarInt::from_u32(0), b"");
+    let (_next_endpoint, next) = connect(address).await;
+    let ok = query(0, &[]);
+    let answered = tokio::spawn(async move { exchange(&next, &ok).await });
+    called(&calls, 2).await;
+    gate.notify_one();
+    answered.await.unwrap();
+    listeners.shutdown().await.unwrap();
+}
+
+// RFC 9250 §4.3.1: a cancelled transaction's Response is not sent and the connection goes on.
+// Known limit: STOP_SENDING is noticed only then, so the Query keeps its worker until the Chain ends.
+#[tokio::test]
+async fn stop_sending_resets_the_stream_once_the_chain_ends() {
+    let registry = Registry::default();
+    let (listeners, _, gate, calls, (_endpoint, connection), (_send, mut recv)) =
+        holding_one_query(&registry).await;
+    recv.stop(VarInt::from_u32(3)).unwrap();
+    let ok = query(0, &[]);
+    let answered = tokio::spawn(async move { exchange(&connection, &ok).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    gate.notify_one();
+    called(&calls, 2).await;
+    // The worker was freed only after the first stream was reset with DOQ_INTERNAL_ERROR.
+    assert_eq!(counter(&registry, "0x1"), "1");
+    gate.notify_one();
+    answered.await.unwrap();
     listeners.shutdown().await.unwrap();
 }
 
