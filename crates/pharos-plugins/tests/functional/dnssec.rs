@@ -1148,30 +1148,40 @@ async fn concurrent_cache_misses_produce_valid_signatures() {
     }
 }
 
-// The whole chain: `dnssec` signs what `file` serves from `denial.zone`.
+// The whole chain: `dnssec` signs what `file` serves from `denial.zone`, after `directives`.
 #[cfg(feature = "plugin-file")]
-async fn signed_zone_query(name: &Name, qtype: Type) -> Vec<u8> {
-    use pharos_server::{Action, Handler};
-
+fn zone_server(directives_text: &str) -> impl pharos_server::Handler {
     let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dnssec");
     let text = format!(
-        "miek.nl:0 {{\n dnssec {{\n key file {fixtures}/Kmiek.nl.+013+59725\n }}\n file {fixtures}/denial.zone\n}}"
+        "miek.nl:0 {{\n {directives_text}\n dnssec {{\n key file {fixtures}/Kmiek.nl.+013+59725\n }}\n file {fixtures}/denial.zone\n}}"
     );
     let blocks = configure::<Chain>(&parse("Corefile", &text).unwrap(), directives()).unwrap();
     let (mut listeners, _) = pharos_plugins::servers(blocks).unwrap();
-    let (_, server) = listeners.drain().next().unwrap();
+    listeners.drain().next().unwrap().1
+}
+
+#[cfg(feature = "plugin-file")]
+async fn ask(server: &impl pharos_server::Handler, wire: &[u8]) -> Vec<u8> {
     let mut response = Vec::with_capacity(65535);
     let action = server
         .handle(
-            &do_query(name, qtype, Class::IN),
+            wire,
             "127.0.0.1:1234".parse().unwrap(),
             Protocol::Udp,
             &mut response,
         )
         .await;
-    assert_eq!(action, Action::Respond);
+    assert_eq!(action, pharos_server::Action::Respond);
     response
 }
+
+#[cfg(feature = "plugin-file")]
+async fn signed_zone_query(name: &Name, qtype: Type) -> Vec<u8> {
+    ask(&zone_server(""), &do_query(name, qtype, Class::IN)).await
+}
+
+// RFC 9824 §3.1: the bitmap of a nonexistent name holds RRSIG, NSEC and NXNAME.
+const NXNAME_BITMAP: [u8; 19] = [0, 17, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80];
 
 fn do_query(name: &Name, qtype: Type, class: Class) -> Vec<u8> {
     let mut wire = Vec::with_capacity(1232);
@@ -1265,12 +1275,112 @@ async fn cname_chain_to_a_missing_name_signs_cnames_and_denies_the_target() {
         answers.iter().map(|rr| rr.rtype).collect::<Vec<_>>(),
         [Type::CNAME, Type::RRSIG, Type::CNAME, Type::RRSIG]
     );
-    let [(owner, next, ..)] = &nsec_records(&reply)[..] else {
+    let [(owner, next, bitmap, ..)] = &nsec_records(&reply)[..] else {
         panic!("expected one NSEC")
     };
     assert_eq!(*owner, name("missing.miek.nl."));
     assert_eq!(*next, name("\\000.missing.miek.nl."));
+    assert_eq!(bitmap[..], NXNAME_BITMAP);
     verify_signatures(&answers);
+    verify_signatures(&reply.authorities().collect::<Vec<_>>());
+}
+
+// RFC 9824 §3.1: NXNAME is for names that do not exist, not for a missing type.
+#[cfg(feature = "plugin-file")]
+#[tokio::test]
+async fn cname_chain_to_a_name_without_the_type_has_no_nxname() {
+    // `tame` points below a wildcard, so `file` follows it with a Self Lookup; `alias` does not.
+    for (qname, target, followed) in [
+        ("alias.miek.nl.", "www.miek.nl.", false),
+        ("tame.miek.nl.", "x.wild.miek.nl.", true),
+    ] {
+        let wire = signed_zone_query(&name(qname), Type::AAAA).await;
+        let reply = Message::parse(&wire).unwrap();
+        assert_eq!(reply.rcode(), pharos_proto::Rcode::NOERROR);
+        let proofs = nsec_records(&reply);
+        assert_eq!(proofs.len(), usize::from(followed), "{qname}");
+        for (owner, _, bitmap, ..) in proofs {
+            assert_eq!(owner, name(target));
+            assert!(bitmap.len() < NXNAME_BITMAP.len(), "{qname}: {bitmap:?}");
+        }
+    }
+}
+
+// RFC 6672 §3.2; RFC 6604 §3: a DNAME chain can end at a missing name too.
+#[cfg(feature = "plugin-file")]
+#[tokio::test]
+async fn dname_chain_to_a_missing_name_denies_the_target() {
+    let wire = signed_zone_query(&name("x.gone.miek.nl."), Type::A).await;
+    let reply = Message::parse(&wire).unwrap();
+    assert_eq!(reply.rcode(), pharos_proto::Rcode::NOERROR);
+    let [(owner, _, bitmap, ..)] = &nsec_records(&reply)[..] else {
+        panic!("expected one NSEC")
+    };
+    assert_eq!(*owner, name("x.nowhere.miek.nl."));
+    assert_eq!(bitmap[..], NXNAME_BITMAP);
+    verify_signatures(&reply.answers().collect::<Vec<_>>());
+    verify_signatures(&reply.authorities().collect::<Vec<_>>());
+}
+
+// RFC 6604 §3: without DO there is no compact denial, so the chain ends in NXDOMAIN.
+#[cfg(feature = "plugin-file")]
+#[tokio::test]
+async fn client_without_do_gets_nxdomain_for_a_chain_to_a_missing_name() {
+    for qname in ["chain.miek.nl.", "x.gone.miek.nl."] {
+        let qname = name(qname);
+        let mut query = Vec::with_capacity(512);
+        let mut builder = MessageBuilder::new(&mut query, 512, 1, 0x100).unwrap();
+        builder
+            .question(
+                NameRef::parse(qname.as_wire(), 0).unwrap(),
+                Type::A,
+                Class::IN,
+            )
+            .unwrap();
+        let _ = builder.finish();
+        let wire = ask(&zone_server(""), &query).await;
+        let reply = Message::parse(&wire).unwrap();
+        assert_eq!(reply.rcode(), pharos_proto::Rcode::NXDOMAIN, "{qname}");
+    }
+}
+
+// RFC 9824 §5: a cached compact denial still tells the Self Lookup that the name is missing,
+// and stays NOERROR for the client that asks for that name.
+#[cfg(all(feature = "plugin-file", feature = "plugin-cache"))]
+#[tokio::test]
+async fn cached_compact_denial_reads_as_nxdomain_in_a_self_lookup() {
+    let server = zone_server("cache");
+    let direct = do_query(&name("missing.miek.nl."), Type::A, Class::IN);
+    let chain = do_query(&name("chain.miek.nl."), Type::A, Class::IN);
+    for query in [&direct, &chain, &direct] {
+        let wire = ask(&server, query).await;
+        let reply = Message::parse(&wire).unwrap();
+        assert_eq!(reply.rcode(), pharos_proto::Rcode::NOERROR);
+        assert_eq!(nsec_records(&reply)[0].2[..], NXNAME_BITMAP);
+    }
+}
+
+// A `template` CNAME has no SOA; the Zone's SOA still dates the proof (RFC 9077 §3.2).
+#[cfg(all(feature = "plugin-file", feature = "plugin-template"))]
+#[tokio::test]
+async fn template_cname_to_a_missing_name_denies_the_target() {
+    let server = zone_server(
+        "template IN A miek.nl {\n match ^tpl[.]\n answer \"{{ .Name }} 60 IN CNAME missing.miek.nl.\"\n fallthrough\n }",
+    );
+    let wire = ask(
+        &server,
+        &do_query(&name("tpl.miek.nl."), Type::A, Class::IN),
+    )
+    .await;
+    let reply = Message::parse(&wire).unwrap();
+    assert_eq!(reply.rcode(), pharos_proto::Rcode::NOERROR);
+    let [(owner, _, bitmap, _, ttl)] = &nsec_records(&reply)[..] else {
+        panic!("expected one NSEC")
+    };
+    assert_eq!(*owner, name("missing.miek.nl."));
+    assert_eq!(bitmap[..], NXNAME_BITMAP);
+    assert_eq!(*ttl, 120);
+    verify_signatures(&reply.answers().collect::<Vec<_>>());
     verify_signatures(&reply.authorities().collect::<Vec<_>>());
 }
 
@@ -1462,6 +1572,48 @@ async fn only_an_uncached_do_referral_looks_up_the_zone_soa() {
     }
 }
 
+struct ProvenChain;
+impl Next for ProvenChain {
+    async fn run(self, cx: &mut Context<'_, '_>) -> Outcome {
+        NegativeCname("gone.miek.nl.").run(cx).await;
+        let reply = Message::parse(cx.response).unwrap();
+        let q = reply.questions().next().unwrap();
+        let mut wire = Vec::with_capacity(1232);
+        let mut b = MessageBuilder::new(&mut wire, 1232, reply.id(), reply.flags()).unwrap();
+        b.question(q.name, q.qtype, q.qclass).unwrap();
+        for (section, records) in [
+            (Section::Answer, reply.answers()),
+            (Section::Authority, reply.authorities()),
+        ] {
+            for rr in records {
+                b.record(section, rr.name, rr.rtype, rr.class, rr.ttl, rr.rdata)
+                    .unwrap();
+            }
+        }
+        let target: Name = "gone.miek.nl.".parse().unwrap();
+        let next: Name = "\\000.gone.miek.nl.".parse().unwrap();
+        let mut nsec = next.as_wire().to_vec();
+        nsec.extend_from_slice(&NXNAME_BITMAP);
+        let target = NameRef::parse(target.as_wire(), 0).unwrap();
+        b.record(Section::Authority, target, Type::NSEC, Class::IN, 5, &nsec)
+            .unwrap();
+        let _ = b.finish();
+        cx.response.clear();
+        cx.response.extend_from_slice(&wire);
+        Outcome::Response
+    }
+}
+
+// RFC 9824 §3.1: a Backend may copy the proof its Self Lookup got; sign it, add no second one.
+#[tokio::test]
+async fn chain_signs_the_nsec_it_already_carries() {
+    let reply = stub_reply(&name("www.miek.nl."), ProvenChain).await;
+    let reply = Message::parse(&reply).unwrap();
+    assert_eq!(reply.rcode(), pharos_proto::Rcode::NOERROR);
+    assert_eq!(nsec_records(&reply).len(), 1);
+    verify_signatures(&reply.authorities().collect::<Vec<_>>());
+}
+
 /// Serves a Referral through `dnssec`; the Zone's SOA Query fails.
 struct NoZoneSoa(Chain, std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
@@ -1530,5 +1682,231 @@ async fn referral_without_a_zone_soa_gets_ttl_zero_and_is_not_cached() {
         assert_eq!(nsec_records(&reply)[0].4, 0);
         verify_signatures(&reply.authorities().collect::<Vec<_>>());
         assert_eq!(lookups.load(Ordering::SeqCst), expected);
+    }
+}
+
+fn plain_query(name: &Name, qtype: Type) -> Vec<u8> {
+    let mut wire = Vec::with_capacity(512);
+    let mut builder = MessageBuilder::new(&mut wire, 512, 1, 0x100).unwrap();
+    builder
+        .question(NameRef::parse(name.as_wire(), 0).unwrap(), qtype, Class::IN)
+        .unwrap();
+    let _ = builder.finish();
+    wire
+}
+
+// RFC 9824 §5.1: DNS64 follows a CNAME to a missing name; without CO, DO keeps NOERROR.
+#[cfg(all(feature = "plugin-file", feature = "plugin-dns64"))]
+#[tokio::test]
+async fn dns64_cname_to_a_missing_name_keeps_noerror_under_do() {
+    let server = zone_server("dns64 {\n allow_ipv4\n }");
+    let wire = ask(
+        &server,
+        &do_query(&name("dangling.miek.nl."), Type::AAAA, Class::IN),
+    )
+    .await;
+    let reply = Message::parse(&wire).unwrap();
+    assert_eq!(reply.rcode(), pharos_proto::Rcode::NOERROR);
+    assert_eq!(nsec_records(&reply)[0].2[..], NXNAME_BITMAP);
+}
+
+// RFC 6672 §3.2; RFC 2308 §2.2: a DNAME chain to a name without the type is NODATA.
+#[cfg(feature = "plugin-file")]
+#[tokio::test]
+async fn dname_chain_to_a_name_without_the_type_has_no_nxname() {
+    let wire = signed_zone_query(&name("x.moved.miek.nl."), Type::AAAA).await;
+    let reply = Message::parse(&wire).unwrap();
+    assert_eq!(reply.rcode(), pharos_proto::Rcode::NOERROR);
+    let [(owner, _, bitmap, ..)] = &nsec_records(&reply)[..] else {
+        panic!("expected one NSEC")
+    };
+    assert_eq!(*owner, name("x.wild.miek.nl."));
+    assert!(bitmap.len() < NXNAME_BITMAP.len(), "{bitmap:?}");
+    verify_signatures(&reply.authorities().collect::<Vec<_>>());
+}
+
+// RFC 2308 §2.2: a `template` CNAME with its SOA and no data of the QTYPE is NODATA.
+#[cfg(all(feature = "plugin-file", feature = "plugin-template"))]
+#[tokio::test]
+async fn template_cname_to_a_name_without_the_type_has_no_nxname() {
+    let server = zone_server(
+        "template IN AAAA miek.nl {\n match ^tpl[.]\n answer \"{{ .Name }} 60 IN CNAME www.miek.nl.\"\n authority \"miek.nl. 60 IN SOA ns.miek.nl. hostmaster.miek.nl. 1 7200 900 1209600 30\"\n fallthrough\n }",
+    );
+    let wire = ask(
+        &server,
+        &do_query(&name("tpl.miek.nl."), Type::AAAA, Class::IN),
+    )
+    .await;
+    let reply = Message::parse(&wire).unwrap();
+    assert_eq!(reply.rcode(), pharos_proto::Rcode::NOERROR);
+    let [(owner, _, bitmap, _, ttl)] = &nsec_records(&reply)[..] else {
+        panic!("expected one NSEC")
+    };
+    assert_eq!(*owner, name("www.miek.nl."));
+    assert!(bitmap.len() < NXNAME_BITMAP.len(), "{bitmap:?}");
+    assert_eq!(*ttl, 30);
+    verify_signatures(&reply.answers().collect::<Vec<_>>());
+    verify_signatures(&reply.authorities().collect::<Vec<_>>());
+}
+
+/// `a.miek.nl.` repeats the RCODE of a Self Lookup of `b.miek.nl.`, whose reply is NOERROR with an
+/// NXNAME NSEC owned by `owner`, after a CNAME when `target` is set.
+struct NxnameAt {
+    owner: &'static str,
+    target: Option<&'static str>,
+}
+
+impl pharos_server::Chain for NxnameAt {
+    async fn serve(&self, cx: &mut Context<'_, '_>) -> Outcome {
+        let q = cx.query.questions().next().unwrap();
+        let mut rcode = 0;
+        if q.name.to_string() == "a.miek.nl." {
+            let lookup = cx.self_lookup(&name("b.miek.nl."), q.qtype).await.unwrap();
+            rcode = Message::parse(&lookup).unwrap().rcode().0;
+        }
+        let mut b = MessageBuilder::new(cx.response, 512, cx.query.id(), 0x8000 | rcode).unwrap();
+        b.question(q.name, q.qtype, q.qclass).unwrap();
+        if let Some(target) = self.target {
+            let target = name(target);
+            b.record_with(Section::Answer, q.name, Type::CNAME, Class::IN, 5, |w| {
+                w.write_name(NameRef::parse(target.as_wire(), 0).unwrap())
+            })
+            .unwrap();
+        }
+        let owner = name(self.owner);
+        let mut nsec = name("\\000.b.miek.nl.").as_wire().to_vec();
+        nsec.extend_from_slice(&NXNAME_BITMAP);
+        let owner = NameRef::parse(owner.as_wire(), 0).unwrap();
+        b.record(Section::Authority, owner, Type::NSEC, Class::IN, 5, &nsec)
+            .unwrap();
+        let _ = b.finish();
+        Outcome::Response
+    }
+
+    fn is_empty(&self) -> bool {
+        false
+    }
+}
+
+// RFC 9824 §5; RFC 6604 §3: only an NXNAME NSEC owned by the last name of the chain of the
+// lookup denies that name, and only a DO lookup can get a compact denial.
+#[tokio::test]
+async fn self_lookup_reads_nxname_only_at_the_last_name() {
+    use pharos_proto::Rcode;
+    use pharos_server::{ListenerKey, Router, Server};
+
+    for (owner, target, dnssec_ok, expected) in [
+        ("b.miek.nl.", None, true, Rcode::NXDOMAIN),
+        ("other.miek.nl.", None, true, Rcode::NOERROR),
+        ("c.miek.nl.", Some("c.miek.nl."), true, Rcode::NXDOMAIN),
+        ("b.miek.nl.", Some("c.miek.nl."), true, Rcode::NOERROR),
+        ("b.miek.nl.", None, false, Rcode::NOERROR),
+    ] {
+        let key = ListenerKey {
+            transport: Transport::Dns,
+            address: "127.0.0.1:53".parse().unwrap(),
+        };
+        let mut router = Router::default();
+        router.add(
+            key,
+            name("miek.nl."),
+            Some(NxnameAt { owner, target }),
+            vec![],
+        );
+        let server = std::sync::Arc::new(Server::new(router, key));
+        let query = if dnssec_ok {
+            do_query(&name("a.miek.nl."), Type::A, Class::IN)
+        } else {
+            plain_query(&name("a.miek.nl."), Type::A)
+        };
+        let mut response = Vec::with_capacity(65535);
+        pharos_server::Handler::handle_shared(
+            &server,
+            &query,
+            "127.0.0.1:1234".parse().unwrap(),
+            Protocol::Udp,
+            &mut response,
+        )
+        .await;
+        let reply = Message::parse(&response).unwrap();
+        assert_eq!(reply.rcode(), expected, "{owner} {target:?} {dnssec_ok}");
+    }
+}
+
+/// A CNAME chain of `links` from the QNAME in reverse order, then the SOA of a denial.
+struct ReversedChain {
+    links: usize,
+    rcode: u16,
+}
+
+impl Next for ReversedChain {
+    async fn run(self, cx: &mut Context<'_, '_>) -> Outcome {
+        let q = cx.query.questions().next().unwrap();
+        let mut b =
+            MessageBuilder::new(cx.response, 1232, cx.query.id(), 0x8000 | self.rcode).unwrap();
+        b.question(q.name, q.qtype, q.qclass).unwrap();
+        let hop = |i| match i {
+            0 => q.name.to_name(),
+            i => name(&format!("h{i}.miek.nl.")),
+        };
+        for i in (0..self.links).rev() {
+            let (owner, target) = (hop(i), hop(i + 1));
+            b.record_with(
+                Section::Answer,
+                owner.as_name_ref(),
+                Type::CNAME,
+                Class::IN,
+                5,
+                |w| w.write_name(target.as_name_ref()),
+            )
+            .unwrap();
+        }
+        let apex = name("miek.nl.");
+        b.record_with(
+            Section::Authority,
+            apex.as_name_ref(),
+            Type::SOA,
+            Class::IN,
+            5,
+            |w| {
+                w.write_name(apex.as_name_ref())?;
+                w.write_name(apex.as_name_ref())?;
+                w.write_bytes(&[0; 20])
+            },
+        )
+        .unwrap();
+        let _ = b.finish();
+        Outcome::Response
+    }
+}
+
+// RFC 6604 §3: the signer proves the last name of a chain, and no name when it cannot find it.
+// A name in the middle has a CNAME in the same Answer, so a proof for it would be false.
+#[tokio::test]
+async fn a_chain_with_an_unknown_end_gets_no_nsec() {
+    use pharos_proto::Rcode;
+    for (links, rcode, expected) in [
+        (8, Rcode::NXDOMAIN, Rcode::NOERROR),
+        (9, Rcode::NXDOMAIN, Rcode::NXDOMAIN),
+        (8, Rcode::NOERROR, Rcode::NOERROR),
+        (9, Rcode::NOERROR, Rcode::NOERROR),
+    ] {
+        let next = ReversedChain {
+            links,
+            rcode: rcode.0,
+        };
+        let wire = stub_reply(&name("a.miek.nl."), next).await;
+        let reply = Message::parse(&wire).unwrap();
+        let case = format!("{links} {rcode:?}");
+        assert_eq!(reply.rcode(), expected, "{case}");
+        let owners: Vec<_> = nsec_records(&reply).into_iter().map(|n| n.0).collect();
+        if links == 8 {
+            assert_eq!(owners, [name("h8.miek.nl.")], "{case}");
+        } else {
+            assert_eq!(owners, [], "{case}");
+        }
+        let signed = |rtype| reply.answers().filter(|rr| rr.rtype == rtype).count();
+        assert_eq!(signed(Type::CNAME), links, "{case}");
+        assert_eq!(signed(Type::RRSIG), links, "{case}");
     }
 }

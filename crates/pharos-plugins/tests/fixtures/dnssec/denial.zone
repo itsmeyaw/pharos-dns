@@ -7,3 +7,8 @@ sub       1800 IN NS    ns.sub.miek.nl.
 ns.sub    1800 IN A     192.0.2.3
 dangling  300  IN CNAME missing.miek.nl.
 chain     300  IN CNAME dangling.miek.nl.
+alias     300  IN CNAME www.miek.nl.
+*.wild    300  IN A     192.0.2.4
+tame      300  IN CNAME x.wild.miek.nl.
+gone      300  IN DNAME nowhere.miek.nl.
+moved     300  IN DNAME wild.miek.nl.

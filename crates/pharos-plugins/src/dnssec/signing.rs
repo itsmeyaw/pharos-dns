@@ -10,7 +10,7 @@ use pharos_dnssec::{
 };
 use pharos_proto::{
     Class, Message, MessageBuilder, Name, NameRef, Rdata, Record, ResponseType, Section, Type,
-    typify_response,
+    chain_end, typify_response,
 };
 use pharos_server::{Context, Error};
 
@@ -184,23 +184,6 @@ fn strict_subdomain(name: NameRef<'_>, parent: NameRef<'_>) -> bool {
             .all(|(name, parent)| name.eq_ignore_ascii_case(parent))
 }
 
-// RFC 6604 §3: a CNAME chain's status belongs to its last name.
-fn chain_end<'a>(message: &Message<'a>, mut name: NameRef<'a>) -> NameRef<'a> {
-    // One step per Answer record bounds a CNAME loop.
-    for _ in 0..message.answer_count() {
-        let target = message
-            .answers()
-            .filter(|rr| rr.rtype == Type::CNAME && rr.name == name)
-            .find_map(|rr| match rr.data() {
-                Ok(Rdata::Cname(target)) => Some(target),
-                _ => None,
-            });
-        let Some(target) = target else { break };
-        name = target;
-    }
-    name
-}
-
 // RFC 9077 §3.2: the NSEC TTL is the lesser of the SOA TTL and SOA.MINIMUM.
 fn negative_ttl(soa: &Record<'_>) -> Option<u32> {
     match soa.data() {
@@ -209,9 +192,9 @@ fn negative_ttl(soa: &Record<'_>) -> Option<u32> {
     }
 }
 
-// RFC 9077 §3.2: a Referral carries no SOA, so ask the Plugin Chain for the Zone's.
-// shortcut: one uncached SOA lookup per new signed Referral QNAME; cache the TTL with the Zone's
-// signatures if profiles show it under Referral load.
+// RFC 9077 §3.2: with no SOA in the Response, ask the Plugin Chain for the Zone's.
+// shortcut: one uncached SOA lookup per new signed QNAME without an SOA; cache the TTL with the
+// Zone's signatures if profiles show it under Referral load.
 async fn zone_negative_ttl(cx: &Context<'_, '_>, zone: &Name) -> Option<u32> {
     let wire = cx.self_lookup(zone, Type::SOA).await.ok()?;
     let reply = Message::parse(&wire).ok()?;
@@ -275,16 +258,19 @@ impl Dnssec {
         };
         let soa = message.authorities().find(|rr| rr.rtype == Type::SOA);
         let question = message.questions().next().ok_or(Error::InvalidQuery)?;
-        // The name whose status the Response reports.
+        // The name whose status the Response reports, unless its chain cannot be followed to the end.
         let last = chain_end(&message, question.name);
         let denial = matches!(kind, ResponseType::NxDomain | ResponseType::NoData);
         let referral = kind == ResponseType::Referral && message.authority_count() > 0;
         // The name an NSEC must prove, with the signed Zone able to prove it.
         let proof = if denial {
             // RFC 9824 §3.1: compact denial covers names in a Zone this server signs.
-            self.zone_for(last)
-                .filter(|zone| self.has_key(zone))
-                .map(|zone| (last, zone))
+            // RFC 6604 §3: with no known last name there is none to prove; a name in the middle of
+            // the chain has a CNAME.
+            last.and_then(|last| {
+                let zone = self.zone_for(last).filter(|zone| self.has_key(zone))?;
+                Some((last, zone))
+            })
         } else if referral && !message.authorities().any(|rr| rr.rtype == Type::DS) {
             // RFC 9824 §3.4: the referral NSEC is owned by the delegation, not a name below it.
             message
@@ -294,17 +280,18 @@ impl Dnssec {
         } else {
             None
         };
-        if denial && proof.is_some() && soa.is_none() {
+        let denied = denial && proof.is_some();
+        // RFC 2308 §2.1: a CNAME chain may end in a denial without SOA.
+        if denied && soa.is_none() && last == Some(question.name) {
             // RFC 2308 §3: Missing SOA invalidates denial context; report internal response state, not bad query.
             return Err(Error::Internal);
         }
         // RFC 4035 §3.1.3.1: Exact-name NODATA uses its authoritative NSEC proof.
         // RFC 4470 §3: An existing exact-owner NSEC replaces a synthetic one (RFC 4035 §3.1.3.1).
         let proof = proof.filter(|(name, _)| {
-            kind == ResponseType::NxDomain
-                || !message
-                    .authorities()
-                    .any(|rr| rr.rtype == Type::NSEC && rr.name == *name)
+            !message
+                .authorities()
+                .any(|rr| rr.rtype == Type::NSEC && rr.name == *name)
         });
         let mut lie_wire = Vec::new();
         let mut cacheable = true;
@@ -325,6 +312,7 @@ impl Dnssec {
             .map_err(|_| Error::InvalidQuery)?;
             let ttl = match soa {
                 Some(soa) => negative_ttl(&soa).ok_or(Error::InvalidQuery)?,
+                // A Referral, and some CNAME chains, carry no SOA.
                 // RFC 9077 §3.2: with no SOA to read, TTL 0 never outlives the negative TTL.
                 None => zone_negative_ttl(cx, zone).await.unwrap_or_else(|| {
                     cacheable = false;
@@ -358,7 +346,7 @@ impl Dnssec {
         // RFC 6604 §3: without a proof for the chain's last name, its NXDOMAIN stands.
         // RFC 6604 §2.2: Preserve AD from the response without asserting authenticity.
         // RFC 9824 §3.1: Compact denial returns NOERROR for a nonexistent name.
-        let flags = if denial && proof.is_some() {
+        let flags = if denied {
             message.flags() & !0xf
         } else {
             message.flags()
