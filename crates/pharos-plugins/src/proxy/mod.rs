@@ -1144,7 +1144,12 @@ impl Proxy {
             // RFC 5452 §4.2: Response Question must match the outstanding Query.
             // RFC 7766 §7: Match the Response Question to the outstanding Query.
             // RFC 1035 §7.3: Discard query packets when responses are expected.
-            if !answer.qr() || !same_questions(request, &answer) || !same_ecs(request, &answer) {
+            // RFC 1035 §4.1.1: a Response carries the OPCODE of its Query.
+            if !answer.qr()
+                || answer.opcode() != request.opcode()
+                || !same_questions(request, &answer)
+                || !same_ecs(request, &answer)
+            {
                 return Err(Error::Mismatch(length));
             }
             let ttl_normalization = rrsets_ttl_normalization(&answer, &response[..length])

@@ -151,6 +151,7 @@
 - A Response to an unsigned forwarded Query that carries both a TSIG and AD reaches the client without either (RFC 4035 §4.6, RFC 8945 §5.3.1); CoreDNS relays both.
 - A signed (TSIG or SIG(0)) Query that carries edns-tcp-keepalive is never forwarded over UDP: it goes over TCP, byte-identical (RFC 7828 §3.2.1, RFC 8945 §5.5, RFC 2931 §3.1). CoreDNS does not change its transport.
 - `forward` does not send a Query to a `quic://` Upstream that cannot carry it: a SIG(0) Query (RFC 9250 §4.2.1, RFC 2931 §3.1) or a TSIG-signed Query with edns-tcp-keepalive (RFC 9250 §5.5.2, RFC 8945 §5.5). Each other Upstream of the block gets it once, and NOTIMP answers it when none can carry it. AXFR and IXFR are not moved to another Upstream: they stay NOTIMP when the picked one is `quic://`. CoreDNS sends a signed Query over DoQ anyway.
+- `forward` and `grpc` treat a Response with another OPCODE as a mismatch (RFC 1035 §4.1.1); CoreDNS does not compare it.
 - `forward` removes the client's COOKIE option from unsigned Queries (RFC 7873 §4.1, RFC 6891 §6.2.6); CoreDNS forwards it. Signed (TSIG or SIG(0)) Queries keep it.
 - **Partial**: Without the optional `local` Plugin, cache/forward may send `localhost.` queries upstream rather than synthesize loopback/negative answers (RFC 6761 §6.3).
 

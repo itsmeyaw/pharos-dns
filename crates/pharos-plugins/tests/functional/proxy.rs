@@ -329,6 +329,29 @@ async fn sig0_query_reaches_the_upstream_unchanged() {
     task.await.unwrap();
 }
 
+// RFC 1035 §4.1.1: a Response carries the OPCODE of its Query.
+#[tokio::test]
+async fn a_response_with_another_opcode_is_a_mismatch() {
+    use pharos_plugins::proxy::Error;
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let proxy = Proxy::new(server.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let mut wire = [0; 512];
+        let (len, peer) = server.recv_from(&mut wire).await.unwrap();
+        // QR with OPCODE 4 (NOTIFY) in reply to a QUERY.
+        wire[2] |= 0x80 | 0x20;
+        server.send_to(&wire[..len], peer).await.unwrap();
+    });
+    let mut response = [0; 512];
+    assert!(matches!(
+        proxy
+            .exchange(QUERY, &mut response, Transport::Udp, Options::default())
+            .await,
+        Err(Error::Mismatch(_))
+    ));
+    task.await.unwrap();
+}
+
 #[tokio::test]
 async fn force_tcp_takes_precedence_in_protocol_selection() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -496,6 +496,8 @@ async fn a_reply_for_another_question_is_formerr() {
         },
         |wire: &mut Vec<u8>| wire[2] &= !0x80,
         |wire: &mut Vec<u8>| wire[5] = 0,
+        // RFC 1035 §4.1.1: OPCODE 4 (NOTIFY) in reply to a QUERY.
+        |wire: &mut Vec<u8>| wire[2] |= 0x20,
     ] {
         let upstream = stub(move |query| {
             let mut wire = query.to_vec();

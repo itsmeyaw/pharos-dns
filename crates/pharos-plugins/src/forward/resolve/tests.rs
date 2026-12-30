@@ -78,6 +78,10 @@ fn rejects_query_shaped_wrong_question_and_error_responses() {
         Box::new(|response: &mut Vec<u8>, _| {
             response[3] = 0x83;
         }),
+        // RFC 1035 §4.1.1: OPCODE 4 (NOTIFY) in reply to a QUERY.
+        Box::new(|response: &mut Vec<u8>, _| {
+            response[2] |= 0x20;
+        }),
     ] {
         let (server, thread) = resolver_once(mutate);
         assert!(lookup(&"host.example.".parse().unwrap(), server, Type::A).is_err());

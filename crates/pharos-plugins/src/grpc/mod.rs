@@ -148,8 +148,10 @@ impl Grpc {
             metrics.observe(response.rcode().0, start.elapsed().as_secs_f64());
         }
         // CoreDNS v1.15.0 request.go `Match`: one Question equal to the Query's, in a Response.
+        // RFC 1035 §4.1.1: and with the Query's OPCODE. No ID check: the gRPC call ties the reply to its request.
         let asked = query.questions().next();
         let matched = response.qr()
+            && response.opcode() == query.opcode()
             && response.question_count() == 1
             && response
                 .questions()

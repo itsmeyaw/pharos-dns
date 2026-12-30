@@ -118,8 +118,10 @@ fn lookup_chain(
     };
     let response = Message::parse(&wire[..response_len]).map_err(io::Error::other)?;
     // RFC 5452 §4.2: Match response ID, QR, and Question before accepting data.
+    // RFC 1035 §4.1.1: and the OPCODE of the Query.
     if response.id() != id
         || !response.qr()
+        || response.opcode() != pharos_proto::Opcode::QUERY
         || response.question_count() != 1
         || !response.questions().all(|question| {
             question.name == question_name
