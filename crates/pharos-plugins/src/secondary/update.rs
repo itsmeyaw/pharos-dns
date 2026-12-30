@@ -355,28 +355,42 @@ async fn transfer_inner(
     Err(error)
 }
 
-// RFC 1034 §4.3.5: poll the primary SOA serial to detect Zone changes.
-pub(super) async fn should_transfer(
-    zone: &SecondaryZone,
-) -> io::Result<Option<(SocketAddr, tokio::net::TcpStream)>> {
-    let mut error = None;
+// RFC 1034 §4.3.5: one round asks each Primary Server in turn until one confirms or transfers the Zone.
+async fn refresh_round(shared: &Arc<Shared>, zone: &SecondaryZone) -> io::Result<()> {
+    let mut last = io::Error::other("no Primary Server");
     for primary in &zone.config.from {
-        match tokio::net::lookup_host(primary).await {
-            Ok(addresses) => {
-                for address in addresses {
-                    match should_transfer_at(zone, address).await {
-                        Ok((true, socket)) => return Ok(Some((address, socket))),
-                        Ok((false, _)) => return Ok(None),
-                        Err(err) => error = Some(err),
-                    }
+        let addresses = match tokio::net::lookup_host(primary).await {
+            Ok(addresses) => addresses,
+            Err(error) => {
+                last = error;
+                continue;
+            }
+        };
+        for address in addresses {
+            let result = match should_transfer_from(zone, address).await {
+                // RFC 9103 §6.3.1: Reuse the checked socket when the Zone lock is available.
+                Ok(Some(socket)) => {
+                    transfer_on_connection(shared, zone, address, socket, None).await
+                }
+                checked => checked.map(drop),
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    pharos_server::logging::log(
+                        "WARN",
+                        "secondary",
+                        &format!("Refresh {} from {address}: {error}", zone.config.apex),
+                    );
+                    last = error;
                 }
             }
-            Err(err) => error = Some(err),
         }
     }
-    error.map_or(Ok(None), Err)
+    Err(last)
 }
 
+// RFC 1034 §4.3.5: poll the primary SOA serial to detect Zone changes.
 pub(super) async fn should_transfer_from(
     zone: &SecondaryZone,
     primary: SocketAddr,
@@ -606,12 +620,7 @@ async fn refresh(shared: &Arc<Shared>, zone: &Arc<SecondaryZone>) {
         let kept = zone.current.load().is_some();
         // RFC 1034 §4.3.5: a copy kept over a Restart or migration is transferred only if the serial changed.
         let result = if kept {
-            match should_transfer(zone).await {
-                Ok(Some((primary, socket))) => {
-                    transfer_on_connection(shared, zone, primary, socket, None).await
-                }
-                checked => checked.map(drop),
-            }
+            refresh_round(shared, zone).await
         } else {
             transfer(shared, zone).await
         };
@@ -655,24 +664,8 @@ async fn refresh(shared: &Arc<Shared>, zone: &Arc<SecondaryZone>) {
             if jitter > 0 {
                 tokio::time::sleep(Duration::from_millis(u64::from(random_delay(jitter)))).await;
             }
-            match should_transfer(zone).await {
-                Ok(Some((primary, socket))) => {
-                    // RFC 9103 §6.3.1: Reuse the checked socket when the Zone lock is available.
-                    match transfer_on_connection(shared, zone, primary, socket, None).await {
-                        Ok(()) => continue 'restart,
-                        Err(error) => pharos_server::logging::log(
-                            "WARN",
-                            "secondary",
-                            &format!("Transfer {}: {error}", zone.config.apex),
-                        ),
-                    }
-                }
-                Ok(None) => continue 'restart,
-                Err(error) => pharos_server::logging::log(
-                    "WARN",
-                    "secondary",
-                    &format!("SOA check {}: {error}", zone.config.apex),
-                ),
+            if refresh_round(shared, zone).await.is_ok() {
+                continue 'restart;
             }
             // RFC 1034 §4.3.5: start the next check RETRY seconds after this failure.
             retry_active = true;

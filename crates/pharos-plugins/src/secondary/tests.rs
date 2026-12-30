@@ -177,6 +177,15 @@ async fn serve_axfr_on(
     socket.write_all(&output).await.unwrap();
 }
 
+/// The SOA check of a Zone's only Primary Server, with the address it used.
+async fn should_transfer(
+    zone: &SecondaryZone,
+) -> std::io::Result<Option<(std::net::SocketAddr, tokio::net::TcpStream)>> {
+    let primary = zone.config.from[0].parse().unwrap();
+    let socket = update::should_transfer_from(zone, primary).await?;
+    Ok(socket.map(|socket| (primary, socket)))
+}
+
 fn plain_zone(from: std::net::SocketAddr) -> SecondaryZone {
     SecondaryZone::new(ZoneConfig {
         limits: Default::default(),
@@ -707,7 +716,7 @@ async fn secondary_soa_check_matches_response_id_and_question() {
         from: vec![address.to_string()],
         catalog: None,
     });
-    assert!(update::should_transfer(&zone).await.unwrap().is_some());
+    assert!(should_transfer(&zone).await.unwrap().is_some());
     for serial in [249, 250] {
         let text = format!("@ 60 IN SOA ns. hostmaster. {serial} 0 0 0 0\n@ 60 IN NS ns.\n");
         let records = ZoneParser::new(text.as_bytes(), zone.config.apex.clone(), "test")
@@ -717,12 +726,12 @@ async fn secondary_soa_check_matches_response_id_and_question() {
             crate::zone::Zone::from_records(zone.config.apex.clone(), records).unwrap(),
         )));
         assert_eq!(
-            update::should_transfer(&zone).await.unwrap().is_some(),
+            should_transfer(&zone).await.unwrap().is_some(),
             serial == 249
         );
     }
-    assert!(update::should_transfer(&zone).await.is_err());
-    assert!(update::should_transfer(&zone).await.is_err());
+    assert!(should_transfer(&zone).await.is_err());
+    assert!(should_transfer(&zone).await.is_err());
     server.await.unwrap();
 }
 
@@ -790,7 +799,7 @@ async fn secondary_reuses_soa_connection_for_axfr() {
 
     let zone = plain_zone(address);
     let (shared, _, _) = catalog_shared();
-    let (primary_address, socket) = update::should_transfer(&zone).await.unwrap().unwrap();
+    let (primary_address, socket) = should_transfer(&zone).await.unwrap().unwrap();
     update::transfer_on_connection(&shared, &zone, primary_address, socket, None)
         .await
         .unwrap();
@@ -847,7 +856,7 @@ async fn transfer_drops_idle_connection_before_waiting_for_zone_lock() {
 
     let zone = Arc::new(plain_zone(address));
     let transfer = zone.transfer_lock.lock().await;
-    let (primary_address, socket) = update::should_transfer(&zone).await.unwrap().unwrap();
+    let (primary_address, socket) = should_transfer(&zone).await.unwrap().unwrap();
     let (shared, _, _) = catalog_shared();
     let transfer_zone = Arc::clone(&zone);
     let task = tokio::spawn(async move {
@@ -1943,7 +1952,7 @@ async fn revived_catalog_authorizes_migration_again() {
         let (mut socket, _) = listener.accept().await.unwrap();
         respond(&mut socket, NOERROR, &[Type::SOA], [1, 10, 10, 100, 60]).await;
     });
-    assert!(update::should_transfer(&old).await.unwrap().is_none());
+    assert!(should_transfer(&old).await.unwrap().is_none());
     primary.await.unwrap();
     migrate();
     assert!(!Arc::ptr_eq(&first, &member()));
@@ -2040,6 +2049,7 @@ async fn older_serial_does_not_renew_expire() {
     respond(&mut socket, NOERROR, &[Type::SOA], newer).await;
     respond(&mut socket, NOERROR, ZONE, older).await;
     closed(socket).await;
+    answer_soa(&second, older).await;
     assert_no_connection(&first).await;
     // t = 280.
     advance(40).await;
@@ -2180,4 +2190,50 @@ async fn kept_copy_checks_the_serial_and_backs_off_up_to_retry() {
     advance(1).await;
     answer_soa(&listener, newer).await;
     task.abort();
+}
+
+// RFC 1034 §4.3.5: a Primary Server whose AXFR fails must not keep the others from being used.
+#[tokio::test(start_paused = true)]
+async fn failed_axfr_goes_on_to_the_next_primary_in_the_same_round() {
+    let _clock = hold_clock();
+    let [old, new] = [1, 2].map(|serial| [serial, 100, 40, 102, 60]);
+    for restart in [false, true] {
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut zone = plain_zone(first.local_addr().unwrap());
+        zone.config
+            .from
+            .push(second.local_addr().unwrap().to_string());
+        let zone = Arc::new(zone);
+        let (shared, _, _) = catalog_shared();
+        let mut task = tokio::spawn(update::run(Arc::clone(&shared), Arc::clone(&zone)));
+        respond(&mut connection(&first).await, NOERROR, ZONE, old).await;
+        while zone.current.load().is_none() {
+            tokio::task::yield_now().await;
+        }
+        if restart {
+            task.abort();
+            let _ = task.await;
+            advance(100).await;
+            task = tokio::spawn(update::run(shared, Arc::clone(&zone)));
+        } else {
+            advance(100).await;
+        }
+        let mut socket = connection(&first).await;
+        respond(&mut socket, NOERROR, &[Type::SOA], new).await;
+        respond(&mut socket, REFUSED, &[], new).await;
+        closed(socket).await;
+        let mut socket = connection(&second).await;
+        respond(&mut socket, NOERROR, &[Type::SOA], new).await;
+        // The round is still running when EXPIRE passes.
+        advance(2).await;
+        assert_no_connection(&first).await;
+        assert!(zone.expired.load(Ordering::Relaxed));
+        assert_eq!(respond(&mut socket, NOERROR, ZONE, new).await, Type::AXFR);
+        while zone.current.load().as_ref().unwrap().serial() != Some(2) {
+            tokio::task::yield_now().await;
+        }
+        assert!(!zone.expired.load(Ordering::Relaxed));
+        task.abort();
+    }
 }

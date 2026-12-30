@@ -11,6 +11,9 @@ See the [CoreDNS secondary documentation](https://github.com/coredns/coredns/tre
 - Pharos extension: `max_records <n>` (default 4000000) and `max_bytes <n>` (default 1073741824, owner
   plus RDATA octets) cap one AXFR. A transfer that exceeds either is rejected with a WARN log, keeping
   the Zone in service. One AXFR must also finish within 10 minutes. CoreDNS has no such bounds.
+- A refresh asks the Primary Servers in turn. If the SOA check or the transfer of one fails, the next is
+  asked at once, and the refresh fails only after the last (RFC 1034 §4.3.5). A later one with the local
+  serial confirms the copy, so a newer version that only an earlier one holds waits for the next REFRESH.
 - A failed NOTIFY-triggered SOA check or transfer enters the RETRY state (RFC 1996 §3.11; RFC 1034 §4.3.5).
   A retry already pending keeps its time: a NOTIFY check asks one Primary Server, so repeated failures
   there do not stop the periodic check from reaching the others.
