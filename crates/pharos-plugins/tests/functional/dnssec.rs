@@ -1150,3 +1150,93 @@ async fn concurrent_cache_misses_produce_valid_signatures() {
         verify_signatures(&message.additionals().collect::<Vec<_>>());
     }
 }
+
+// The whole chain: `dnssec` signs what `file` serves from `denial.zone`.
+#[cfg(feature = "plugin-file")]
+async fn signed_zone_query(name: &Name, qtype: Type) -> Vec<u8> {
+    use pharos_server::{Action, Handler};
+
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dnssec");
+    let text = format!(
+        "miek.nl:0 {{\n dnssec {{\n key file {fixtures}/Kmiek.nl.+013+59725\n }}\n file {fixtures}/denial.zone\n}}"
+    );
+    let blocks = configure::<Chain>(&parse("Corefile", &text).unwrap(), directives()).unwrap();
+    let (mut listeners, _) = pharos_plugins::servers(blocks).unwrap();
+    let (_, server) = listeners.drain().next().unwrap();
+    let mut response = Vec::with_capacity(65535);
+    let action = server
+        .handle(
+            &do_query(name, qtype, Class::IN),
+            "127.0.0.1:1234".parse().unwrap(),
+            Protocol::Udp,
+            &mut response,
+        )
+        .await;
+    assert_eq!(action, Action::Respond);
+    response
+}
+
+fn do_query(name: &Name, qtype: Type, class: Class) -> Vec<u8> {
+    let mut wire = Vec::with_capacity(1232);
+    let mut builder = MessageBuilder::new(&mut wire, 1232, 1, 0x100).unwrap();
+    builder
+        .question(NameRef::parse(name.as_wire(), 0).unwrap(), qtype, class)
+        .unwrap();
+    builder
+        .record(
+            Section::Additional,
+            NameRef::parse(&[0], 0).unwrap(),
+            Type::OPT,
+            Class(1232),
+            0x8000,
+            &[],
+        )
+        .unwrap();
+    let _ = builder.finish();
+    wire
+}
+
+/// Owner, Next Domain Name, Type Bit Maps, CLASS and TTL of every NSEC in Authority.
+fn nsec_records(reply: &Message<'_>) -> Vec<(Name, Name, Vec<u8>, Class, u32)> {
+    reply
+        .authorities()
+        .filter_map(|rr| match rr.data().unwrap() {
+            pharos_proto::Rdata::Nsec { next, bitmap } => Some((
+                rr.name.to_name(),
+                next.to_name(),
+                bitmap.to_vec(),
+                rr.class,
+                rr.ttl,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+fn name(text: &str) -> Name {
+    text.parse().unwrap()
+}
+
+// RFC 9824 §3.1: a 254 or 255 octet name has no room for a \000 label, but still gets a proof.
+#[cfg(feature = "plugin-file")]
+#[tokio::test]
+async fn longest_qnames_get_a_signed_denial() {
+    let label = |len| "a".repeat(len);
+    let rest = format!("{0}.{0}.{0}.miek.nl.", label(63));
+    for (first, next_first) in [
+        (label(52), format!("{}\\000", label(52))),
+        (label(53), format!("{}b", label(52))),
+    ] {
+        let qname = name(&format!("{first}.{rest}"));
+        assert_eq!(qname.as_wire().len(), first.len() + 202);
+        let wire = signed_zone_query(&qname, Type::A).await;
+        let reply = Message::parse(&wire).unwrap();
+        assert_eq!(reply.rcode(), pharos_proto::Rcode::NOERROR);
+        let [(owner, next, ..)] = &nsec_records(&reply)[..] else {
+            panic!("expected one NSEC")
+        };
+        assert_eq!(*owner, qname);
+        assert_eq!(*next, name(&format!("{next_first}.{rest}")));
+        verify_signatures(&reply.authorities().collect::<Vec<_>>());
+    }
+}

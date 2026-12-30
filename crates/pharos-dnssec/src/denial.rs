@@ -182,6 +182,7 @@ pub fn black_lie(
         return Err(DenialError::OutOfZone);
     }
     let at_apex = qname == apex;
+    let referral = !at_apex && kind == BlackLieKind::Referral;
     let zone_cut = !at_apex && (kind == BlackLieKind::Referral || qtype == Type::DS);
     // RFC 4470 §3: The generated NSEC bitmap always sets RRSIG and NSEC.
     let mut types = if kind == BlackLieKind::NameError {
@@ -217,30 +218,53 @@ pub fn black_lie(
         types.retain(|t| *t != qtype);
     }
     // RFC 4470 §3: synthetic NSEC spans must not cover existing names.
-    let mut wire = qname.as_wire().to_vec();
-    // RFC 9824 §3.4: Append a zero octet to the first label for an unsigned referral span.
-    if kind == BlackLieKind::Referral && !at_apex {
-        // Append a zero octet to the first label for a minimal Referral span.
-        let len = usize::from(wire[0]);
-        // RFC 1035 §2.3.4: A DNS label is limited to 63 octets.
-        if len == 63 {
-            return Err(DenialError::NameTooLong);
-        }
-        wire[0] += 1;
-        wire.insert(1 + len, 0);
-    } else {
-        // RFC 9824 §3.1: Next Domain Name is QNAME with a leading label of one zero octet.
+    // RFC 9824 §3.4: an unsigned referral span starts after everything below the delegation.
+    // RFC 9824 §3.1: otherwise Next Domain Name is QNAME with a leading label of one zero octet.
+    // RFC 1035 §2.3.4: that label does not fit above 253 octets, where nothing can exist below QNAME.
+    let next = if !referral && qname.as_wire().len() <= 253 {
         // RFC 4470 §4: A leading zero-octet label increments a DNS name.
+        let mut wire = qname.as_wire().to_vec();
         wire.splice(0..0, [1, 0]);
-    }
-    let next = NameRef::parse(&wire, 0)
-        .map_err(|_| DenialError::NameTooLong)?
-        .to_name();
+        NameRef::parse(&wire, 0)
+            .map_err(|_| DenialError::NameTooLong)?
+            .to_name()
+    } else {
+        subtree_successor(qname, apex)?
+    };
     Ok(Nsec {
         owner: qname.clone(),
         next,
         bitmap: encode_bitmap(types),
     })
+}
+
+// RFC 4034 §6.1: the first name of at most 255 octets after `name` and every name below it,
+// or the Apex, which closes the NSEC chain, when the Zone has no such name.
+fn subtree_successor(name: &Name, apex: &Name) -> Result<Name, DenialError> {
+    let mut wire = name.as_wire().to_vec();
+    while wire.len() > apex.as_wire().len() {
+        let len = usize::from(wire[0]);
+        // RFC 9824 §3.4: append a zero octet to the first label.
+        // RFC 1035 §2.3.4: labels are limited to 63 octets and names to 255.
+        if len < 63 && wire.len() < 255 {
+            wire[0] += 1;
+            wire.insert(1 + len, 0);
+            break;
+        }
+        // Otherwise increment the last octet of the label that can be incremented.
+        if let Some(last) = wire[1..=len].iter().rposition(|&octet| octet != 255) {
+            // RFC 4034 §6.1: uppercase ASCII sorts as lowercase, so '@' is followed by '['.
+            let next = wire[1 + last].to_ascii_lowercase() + 1;
+            wire[1 + last] = if next == b'A' { b'[' } else { next };
+            wire.drain(2 + last..=len);
+            wire[0] = (last + 1) as u8;
+            break;
+        }
+        wire.drain(..=len);
+    }
+    Ok(NameRef::parse(&wire, 0)
+        .map_err(|_| DenialError::NameTooLong)?
+        .to_name())
 }
 
 /// Computes the binary NSEC3 SHA-1 hash using canonical uncompressed name wire data.
