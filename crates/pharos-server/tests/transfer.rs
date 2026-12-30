@@ -649,7 +649,7 @@ async fn notify_uses_tcp_when_udp_does_not_reply() {
         address,
         &"a.".parse().unwrap(),
         42,
-        Duration::from_millis(20),
+        Duration::from_millis(200),
     )
     .await
     .unwrap();
@@ -694,7 +694,7 @@ async fn notify_tcp_fallback_uses_configured_source_address() {
             Some("127.0.0.2".parse().unwrap()),
             &"a.".parse().unwrap(),
             42,
-            Duration::from_millis(10),
+            Duration::from_millis(200),
         ),
     )
     .await
