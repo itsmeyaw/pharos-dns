@@ -857,6 +857,85 @@ async fn a_target_outside_the_zones_is_resolved_through_the_chain() {
     rig.shutdown().await;
 }
 
+/// Asks the etcd zone for an alias of `NAME.other.`, which `template` answers without data.
+#[cfg(feature = "plugin-template")]
+async fn ask_alias_of_other(name: &str) -> Reply {
+    let alias = format!("{name}.skydns.test.");
+    let stub = stub_with(&[(&alias, json!({ "host": format!("{name}.other") }))]).await;
+    let authority = "authority \"other. 60 IN SOA ns.other. admin.other. 1 7200 1800 86400 60\"";
+    let rig = Rig::start(&format!(
+        "{ZONE}.:0 {{\n etcd {{\n endpoint {}\n }}\n}}\nother.:0 {{\n template IN ANY {{\n match ^gone\\.other\\.$\n fallthrough\n rcode NXDOMAIN\n {authority}\n }}\n template IN ANY {{\n match ^(empty|end)\\.other\\.$\n fallthrough\n {authority}\n }}\n template IN ANY {{\n match ^chain\\.other\\.$\n fallthrough\n answer \"chain.other. 60 IN CNAME end.other.\"\n {authority}\n }}\n template IN ANY {{\n match ^bare\\.other\\.$\n rcode NXDOMAIN\n }}\n}}",
+        stub.endpoint(false)
+    ))
+    .await;
+    let reply = rig.udp(&alias, Type::A).await;
+    rig.shutdown().await;
+    reply
+}
+
+#[cfg(feature = "plugin-template")]
+const OTHER_SOA: &str = "other. 60 SOA ns.other. admin.other.";
+
+// RFC 1034 §4.3.2 and RFC 6604 §3: the CNAME stays, with the RCODE of the target.
+// RFC 2308 §2.1: the SOA beside it is that of the target's zone.
+#[cfg(feature = "plugin-template")]
+#[tokio::test]
+async fn a_missing_target_elsewhere_brings_its_own_soa() {
+    ask_alias_of_other("gone").await.expect(
+        Rcode::NXDOMAIN,
+        &["gone.skydns.test. 300 CNAME gone.other."],
+        &[OTHER_SOA],
+        &[],
+    );
+}
+
+// RFC 2308 §2.2: NODATA carries the SOA of the target's zone, also after further CNAMEs.
+#[cfg(feature = "plugin-template")]
+#[tokio::test]
+async fn a_target_elsewhere_without_the_type_brings_its_own_soa() {
+    ask_alias_of_other("empty").await.expect(
+        Rcode::NOERROR,
+        &["empty.skydns.test. 300 CNAME empty.other."],
+        &[OTHER_SOA],
+        &[],
+    );
+    ask_alias_of_other("chain").await.expect(
+        Rcode::NOERROR,
+        &[
+            "chain.skydns.test. 300 CNAME chain.other.",
+            "chain.other. 60 CNAME end.other.",
+        ],
+        &[OTHER_SOA],
+        &[],
+    );
+}
+
+// RFC 2308 §2.1: a negative answer without a SOA gets none, not that of the alias's zone.
+#[cfg(feature = "plugin-template")]
+#[tokio::test]
+async fn a_missing_target_elsewhere_without_a_soa_gets_none() {
+    ask_alias_of_other("bare").await.expect(
+        Rcode::NXDOMAIN,
+        &["bare.skydns.test. 300 CNAME bare.other."],
+        &[],
+        &[],
+    );
+}
+
+// RFC 1034 §4.3.2: a target no Server Block serves is left to the resolver.
+#[tokio::test]
+async fn a_refused_target_is_noerror_with_the_cname_alone() {
+    let stub = stub_with(&[("away.skydns.test.", json!({"host": "away.elsewhere"}))]).await;
+    let rig = Rig::zone(&stub.endpoint(false), "").await;
+    rig.udp("away.skydns.test.", Type::A).await.expect(
+        Rcode::NOERROR,
+        &["away.skydns.test. 300 CNAME away.elsewhere."],
+        &[],
+        &[],
+    );
+    rig.shutdown().await;
+}
+
 // CoreDNS v1.15.0 plugin/normalize.go Zones: each Server Block, and each zone of a Directive, has its own etcd and path.
 #[tokio::test]
 async fn server_blocks_and_zones_are_served_from_their_own_etcd() {
