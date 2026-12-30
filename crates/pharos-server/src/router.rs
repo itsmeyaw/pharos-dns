@@ -242,7 +242,7 @@ impl<C> Router<C> {
                 .filter(|block| block.chain.is_some())
                 .find(|block| matches(block))
             {
-                // RFC 4035 §3.1.4.1: without parent authority, return child-apex DS NODATA.
+                // RFC 4035 §3.1.4.1, Erratum 5226: with no parent block the child answers DS, also if it forwards (as CoreDNS).
                 return Some(child);
             }
         }
