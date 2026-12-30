@@ -114,7 +114,7 @@ impl External {
                 cx.response,
                 max,
                 cx.query.id(),
-                0x8400 | (cx.query.flags() & 0x7910) | code.0,
+                response_flags(cx.query.flags(), q.qclass, code),
             )?;
             b.question(q.name, q.qtype, q.qclass)?;
             let mut answers = 0usize;
@@ -204,7 +204,7 @@ impl External {
                 cx.response,
                 max,
                 cx.query.id(),
-                0x8400 | (cx.query.flags() & 0x7910) | code.0,
+                response_flags(cx.query.flags(), q.qclass, code),
             )?;
             b.question(q.name, q.qtype, q.qclass)?;
             let mut answers = 0usize;
@@ -819,6 +819,10 @@ impl Plugin for External {
 impl External {
     async fn answer(&self, cx: &mut Context<'_, '_>) -> Option<Outcome> {
         let q = cx.query.questions().next()?;
+        // RFC 1035 §3.2.5: this data is IN class, which only QCLASS IN and ANY match.
+        if !matches!(q.qclass, Class::IN | Class::ANY) {
+            return None;
+        }
         // RFC 1034 §4.3.2: Answer from the nearest authoritative ancestor zone.
         let zone = self
             .zones
@@ -998,7 +1002,7 @@ impl External {
                 cx.response,
                 max,
                 cx.query.id(),
-                0x8400 | (cx.query.flags() & 0x7910) | code.0,
+                response_flags(cx.query.flags(), q.qclass, code),
             )?;
             b.question(q.name, q.qtype, q.qclass)?;
             if is_apex && q.qtype == Type::NS {
@@ -1115,6 +1119,12 @@ impl External {
             Err(error) => Outcome::Error(pharos_server::Error::Build(error)),
         })
     }
+}
+
+fn response_flags(query: u16, qclass: Class, code: Rcode) -> u16 {
+    // RFC 1035 §6.2: a QCLASS ANY Response is never authoritative.
+    let aa = if qclass == Class::ANY { 0 } else { 0x0400 };
+    0x8000 | aa | (query & 0x7910) | code.0
 }
 
 fn write_soa(

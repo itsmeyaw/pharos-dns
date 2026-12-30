@@ -571,3 +571,58 @@ async fn mixed_order_scenario() {
     lifecycle.run(Phase::Shutdown).await.unwrap();
     task.abort();
 }
+
+// RFC 1035 §3.2.5: QCLASS ANY is a wildcard; this data is IN, so CH and HS do not match it.
+#[tokio::test]
+#[cfg(feature = "plugin-chaos")]
+async fn only_in_and_any_classes_get_external_data() {
+    let (endpoint, task) = api(local_ip()).await;
+    let text = format!(
+        ".:0 {{\n chaos\n k8s_external example.com in-addr.arpa\n kubernetes cluster.local {{\n  endpoint {endpoint}\n  startup_timeout 3s\n }}\n}}"
+    );
+    let (mut configured, lifecycle) =
+        servers(configure::<Chain>(&parse("Corefile", &text).unwrap(), directives()).unwrap())
+            .unwrap();
+    lifecycle.run(Phase::Startup).await.unwrap();
+    let (_, server) = configured.drain().next().unwrap();
+    for (name, kind, code) in [
+        ("svc1.testns.example.com.", Type::A, Rcode::NOERROR),
+        ("svc0.testns.example.com.", Type::A, Rcode::NXDOMAIN),
+        ("4.3.2.1.in-addr.arpa.", Type::PTR, Rcode::NOERROR),
+        ("example.com.", Type::SOA, Rcode::NOERROR),
+    ] {
+        let name: Name = name.parse().unwrap();
+        for class in [Class::CH, Class::HS, Class::ANY] {
+            let mut request = Vec::with_capacity(512);
+            let mut builder = MessageBuilder::new(&mut request, 512, 1, 0).unwrap();
+            builder
+                .question(NameRef::parse(name.as_wire(), 0).unwrap(), kind, class)
+                .unwrap();
+            let _ = builder.finish();
+            let mut response = Vec::with_capacity(65535);
+            assert_eq!(
+                server
+                    .handle(
+                        &request,
+                        "127.0.0.1:1234".parse().unwrap(),
+                        Protocol::Udp,
+                        &mut response
+                    )
+                    .await,
+                Action::Respond
+            );
+            let message = Message::parse(&response).unwrap();
+            // RFC 1035 §6.2: a QCLASS ANY Response is never authoritative.
+            assert!(!message.aa(), "{name} {class:?}");
+            let records = message.answers().chain(message.authorities());
+            if class == Class::ANY {
+                assert_eq!(message.rcode(), code, "{name}");
+                assert_eq!(records.map(|rr| rr.class).collect::<Vec<_>>(), [Class::IN]);
+            } else {
+                assert_eq!(records.count(), 0, "{name} {class:?}");
+            }
+        }
+    }
+    lifecycle.run(Phase::Shutdown).await.unwrap();
+    task.abort();
+}

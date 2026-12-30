@@ -14,6 +14,7 @@
 - AXFR emits SRV records for hostname targets without resolving their address records; transfer generation is synchronous.
 - A/AAAA alias queries keep their CNAME; the target lookup sets the final RCODE, and negative answers carry target Authority records (RFC 1034 §4.3.2, RFC 6604 §3, RFC 2308 §3).
 - AXFR omits unavailable IPv6 address RRs and deduplicates repeated address and SRV records.
+- QCLASS CH, HS and others pass to the next Plugin. QCLASS ANY gets the IN data with AA clear (RFC 1035 §§3.2.5, 6.2). The server refuses non-IN classes unless `forward` or `chaos` is configured on the Listener.
 
 ## Sources
 
