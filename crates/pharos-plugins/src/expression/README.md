@@ -44,6 +44,6 @@ provides the type to pass to `compile_with_variables` for subsequent variables.
   Out-of-range floating-point `int` conversion uses Rust's saturating cast;
   Go's result is architecture-specific.
 - The uncompressed `size` inherits the log formatter's limitation for
-  unsupported or malformed name-bearing RDATA.
+  A6 or malformed name-bearing RDATA.
 - Scoped IPv6 addresses use numeric scope IDs; CoreDNS may use interface names.
   Wildcard Listener addresses remain wildcard when the destination is unknown.

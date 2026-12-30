@@ -459,7 +459,7 @@
 - EDE parsing preserves invalid UTF-8 EXTRA-TEXT bytes and renders replacement characters; encoding rejects invalid UTF-8. This parse/encode asymmetry follows CoreDNS rendering compatibility while RFC 8914 §2 requires UTF-8.
 - ECS FAMILY 0 is rejected; RFC 7871 §6 defines FAMILY 1 for IPv4 and FAMILY 2 for IPv6.
 - The requested record-data families are complete: the typed RDATA parser supports A, AAAA, NS, CNAME, PTR, MX, SOA, TXT, HINFO, CAA, URI, SRV, NAPTR, DS, CDS, DNSKEY, CDNSKEY, RRSIG, NSEC, NSEC3, NSEC3PARAM, SVCB, HTTPS, TLSA, SSHFP, ZONEMD and TSIG.
-- Unsupported name-bearing types are rejected by the typed parser; other types remain opaque, preserve their bytes and print in RFC 3597 form rather than using their CoreDNS presentation. CoreDNS v1.15.0's `miekg/dns` v1.1.73 accepts malformed generic RDATA layouts and short NSEC3/ZONEMD cases that Pharos rejects under RFC 3597 §§3, 5, RFC 5155 §3.1.6, and RFC 8976 §2.2.3; see the live differential tests.
+- Legacy name-bearing types (MD, MF, MB, MG, MR, MINFO, RP, AFSDB, RT, NSAP-PTR, SIG, PX, NXT, KX, TALINK, LP) are decoded and written with names uncompressed (RFC 3597 §4), and print in RFC 3597 form. IPSECKEY, HIP, AMTRELAY and TKEY stay opaque and are rejected if a name is compressed. Other types remain opaque, preserve their bytes and print in RFC 3597 form rather than using their CoreDNS presentation. CoreDNS v1.15.0's `miekg/dns` v1.1.73 accepts malformed generic RDATA layouts and short NSEC3/ZONEMD cases that Pharos rejects under RFC 3597 §§3, 5, RFC 5155 §3.1.6, and RFC 8976 §2.2.3; see the live differential tests.
 - Zone-file presentation parsing is separate from the wire RDATA parser.
 - TTLs are unsigned 32-bit values on the wire and in master files: a TTL with the high bit set is kept as that unsigned value instead of being treated as zero (RFC 8767 §4, replacing RFC 2181 §8). RRset TTL normalization, the negative-answer SOA rules and `rewrite` still change TTLs as before, and `cache` stores at most 604800 seconds.
 - A record without RDATA (for example `www IN A`, `www IN TXT` or `www IN MX`) is rejected with its line and column (RFC 1035 §5.1). miekg/dns accepts it and packs empty or zero-filled RDATA, its form for dynamic update records, so such a Zone file loads in CoreDNS and serves malformed answers. Write `\# 0` (RFC 3597 §5) where an empty RDATA is meant; APL may still hold zero items (RFC 3123 §4).
@@ -497,7 +497,7 @@
 - The default TCP read, write, and idle timeouts are 3, 5, and 10 seconds, respectively, matching CoreDNS v1.15.0 `core/dnsserver/server.go`.
 - On Linux, each `sendmmsg` sends one Response (nix-rust/nix#2797).
 - Self Lookup is limited to 10 nested Self Lookups; CoreDNS v1.15.0 does not enforce a depth limit. This prevents unbounded recursion, for example from a cycle of ExternalName Services. Exceeding the limit returns a Plugin error, normally answered with SERVFAIL.
-- Copying a Query for Self Lookup re-encodes its records. It fails if RDATA is malformed, contains an unsupported name-bearing type, or the resulting Message exceeds 65,535 bytes; CoreDNS copies its decoded Message instead.
+- Copying a Query for Self Lookup re-encodes its records. It fails if RDATA is malformed or the resulting Message exceeds 65,535 bytes; CoreDNS copies its decoded Message instead.
 
 ## Conformance branch compatibility notes
 

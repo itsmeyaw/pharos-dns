@@ -5,31 +5,83 @@ use std::{
 
 use crate::{BuildError, MessageBuffer, NameRef, RdataWriter, Type};
 
-// shortcut: reject unsupported name-bearing types until their names can be relocated.
-fn unsupported_name_type(rtype: Type) -> bool {
+// RFC 3597 §4: types with names to decompress: fixed prefix length, name count, opaque tail.
+fn name_layout(rtype: Type) -> Option<(usize, usize, bool)> {
+    match rtype {
+        Type::MD | Type::MF | Type::MB | Type::MG | Type::MR | Type::NSAP_PTR => {
+            Some((0, 1, false))
+        }
+        Type::MINFO | Type::RP | Type::TALINK => Some((0, 2, false)),
+        Type::AFSDB | Type::RT | Type::KX | Type::LP => Some((2, 1, false)),
+        // RFC 2163 §4: PX has a preference and two names.
+        Type::PX => Some((2, 2, false)),
+        // RFC 2535 §4.1: SIG has an 18-octet prefix, the signer name and the signature.
+        Type::SIG => Some((18, 1, true)),
+        // RFC 2535 §5.2: NXT has the next name and a type bitmap.
+        Type::NXT => Some((0, 1, true)),
+        _ => None,
+    }
+}
+
+// Types whose embedded names are never compressed, so their RDATA stays opaque.
+fn has_opaque_names(rtype: Type) -> bool {
     matches!(
         rtype,
-        Type::MD
-            | Type::MF
-            | Type::MB
-            | Type::MG
-            | Type::MR
-            | Type::MINFO
-            | Type::RP
-            | Type::AFSDB
-            | Type::RT
-            | Type::NSAP_PTR
-            | Type::SIG
-            | Type::PX
-            | Type::NXT
-            | Type::KX
-            | Type::IPSECKEY
-            | Type::HIP
-            | Type::TALINK
-            | Type::LP
-            | Type::TKEY
-            | Type::AMTRELAY
+        Type::IPSECKEY | Type::HIP | Type::AMTRELAY | Type::TKEY
     )
+}
+
+// RFC 1035 §3.1: skip one name, rejecting compression pointers and overlong names.
+fn skip_uncompressed_name(mut bytes: &[u8]) -> Result<&[u8], RdataError> {
+    let mut total = 1;
+    loop {
+        let (&len, rest) = bytes.split_first().ok_or(RdataError)?;
+        if len == 0 {
+            return Ok(rest);
+        }
+        total += 1 + usize::from(len);
+        if len > 63 || total > 255 {
+            return Err(RdataError);
+        }
+        bytes = rest.get(usize::from(len)..).ok_or(RdataError)?;
+    }
+}
+
+// RFC 3597 §3: opaque RDATA can be relocated only when its names hold no compression pointer.
+fn check_opaque_names(rtype: Type, bytes: &[u8]) -> Result<(), RdataError> {
+    match rtype {
+        // RFC 4025 §2.5: a gateway of type 3 is an uncompressed name.
+        Type::IPSECKEY => {
+            let header = bytes.get(..3).ok_or(RdataError)?;
+            if header[1] == 3 {
+                skip_uncompressed_name(&bytes[3..])?;
+            }
+        }
+        // RFC 8005 §5: Rendezvous Server names follow the HIT and public key, uncompressed.
+        Type::HIP => {
+            let header = bytes.get(..4).ok_or(RdataError)?;
+            let start = 4
+                + usize::from(header[0])
+                + usize::from(u16::from_be_bytes([header[2], header[3]]));
+            let mut rest = bytes.get(start..).ok_or(RdataError)?;
+            while !rest.is_empty() {
+                rest = skip_uncompressed_name(rest)?;
+            }
+        }
+        // RFC 8777 §4.2.4: a relay of type 3 is one uncompressed name.
+        Type::AMTRELAY => {
+            let header = bytes.get(..2).ok_or(RdataError)?;
+            if header[1] & 0x7f == 3 && !skip_uncompressed_name(&bytes[2..])?.is_empty() {
+                return Err(RdataError);
+            }
+        }
+        // RFC 2930 §2.1: the TKEY Algorithm name is never compressed.
+        Type::TKEY => {
+            skip_uncompressed_name(bytes)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Malformed or unsupported typed record data.
@@ -675,6 +727,14 @@ pub enum Rdata<'a> {
         error: u16,
         other: &'a [u8],
     },
+    /// Other name-bearing data, such as MB, RP, SIG or PX: `prefix`, one or two names, `suffix`.
+    /// Writing it never compresses the names.
+    Names {
+        rtype: Type,
+        prefix: &'a [u8],
+        names: [Option<NameRef<'a>>; 2],
+        suffix: &'a [u8],
+    },
     /// Opaque data in RFC 3597 format. Re-encoding preserves the original bytes,
     /// so it is only safe to relocate data that contains no compression pointers.
     Unknown(Type, &'a [u8]),
@@ -1116,12 +1176,49 @@ impl<'a> Rdata<'a> {
                     other,
                 })
             }
-            _ if unsupported_name_type(rtype) => Err(RdataError),
+            _ if has_opaque_names(rtype) => {
+                check_opaque_names(rtype, bytes)?;
+                Ok(Self::Unknown(rtype, bytes))
+            }
             // shortcut: other record types stay opaque, add typed formats before zone parsing.
             // RFC 4701 §3.1: DHCID RDATA stays opaque bytes, not parsed.
             // RFC 1035 §3.3.10: NULL RDATA carries arbitrary opaque octets.
-            _ => Ok(Self::Unknown(rtype, bytes)),
+            _ => match name_layout(rtype) {
+                Some(layout) => Self::parse_names(rtype, layout, wire, offset, bytes),
+                None => Ok(Self::Unknown(rtype, bytes)),
+            },
         }
+    }
+
+    // RFC 3597 §4: receivers decompress these names, so the view resolves their pointers.
+    fn parse_names(
+        rtype: Type,
+        (prefix_len, count, has_suffix): (usize, usize, bool),
+        wire: &'a [u8],
+        offset: usize,
+        bytes: &'a [u8],
+    ) -> Result<Self, RdataError> {
+        let prefix = bytes.get(..prefix_len).ok_or(RdataError)?;
+        let mut cursor = prefix_len;
+        let mut names = [None, None];
+        for slot in names.iter_mut().take(count) {
+            if cursor >= bytes.len() {
+                return Err(RdataError);
+            }
+            let name = NameRef::parse(wire, offset + cursor).map_err(|_| RdataError)?;
+            cursor += name.wire_len();
+            *slot = Some(name);
+        }
+        let suffix = bytes.get(cursor..).ok_or(RdataError)?;
+        if !has_suffix && !suffix.is_empty() {
+            return Err(RdataError);
+        }
+        Ok(Self::Names {
+            rtype,
+            prefix,
+            names,
+            suffix,
+        })
     }
 
     /// Returns the type associated with this data.
@@ -1156,7 +1253,7 @@ impl<'a> Rdata<'a> {
             Self::Sshfp { .. } => Type::SSHFP,
             Self::Zonemd { .. } => Type::ZONEMD,
             Self::Tsig { .. } => Type::TSIG,
-            Self::Unknown(rtype, _) => *rtype,
+            Self::Names { rtype, .. } | Self::Unknown(rtype, _) => *rtype,
         }
     }
 
@@ -1467,8 +1564,33 @@ impl<'a> Rdata<'a> {
                 writer.write_bytes(&other_len.to_be_bytes())?;
                 writer.write_bytes(other)
             }
+            // RFC 3597 §4: never compress names outside the RFC 1035 well-known layouts above.
+            Self::Names {
+                rtype,
+                prefix,
+                names,
+                suffix,
+            } => {
+                let (prefix_len, count, has_suffix) =
+                    name_layout(*rtype).ok_or(BuildError::InvalidRdata)?;
+                if prefix.len() != prefix_len
+                    || names.iter().flatten().count() != count
+                    || (!has_suffix && !suffix.is_empty())
+                {
+                    return Err(BuildError::InvalidRdata);
+                }
+                writer.write_bytes(prefix)?;
+                for name in names.iter().flatten() {
+                    writer.write_uncompressed_name(*name)?;
+                }
+                writer.write_bytes(suffix)
+            }
+            Self::Unknown(rtype, bytes) if has_opaque_names(*rtype) => {
+                check_opaque_names(*rtype, bytes).map_err(|_| BuildError::InvalidRdata)?;
+                writer.write_bytes(bytes)
+            }
             Self::Unknown(rtype, _)
-                if unsupported_name_type(*rtype)
+                if name_layout(*rtype).is_some()
                     || matches!(
                         *rtype,
                         Type::A
@@ -1806,6 +1928,29 @@ impl fmt::Display for Rdata<'_> {
                     write!(f, "{byte:02x}")?;
                 }
                 Ok(())
+            }
+            // RFC 3597 §5: the generic form is valid for known types; write the names uncompressed.
+            Self::Names {
+                prefix,
+                names,
+                suffix,
+                ..
+            } => {
+                let names_len: usize = names
+                    .iter()
+                    .flatten()
+                    .map(|name| 1 + name.labels().map(|label| 1 + label.len()).sum::<usize>())
+                    .sum();
+                write!(f, "\\# {} ", prefix.len() + names_len + suffix.len())?;
+                display_hex(f, prefix)?;
+                for name in names.iter().flatten() {
+                    for label in name.labels() {
+                        write!(f, "{:02X}", label.len())?;
+                        display_hex(f, label)?;
+                    }
+                    f.write_str("00")?;
+                }
+                display_hex(f, suffix)
             }
             Self::Unknown(_, bytes) => {
                 // RFC 3597 §5: unknown RDATA is presented as length and hexadecimal octets.

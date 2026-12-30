@@ -8,7 +8,7 @@ use aws_lc_rs::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pharos_dnssec::{
-    canonical::{CanonicalRecord, signed_data},
+    canonical::{CanonicalRecord, canonical_rdata, signed_data},
     digest::key_tag,
     sign::{SignError, SigningKey},
 };
@@ -108,6 +108,83 @@ fn ed25519_matches_rfc_8032_vector() {
     let verifier = UnparsedPublicKey::new(&signature::ED25519, original.public_key().as_ref());
     assert!(verifier.verify(b"", &signature).is_ok());
     assert!(verifier.verify(b"altered", &signature).is_err());
+}
+
+// RFC 4034 §6.2 item 3, as corrected by RFC 6840 §5.1: the RDATA names of the listed types are
+// lowercased for signing; RFC 3597 §7: names in other types keep their case.
+#[test]
+fn legacy_name_types_are_signed_over_their_canonical_form() {
+    const UPPER: &[u8] = b"\x04HOST\x07EXAMPLE\0";
+    const LOWER: &[u8] = b"\x04host\x07example\0";
+    let sig_prefix = [0, 1, 15, 2, 0, 0, 1, 44, 0, 0, 0, 2, 0, 0, 0, 1, 0x12, 0x34];
+    // Type, fixed prefix, name count, opaque tail, whether the names are lowercased.
+    type Case<'a> = (Type, &'a [u8], usize, &'a [u8], bool);
+    let cases: [Case; 16] = [
+        (Type::MD, &[], 1, &[], true),
+        (Type::MF, &[], 1, &[], true),
+        (Type::MB, &[], 1, &[], true),
+        (Type::MG, &[], 1, &[], true),
+        (Type::MR, &[], 1, &[], true),
+        (Type::MINFO, &[], 2, &[], true),
+        (Type::RP, &[], 2, &[], true),
+        (Type::AFSDB, &[0, 1], 1, &[], true),
+        (Type::RT, &[0, 1], 1, &[], true),
+        (Type::SIG, &sig_prefix, 1, b"SIGNATURE", true),
+        (Type::PX, &[0, 1], 2, &[], true),
+        (Type::NXT, &[], 1, &[0x40, 0, 0, 1], true),
+        (Type::KX, &[0, 1], 1, &[], true),
+        (Type::NSAP_PTR, &[], 1, &[], false),
+        (Type::TALINK, &[], 2, &[], false),
+        (Type::LP, &[0, 1], 1, &[], false),
+    ];
+    // RFC 8032 §7.1: the first Ed25519 test vector's seed.
+    let pkcs8 = hex(
+        "302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+    );
+    let key = SigningKey::from_pkcs8(15, &pkcs8).unwrap();
+    let public = Ed25519KeyPair::from_pkcs8(&pkcs8).unwrap();
+    let verifier = UnparsedPublicKey::new(&signature::ED25519, public.public_key().as_ref());
+    let owner: Name = "WWW.Example.".parse().unwrap();
+    let signer: Name = "Example.".parse().unwrap();
+    for (rtype, prefix, names, tail, lowercased) in cases {
+        let rdata = [prefix, &UPPER.repeat(names), tail].concat();
+        let canonical = [
+            prefix,
+            &(if lowercased { LOWER } else { UPPER }).repeat(names),
+            tail,
+        ]
+        .concat();
+        let data = Rdata::parse(rtype, &rdata).unwrap();
+        assert_eq!(canonical_rdata(&data), Ok(canonical.clone()), "{rtype}");
+
+        let rrsig = Rdata::Rrsig {
+            type_covered: rtype,
+            algorithm: 15,
+            labels: 2,
+            original_ttl: 300,
+            expiration: 2,
+            inception: 1,
+            key_tag: 0x1234,
+            signer: signer.as_name_ref(),
+            signature: &[],
+        };
+        let record = CanonicalRecord {
+            owner: owner.as_name_ref(),
+            class: Class::IN,
+            data,
+        };
+        let signed = key.sign(&signed_data(&rrsig, &[record]).unwrap()).unwrap();
+
+        // RFC 4034 §3.1.8.1: RRSIG RDATA without Signature, then the canonical RR.
+        let mut expected = rtype.0.to_be_bytes().to_vec();
+        expected.extend_from_slice(&[15, 2, 0, 0, 1, 44, 0, 0, 0, 2, 0, 0, 0, 1, 0x12, 0x34]);
+        expected.extend_from_slice(b"\x07example\0\x03www\x07example\0");
+        expected.extend_from_slice(&rtype.0.to_be_bytes());
+        expected.extend_from_slice(&[0, 1, 0, 0, 1, 44]);
+        expected.extend_from_slice(&(canonical.len() as u16).to_be_bytes());
+        expected.extend_from_slice(&canonical);
+        assert!(verifier.verify(&expected, &signed).is_ok(), "{rtype}");
+    }
 }
 
 #[test]

@@ -39,7 +39,8 @@ pub(crate) fn message_len(message: Message<'_>) -> usize {
                 Ok(Rdata::Rrsig { signer, .. }) => expand(signer),
                 Ok(Rdata::Nsec { next, .. }) => expand(next),
                 Ok(Rdata::Tsig { algorithm, .. }) => expand(algorithm),
-                // shortcut: unsupported or malformed name-bearing RDATA stays encoded; extend pharos-proto to decode it.
+                Ok(Rdata::Names { names, .. }) => names.into_iter().flatten().for_each(expand),
+                // shortcut: A6 or malformed name-bearing RDATA stays encoded; extend pharos-proto to decode it.
                 _ => {}
             }
             // RFC 1035 §4.1.3: An RR has NAME, TYPE, CLASS, TTL, RDLENGTH, and RDATA.

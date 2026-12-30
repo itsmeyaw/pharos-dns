@@ -12,7 +12,7 @@
 - `{rflags}` also describes the Message before truncation; CoreDNS scrubs its recorded Message in place, so its `{rflags}` shows `tc` when the Listener truncates.
 - A Drop is logged with `-` RCODE and flags and zero size; a Plugin error is logged as a synthesized SERVFAIL.
 - Zone Transfer streams are classified as `META` errors and logged with `-` RCODE and flags and zero size; CoreDNS logs the last transferred Message's RCODE and flags and the total transferred size.
-- The formatter cannot expand compressed names in unsupported RDATA when calculating Message size.
+- The formatter cannot expand compressed names in A6 or malformed RDATA when calculating Message size.
 
 ## Sources
 

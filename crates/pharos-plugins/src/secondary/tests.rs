@@ -215,6 +215,72 @@ async fn secondary_axfr_stores_compressed_rdata_names_uncompressed() {
     );
 }
 
+// RFC 3597 §4: legacy name-bearing types survive AXFR with their names decompressed.
+#[tokio::test]
+async fn secondary_axfr_keeps_legacy_name_bearing_records() {
+    // A pointer to the Question name at offset 12, and the same name uncompressed.
+    const POINTER: &[u8] = &[0xc0, 0x0c];
+    const APEX: &[u8] = b"\x07example\x03org\x00";
+    let sig_prefix = [0, 1, 8, 2, 0, 0, 0, 60, 0, 0, 0, 9, 0, 0, 0, 1, 0, 7];
+    let cases: Vec<(Type, Vec<u8>, Vec<u8>)> = [
+        (Type::MB, &[][..], 1, &[][..]),
+        (Type::MG, &[], 1, &[]),
+        (Type::MINFO, &[], 2, &[]),
+        (Type::RP, &[], 2, &[]),
+        (Type::AFSDB, &[0, 1], 1, &[]),
+        (Type::RT, &[0, 1], 1, &[]),
+        (Type::PX, &[0, 1], 2, &[]),
+        (Type::KX, &[0, 1], 1, &[]),
+        (Type::SIG, &sig_prefix, 1, &[1, 2, 3]),
+        (Type::NXT, &[], 1, &[0x40, 0, 0, 1]),
+    ]
+    .into_iter()
+    .map(|(rtype, prefix, names, suffix)| {
+        (
+            rtype,
+            [prefix, &POINTER.repeat(names), suffix].concat(),
+            [prefix, &APEX.repeat(names), suffix].concat(),
+        )
+    })
+    // RFC 4025 §2.5: the IPSECKEY gateway name is never compressed.
+    .chain([(
+        Type::IPSECKEY,
+        [&[10, 3, 2][..], APEX, &[4, 5]].concat(),
+        [&[10, 3, 2][..], APEX, &[4, 5]].concat(),
+    )])
+    .collect();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let zone = plain_zone(listener.local_addr().unwrap());
+    let sent = cases.clone();
+    let primary = tokio::spawn(serve_axfr(listener, 1, move |builder, apex| {
+        for (rtype, wire, _) in &sent {
+            builder
+                .record(
+                    pharos_proto::Section::Answer,
+                    apex,
+                    *rtype,
+                    Class::IN,
+                    60,
+                    wire,
+                )
+                .unwrap();
+        }
+    }));
+    let (shared, _, _) = catalog_shared();
+    update::transfer(&shared, &zone).await.unwrap();
+    primary.await.unwrap();
+    let snapshot = zone.current.load_full().unwrap();
+    for (rtype, _, stored) in cases {
+        assert!(
+            snapshot
+                .records()
+                .iter()
+                .any(|record| record.rtype == rtype && record.rdata == stored),
+            "{rtype}"
+        );
+    }
+}
+
 #[test]
 fn secondary_setup_applies_transfer_limits() {
     let corefile = "example.org:53 {\n secondary {\n transfer from 127.0.0.1\n max_records 10\n max_bytes 4096\n }\n}";

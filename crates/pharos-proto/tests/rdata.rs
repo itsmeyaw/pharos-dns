@@ -508,18 +508,89 @@ fn mx_and_soa_reject_truncated_fields_and_extra_bytes() {
     }
 }
 
+// RFC 3597 §4: decompress legacy names, so a rebuilt Message carries no stale pointer.
+#[test]
+fn legacy_names_are_decompressed_when_rewritten() {
+    let host: Name = "a.".parse().unwrap();
+    let host = NameRef::parse(host.as_wire(), 0).unwrap();
+    let mut wire = Vec::new();
+    let mut builder = MessageBuilder::new(&mut wire, 512, 0, 0).unwrap();
+    // RP naming the owner twice through pointers to offset 12.
+    builder
+        .record(
+            Section::Answer,
+            host,
+            Type::RP,
+            Class::IN,
+            0,
+            &[0xc0, 12, 0xc0, 12],
+        )
+        .unwrap();
+    let _ = builder.finish();
+    let data = Message::parse(&wire)
+        .unwrap()
+        .answers()
+        .next()
+        .unwrap()
+        .data()
+        .unwrap();
+    assert_eq!(data.to_string(), r"\# 6 016100016100");
+    let root: Name = ".".parse().unwrap();
+    let root = NameRef::parse(root.as_wire(), 0).unwrap();
+    let mut out = Vec::new();
+    let mut builder = MessageBuilder::new(&mut out, 512, 0, 0).unwrap();
+    builder
+        .record_with(Section::Answer, root, Type::RP, Class::IN, 0, |w| {
+            data.write(w)
+        })
+        .unwrap();
+    let _ = builder.finish();
+    let rewritten = Message::parse(&out).unwrap();
+    assert_eq!(rewritten.answers().next().unwrap().rdata, b"\x01a\0\x01a\0");
+}
+
+// RFC 3597 §3: types whose names are never compressed stay opaque, and a pointer is rejected.
+#[test]
+fn never_compressed_name_types_stay_opaque() {
+    for (rtype, plain, compressed) in [
+        (
+            Type::IPSECKEY,
+            &b"\x0a\x03\x02\x01a\0\x04"[..],
+            &b"\x0a\x03\x02\xc0\x0c\x04"[..],
+        ),
+        (
+            Type::HIP,
+            &b"\x01\x02\x00\x01\x0a\x0b\x01a\0"[..],
+            &b"\x01\x02\x00\x01\x0a\x0b\xc0\x0c"[..],
+        ),
+        (
+            Type::AMTRELAY,
+            &b"\x0a\x03\x01a\0"[..],
+            &b"\x0a\x03\xc0\x0c"[..],
+        ),
+    ] {
+        assert_eq!(
+            Rdata::parse(rtype, plain),
+            Ok(Rdata::Unknown(rtype, plain)),
+            "{rtype}"
+        );
+        assert!(Rdata::parse(rtype, compressed).is_err(), "{rtype}");
+    }
+}
+
 #[test]
 fn unsupported_name_bearing_rdata_cannot_be_relocated_as_opaque_bytes() {
     for rtype in [Type::MB, Type::RRSIG, Type::SVCB, Type::TSIG] {
         let wire = message(rtype, &[0xc0, 12]);
-        assert!(
+        assert_eq!(
             Message::parse(&wire)
                 .unwrap()
                 .answers()
                 .next()
                 .unwrap()
                 .data()
-                .is_err()
+                .is_ok(),
+            rtype == Type::MB
         );
         let root: Name = ".".parse().unwrap();
         let root = NameRef::parse(root.as_wire(), 0).unwrap();
