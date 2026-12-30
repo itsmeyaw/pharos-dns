@@ -251,13 +251,21 @@ impl Dnssec {
         // shortcut: cache misses allocate parser/canonical/cache buffers; reuse bounded scratch after measuring miss cost.
         let original = cx.response.clone();
         let message = Message::parse(&original).map_err(|_| Error::InvalidQuery)?;
-        // RFC 4035 §2.2: a chain into a delegation is signed as data, without signing its NS.
-        let kind = match typify_response(Some(&message), now as i64) {
-            ResponseType::Referral if message.answer_count() > 0 => ResponseType::Positive,
-            kind => kind,
-        };
         let soa = message.authorities().find(|rr| rr.rtype == Type::SOA);
         let question = message.questions().next().ok_or(Error::InvalidQuery)?;
+        // RFC 4035 §2.2: NS at or above an alias is the apex RRset of its Zone, not a delegation;
+        // `file` adds it after an in-Zone CNAME.
+        let kind = match typify_response(Some(&message), now as i64) {
+            ResponseType::Referral
+                if message.answer_count() > 0
+                    && message.authorities().any(|rr| {
+                        rr.rtype == Type::NS && question.name.is_subdomain_of(rr.name)
+                    }) =>
+            {
+                ResponseType::Positive
+            }
+            kind => kind,
+        };
         // The name whose status the Response reports, unless its chain cannot be followed to the end.
         let last = chain_end(&message, question.name);
         let denial = matches!(kind, ResponseType::NxDomain | ResponseType::NoData);
@@ -375,7 +383,10 @@ impl Dnssec {
         // RFC 6672 §5.3.1: A DNAME-synthesized CNAME is never signed.
         // RFC 4035 §3: Do not sign CNAME records synthesized from DNAME RRs.
         let signs_section = |section, rtype, owner| {
-            (!referral || (section == Section::Authority && matches!(rtype, Type::DS | Type::NSEC)))
+            // RFC 4035 §§2.2, 3.1.1: the CNAMEs before a Referral are signed in Answer.
+            (!referral
+                || section == Section::Answer
+                || (section == Section::Authority && matches!(rtype, Type::DS | Type::NSEC)))
                 // RFC 4035 §3.1.1: a CNAME chain before a denial is signed in Answer.
                 && (!denial || section != Section::Additional)
                 && !(section == Section::Answer
@@ -583,7 +594,12 @@ impl Dnssec {
                 if rrset_complete
                     && !matches!(rr.rtype, Type::RRSIG | Type::OPT | Type::TSIG)
                     && signs_section(section, rr.rtype, rr.name)
-                    && let Some(zone) = self.zone_for(rr.name)
+                    // RFC 4035 §2.4: the parent Zone signs the DS and NSEC at a delegation.
+                    && let Some(zone) = if referral && section == Section::Authority {
+                        self.parent_zone(rr.name)
+                    } else {
+                        self.zone_for(rr.name)
+                    }
                 {
                     let (signed, omitted) = self.sign_set(
                         &mut builder,

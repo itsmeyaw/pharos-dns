@@ -1996,3 +1996,170 @@ async fn a_chain_with_an_unknown_end_gets_no_nsec() {
         assert_eq!(signed(Type::RRSIG), links, "{case}");
     }
 }
+
+fn types(records: impl Iterator<Item = Type>) -> Vec<Type> {
+    records.collect()
+}
+
+// RFC 4035 §2.2: a CNAME into a delegation is signed; the delegation NS and glue never are.
+// RFC 4035 §3.1.4: the delegation is proven by its signed DS, or by an NSEC without DS.
+#[cfg(feature = "plugin-file")]
+#[tokio::test]
+async fn cname_into_a_delegation_signs_the_cname_and_proves_the_cut() {
+    for (qname, cut, proof) in [
+        ("into.miek.nl.", "sub.miek.nl.", Type::NSEC),
+        ("intosec.miek.nl.", "secure.miek.nl.", Type::DS),
+    ] {
+        let wire = signed_zone_query(&name(qname), Type::A).await;
+        let reply = Message::parse(&wire).unwrap();
+        assert_eq!(reply.rcode(), pharos_proto::Rcode::NOERROR, "{qname}");
+        assert_eq!(
+            types(reply.answers().map(|rr| rr.rtype)),
+            [Type::CNAME, Type::RRSIG],
+            "{qname}"
+        );
+        assert_eq!(
+            types(reply.authorities().map(|rr| rr.rtype)),
+            [Type::NS, proof, Type::RRSIG],
+            "{qname}"
+        );
+        assert!(
+            reply.authorities().all(|rr| rr.name.to_name() == name(cut)),
+            "{qname}"
+        );
+        assert!(reply.additionals().all(|rr| rr.rtype != Type::RRSIG));
+        verify_signatures(&reply.answers().collect::<Vec<_>>());
+        verify_signatures(&reply.authorities().collect::<Vec<_>>());
+    }
+}
+
+// RFC 4035 §2.2: the apex NS `file` adds after an in-Zone CNAME is authoritative, not a delegation.
+#[cfg(feature = "plugin-file")]
+#[tokio::test]
+async fn cname_with_the_apex_ns_still_signs_it() {
+    let wire = signed_zone_query(&name("alias.miek.nl."), Type::AAAA).await;
+    let reply = Message::parse(&wire).unwrap();
+    assert_eq!(
+        types(reply.authorities().map(|rr| rr.rtype)),
+        [Type::NS, Type::RRSIG]
+    );
+    verify_signatures(&reply.answers().collect::<Vec<_>>());
+    verify_signatures(&reply.authorities().collect::<Vec<_>>());
+}
+
+/// A CNAME from the QNAME to `x.` below `cut`, the NS of `cut`, its DS when `ds` is set, and glue.
+struct AliasReferral {
+    cut: &'static str,
+    ds: bool,
+}
+
+impl Next for AliasReferral {
+    async fn run(self, cx: &mut Context<'_, '_>) -> Outcome {
+        let q = cx.query.questions().next().unwrap();
+        let cut = name(self.cut);
+        let target = name(&format!("x.{}", self.cut));
+        let server = name(&format!("ns.{}", self.cut));
+        let mut b = MessageBuilder::new(cx.response, 1232, cx.query.id(), 0x8400).unwrap();
+        b.question(q.name, q.qtype, q.qclass).unwrap();
+        b.record_with(Section::Answer, q.name, Type::CNAME, Class::IN, 60, |w| {
+            w.write_name(target.as_name_ref())
+        })
+        .unwrap();
+        b.record_with(
+            Section::Authority,
+            cut.as_name_ref(),
+            Type::NS,
+            Class::IN,
+            60,
+            |w| w.write_name(server.as_name_ref()),
+        )
+        .unwrap();
+        if self.ds {
+            let mut ds = vec![0x30, 0x39, 13, 2];
+            ds.extend_from_slice(&[7; 32]);
+            b.record(
+                Section::Authority,
+                cut.as_name_ref(),
+                Type::DS,
+                Class::IN,
+                60,
+                &ds,
+            )
+            .unwrap();
+        }
+        b.record(
+            Section::Additional,
+            server.as_name_ref(),
+            Type::A,
+            Class::IN,
+            60,
+            &[192, 0, 2, 3],
+        )
+        .unwrap();
+        let _ = b.finish();
+        Outcome::Response
+    }
+}
+
+// RFC 4035 §§2.2, 2.4: only the parent Zone signs DS or the delegation NSEC. When this server does
+// not sign the parent, the Referral has no proof.
+#[tokio::test]
+async fn a_referral_after_a_cname_is_proven_only_by_a_signed_parent() {
+    for ds in [false, true] {
+        let next = AliasReferral {
+            cut: "child.example.net.",
+            ds,
+        };
+        let wire = stub_reply(&name("www.miek.nl."), next).await;
+        let reply = Message::parse(&wire).unwrap();
+        assert_eq!(
+            types(reply.answers().map(|rr| rr.rtype)),
+            [Type::CNAME, Type::RRSIG]
+        );
+        let mut expected = vec![Type::NS];
+        expected.extend(ds.then_some(Type::DS));
+        assert_eq!(types(reply.authorities().map(|rr| rr.rtype)), expected);
+        assert_eq!(types(reply.additionals().map(|rr| rr.rtype)), [Type::A]);
+        verify_signatures(&reply.answers().collect::<Vec<_>>());
+    }
+}
+
+// RFC 4035 §2.4: the parent signs the DS, also when this server signs the child Zone too.
+#[tokio::test]
+async fn a_ds_after_a_cname_is_signed_by_the_parent_zone() {
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dnssec");
+    let text = format!(
+        "miek.nl {{\n dnssec miek.nl sub.miek.nl {{\n key file {fixtures}/Kmiek.nl.+013+59725 {fixtures}/Ksub.miek.nl.+013+59725\n }}\n}}"
+    );
+    let chain = configure::<Chain>(&parse("Corefile", &text).unwrap(), directives()).unwrap();
+    let domain = name("miek.nl.");
+    let query = do_query(&name("www.miek.nl."), Type::A, Class::IN);
+    let mut response = Vec::with_capacity(1232);
+    let mut slots = [];
+    let mut cx = Context {
+        query: Message::parse(&query).unwrap(),
+        client: "127.0.0.1:1".parse().unwrap(),
+        local: "127.0.0.1:53".parse().unwrap(),
+        transport: Transport::Dns,
+        protocol: Protocol::Udp,
+        domain: &domain,
+        metadata: Metadata::new(&mut slots),
+        response: &mut response,
+        max_response_size: 1232,
+    };
+    let next = AliasReferral {
+        cut: "sub.miek.nl.",
+        ds: true,
+    };
+    let dnssec = chain[0].config.dnssec.as_ref().unwrap();
+    assert_eq!(dnssec.serve(&mut cx, next).await, Outcome::Response);
+    let reply = Message::parse(&response).unwrap();
+    let signers: Vec<_> = reply
+        .authorities()
+        .filter_map(|rr| match rr.data().unwrap() {
+            pharos_proto::Rdata::Rrsig { signer, .. } => Some(signer.to_name()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(signers, [name("miek.nl.")]);
+}
