@@ -20,7 +20,8 @@ pub mod health;
 pub use health::{Health, HealthConfig};
 
 use pharos_proto::{
-    ClientSubnet, EdnsOption, EdnsOptions, Message, MessageError, NameError, NameRef, Rcode, Type,
+    ClientSubnet, EdnsOption, EdnsOptions, Message, MessageError, NameError, NameRef, Rcode,
+    Record, Type,
 };
 use pharos_server::{
     metrics::{ProxyConnectionCache, ProxyMetrics, ProxyRequestDuration, Registry},
@@ -269,12 +270,40 @@ pub(crate) fn same_questions(request: &Message<'_>, answer: &Message<'_>) -> boo
             .all(|(a, b)| a.name == b.name && a.qtype == b.qtype && a.qclass == b.qclass)
 }
 
+// RFC 8945 §5.1 and RFC 2931 §3.1: both are Additional records; SIG(0) is a SIG with Type Covered 0.
+fn is_signature(record: &Record<'_>) -> bool {
+    record.rtype == Type::TSIG || record.rtype == Type::SIG && record.rdata.starts_with(&[0, 0])
+}
+
 /// Whether TSIG or SIG(0) covers the Message's octets, so they must not change.
 pub(crate) fn has_transaction_security(message: &Message<'_>) -> bool {
-    // RFC 8945 §5.1 and RFC 2931 §3.1: both are Additional records; SIG(0) is a SIG with Type Covered 0.
-    message.additionals().any(|record| {
-        record.rtype == Type::TSIG || record.rtype == Type::SIG && record.rdata.starts_with(&[0, 0])
-    })
+    message.additionals().any(|record| is_signature(&record))
+}
+
+pub(crate) fn should_preserve_signed_response(query_signed: bool, response: &Message<'_>) -> bool {
+    // RFC 8945 §5.5, RFC 2931 §3.1: Preserve a signed Response only for a signed forwarded Query.
+    query_signed && has_transaction_security(response)
+}
+
+// The offset of a Response's final TSIG RR.
+pub(crate) fn final_tsig(response: &Message<'_>) -> Option<usize> {
+    // RFC 8945 §5.1: the TSIG RR is the last record of the Additional section.
+    response
+        .additionals()
+        .last()
+        .filter(|record| record.rtype == Type::TSIG)
+        .map(|record| record.name.offset())
+}
+
+// RFC 4035 §4.6: Ignore AD from an upstream without a secure channel.
+// RFC 8945 §5.3.1: clearing it breaks a TSIG MAC, so a TSIG the client cannot verify goes with it.
+pub(crate) fn clear_ad(response: &mut Vec<u8>, tsig: Option<usize>) {
+    response[3] &= !0x20;
+    if let Some(start) = tsig {
+        let additionals = u16::from_be_bytes([response[10], response[11]]) - 1;
+        response[10..12].copy_from_slice(&additionals.to_be_bytes());
+        response.truncate(start);
+    }
 }
 
 fn has_keepalive(message: &Message<'_>) -> bool {
@@ -289,7 +318,7 @@ pub(crate) fn has_unsigned_ecs_message(message: &Message<'_>) -> bool {
     // RFC 7871 §6 and RFC 8945 §5.5: Detect rewritable ECS in one Additional scan.
     let mut has_ecs = false;
     for record in message.additionals() {
-        if record.rtype == Type::TSIG {
+        if is_signature(&record) {
             return false;
         }
         if record.rtype == Type::OPT {
@@ -402,13 +431,8 @@ fn rrsets_ttl_normalization(message: &Message<'_>, wire: &[u8]) -> Result<TtlNor
         .chain(message.authorities())
         .chain(message.additionals())
         .filter(|record| !matches!(record.rtype, Type::OPT | Type::TSIG));
-    // RFC 8945 §5.5: A TSIG Response is relayed unchanged; rewriting a TTL would break its MAC.
-    if ordinary.next().is_none()
-        || ordinary.next().is_none()
-        || message
-            .additionals()
-            .any(|record| record.rtype == Type::TSIG)
-    {
+    // RFC 8945 §5.5, RFC 2931 §3.1: A TTL edit would break the signature of a signed Response.
+    if ordinary.next().is_none() || ordinary.next().is_none() || has_transaction_security(message) {
         return Ok(TtlNormalization {
             records: 0,
             changed: false,
@@ -1135,9 +1159,8 @@ impl Proxy {
         }
         // RFC 8945 §5.5: forward messages with unshared TSIG keys unchanged.
         // RFC 5625 §4.5: Forward TSIG-signed Queries unchanged (RFC 2845 §4.7).
-        let signed = request
-            .additionals()
-            .any(|record| record.rtype == Type::TSIG);
+        // RFC 2931 §3.1: a SIG(0) covers the whole Query too.
+        let signed = has_transaction_security(&request);
         // RFC 7828 §3.2.1: no edns-tcp-keepalive over UDP; the option of a signed Query cannot be removed, so it takes TCP.
         let transport = if signed && transport == Transport::Udp && has_keepalive(&request) {
             Transport::Tcp
@@ -1187,7 +1210,7 @@ impl Proxy {
         };
         let mut id = [0; 2];
         if signed {
-            // RFC 8945 §5.5: Keep signed Queries unchanged; shortcut: skip EDNS edits until TSIG re-signing exists.
+            // RFC 8945 §5.5, RFC 2931 §3.1: Keep signed Queries unchanged; shortcut: skip EDNS edits until TSIG re-signing exists.
             id.copy_from_slice(&query[..2]);
         } else {
             // RFC 5452 §9.2: outgoing queries use unpredictable IDs.

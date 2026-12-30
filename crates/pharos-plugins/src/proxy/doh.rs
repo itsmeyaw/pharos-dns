@@ -15,7 +15,7 @@ use hyper::{
     client::conn::{http1, http2},
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use pharos_proto::{Message, Type};
+use pharos_proto::Message;
 use pharos_server::{
     doh,
     pool::{MESSAGE_CAPACITY, Stash},
@@ -23,7 +23,10 @@ use pharos_server::{
 };
 use tokio::time::{timeout, timeout_at};
 
-use super::{Error, Exchange, Proxy, Tls, Transport, connect_tcp, opt_rdata_range, sanitize_edns};
+use super::{
+    Error, Exchange, Proxy, Tls, Transport, connect_tcp, has_transaction_security, opt_rdata_range,
+    sanitize_edns,
+};
 
 /// How an Upstream's DNS-over-HTTPS requests are made and its server verified.
 #[derive(Clone, Debug)]
@@ -401,11 +404,8 @@ impl Proxy {
             return Err(Error::InvalidRequest);
         }
         response[..query.len()].copy_from_slice(query);
-        let outgoing_len = if message
-            .additionals()
-            .any(|record| record.rtype == Type::TSIG)
-        {
-            // RFC 8945 §5.5: Keep signed Queries unchanged.
+        let outgoing_len = if has_transaction_security(&message) {
+            // RFC 8945 §5.5, RFC 2931 §3.1: Keep signed Queries unchanged.
             query.len()
         } else {
             // RFC 8484 §4.1: DoH clients use Message ID 0 so identical Queries are cacheable.

@@ -11,7 +11,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use pharos_proto::{Message, Name, NameRef, Rcode, TsigRecord, Type};
+use pharos_proto::{Message, Name, NameRef, Rcode};
 use pharos_server::{
     Context, Next, Outcome, Plugin, Protocol,
     metrics::ForwardMetrics,
@@ -50,32 +50,6 @@ enum QueryMode {
     Unsigned,
     UnsignedEcs,
     Signed,
-}
-
-fn should_preserve_tsig_response(query_signed: bool, response: &[u8]) -> bool {
-    // RFC 8945 §5.5: Preserve a parseable TSIG response only for a signed forwarded Query.
-    query_signed && TsigRecord::parse(response).is_ok()
-}
-
-// The offset of a Response's final TSIG RR.
-fn final_tsig(response: &Message<'_>) -> Option<usize> {
-    // RFC 8945 §5.1: the TSIG RR is the last record of the Additional section.
-    response
-        .additionals()
-        .last()
-        .filter(|record| record.rtype == Type::TSIG)
-        .map(|record| record.name.offset())
-}
-
-// RFC 4035 §4.6: Ignore AD from an upstream without a secure channel.
-// RFC 8945 §5.3.1: clearing it breaks a TSIG MAC, so a TSIG the client cannot verify goes with it.
-fn clear_ad(response: &mut Vec<u8>, tsig: Option<usize>) {
-    response[3] &= !0x20;
-    if let Some(start) = tsig {
-        let additionals = u16::from_be_bytes([response[10], response[11]]) - 1;
-        response[10..12].copy_from_slice(&additionals.to_be_bytes());
-        response.truncate(start);
-    }
 }
 
 /// Multiple forward Directives form one contiguous Plugin Chain segment.
@@ -467,8 +441,8 @@ impl Plugin for Forward {
             } else {
                 original_query
             };
-            // RFC 8945 §5.5: Preserve upstream TSIG only for a TSIG-bearing client Query.
-            let query_signed = cx.query.additionals().any(|rr| rr.rtype == Type::TSIG);
+            // RFC 8945 §5.5, RFC 2931 §3.1: Preserve an upstream signature only for a signed client Query.
+            let query_signed = proxy::has_transaction_security(&cx.query);
             let query_has_ecs = if query_signed {
                 false
             } else if cx.query.wire_changed() {
@@ -646,17 +620,20 @@ impl Plugin for Forward {
                         continue;
                     }
                 };
-                let (mut rcode, mut answer_count, mut preserve_tsig_response, mut tsig) = {
+                let (mut rcode, mut answer_count, mut preserve_signed_response, mut tsig) = {
                     let response =
                         Message::parse(&wire[..exchange.len]).expect("proxy validated Response");
                     (
                         response.rcode(),
                         response.answer_count(),
-                        should_preserve_tsig_response(
+                        proxy::should_preserve_signed_response(
                             matches!(query_mode, QueryMode::Signed),
-                            &wire[..exchange.len],
+                            &response,
                         ),
-                        response.ad().then(|| final_tsig(&response)).flatten(),
+                        response
+                            .ad()
+                            .then(|| proxy::final_tsig(&response))
+                            .flatten(),
                     )
                 };
                 // RFC 7871 §7.1.3: Keep the original REFUSED candidate when fallback fails.
@@ -687,10 +664,13 @@ impl Plugin for Forward {
                                 .expect("proxy validated ECS-free Response");
                             rcode = response.rcode();
                             answer_count = response.answer_count();
-                            tsig = response.ad().then(|| final_tsig(&response)).flatten();
-                            preserve_tsig_response = should_preserve_tsig_response(
+                            tsig = response
+                                .ad()
+                                .then(|| proxy::final_tsig(&response))
+                                .flatten();
+                            preserve_signed_response = proxy::should_preserve_signed_response(
                                 matches!(query_mode, QueryMode::Signed),
-                                &wire[..exchange.len],
+                                &response,
                             );
                         }
                         _ => use_refused_fallback = true,
@@ -717,8 +697,8 @@ impl Plugin for Forward {
                 }
                 if use_refused_fallback {
                     // RFC 8945 §§4.3, 5.3.1: Rewriting the Response invalidates its TSIG MAC.
-                    if !preserve_tsig_response {
-                        clear_ad(cx.response, tsig);
+                    if !preserve_signed_response {
+                        proxy::clear_ad(cx.response, tsig);
                     }
                     // RFC 8945 §5.5: Listener clears AD if it re-signs this forwarded Response.
                     cx.metadata.mark_forwarded_response();
@@ -732,8 +712,8 @@ impl Plugin for Forward {
                 cx.response.extend_from_slice(answer);
                 // RFC 8945 §§4.3, 5.3.1: Rewriting the Response invalidates its TSIG MAC.
                 // RFC 2535 §6.1: Clear AD from forwarded responses without transaction security.
-                if !preserve_tsig_response {
-                    clear_ad(cx.response, tsig);
+                if !preserve_signed_response {
+                    proxy::clear_ad(cx.response, tsig);
                 }
                 // RFC 8945 §5.5: Listener clears AD if it re-signs this forwarded Response.
                 cx.metadata.mark_forwarded_response();

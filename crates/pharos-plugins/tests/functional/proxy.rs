@@ -301,6 +301,35 @@ async fn signed_query_preserves_its_id_on_the_wire() {
 }
 
 #[tokio::test]
+async fn sig0_query_reaches_the_upstream_unchanged() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let proxy = Proxy::new(server.local_addr().unwrap());
+    let mut query = QUERY.to_vec();
+    query[11] = 2;
+    // OPT with an 8-octet COOKIE, then a SIG(0): a root SIG RR with Type Covered 0.
+    query.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 12, 0, 10, 0, 8]);
+    query.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    query.extend_from_slice(&[0, 0, 24, 0, 255, 0, 0, 0, 0, 0, 23]);
+    query.extend_from_slice(&[0; 19]);
+    query.extend_from_slice(&[1; 4]);
+    let expected = query.clone();
+    let task = tokio::spawn(async move {
+        let mut wire = [0; 512];
+        let (len, peer) = server.recv_from(&mut wire).await.unwrap();
+        // RFC 2931 §3.1: the signature covers the ID and every option.
+        assert_eq!(wire[..len], expected);
+        wire[2] |= 0x80;
+        server.send_to(&wire[..len], peer).await.unwrap();
+    });
+    let mut response = [0; 512];
+    proxy
+        .exchange(&query, &mut response, Transport::Udp, Options::default())
+        .await
+        .unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn force_tcp_takes_precedence_in_protocol_selection() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     for (client, force_tcp, prefer_udp, expected) in [
