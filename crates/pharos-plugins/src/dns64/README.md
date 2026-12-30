@@ -18,6 +18,17 @@
   most, and then gets the failure. After a NOERROR AAAA answer this Plugin sets
   no limit. A refusal (such as `max_concurrent`) or a rejected Query starts no
   A lookup.
+- CoreDNS has no PTR support. For an IN PTR Query under the configured prefix
+  or the Well-Known Prefix, the rest of the chain answers first, so names from
+  `file`, `hosts` or an Upstream are kept, as is an authoritative (AA) empty
+  answer. Otherwise, also for a recursive NODATA, when the `IN-ADDR.ARPA` name of the embedded IPv4 address has PTR
+  data, the Response is a CNAME to it followed by that data (RFC 6147 §5.3.1);
+  when it has none, the first Response stands. This costs a second lookup, which
+  after a failed `IP6.ARPA` lookup has the same time limit as above. A
+  CNAME already at that name (RFC 2317) stays in the chain, although §5.3.1
+  says such a name SHOULD NOT be targeted, so classless delegations resolve.
+  IPv4 clients (without `allow_ipv4`) and Queries with both DO and CD set are
+  not touched (RFC 6147 §5.5). These Responses are not counted as translated.
 - After a NOERROR AAAA answer, a successful empty A lookup leaves the original AAAA response unchanged unless it contains excluded IPv4-mapped AAAA (RFC 6147 §§5.1.4, 5.4).
 - Filtering IPv4-mapped AAAA rebuilds from a wire snapshot so compression pointers remain valid; only this exclusion path allocates.
 - An A lookup that ends in a CNAME is followed from the last link of its chain, at most eight times, using sequential Self Lookups; this adds tail latency. Exceeding the bound returns SERVFAIL, as does a loop or a badly shuffled chain that one Response does not resolve in 16 passes. A DNAME is followed through its synthesized CNAME; a DNAME without one is not chased (RFC 6147 §5.1.5).

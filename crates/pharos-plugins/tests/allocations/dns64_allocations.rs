@@ -135,3 +135,53 @@ fn dns64_synthesis_self_lookup_does_not_allocate_once_warmed() {
             .octets()
     );
 }
+
+// hosts has no entry under the Pref64, so DNS64 answers from the IN-ADDR.ARPA name.
+#[cfg(feature = "plugin-hosts")]
+#[test]
+fn dns64_ptr_synthesis_does_not_allocate_once_warmed() {
+    if crate::run_isolated(
+        "dns64::dns64_allocations::dns64_ptr_synthesis_does_not_allocate_once_warmed",
+    ) {
+        return;
+    }
+    let config =
+        ".:53 {\n dns64\n hosts /nonexistent {\n  64.64.64.64 example.org\n  ttl 60\n }\n}";
+    let blocks = parse("Corefile", config).unwrap();
+    let (mut listeners, _) = servers(configure::<Chain>(&blocks, directives()).unwrap()).unwrap();
+    let server = Arc::new(listeners.drain().next().unwrap().1);
+    let name: Name = "0.4.0.4.0.4.0.4.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.b.9.f.f.4.6.0.0.ip6.arpa."
+        .parse()
+        .unwrap();
+    let mut wire = Vec::with_capacity(512);
+    let mut builder = MessageBuilder::new(&mut wire, 512, 42, 0x100).unwrap();
+    builder
+        .question(
+            NameRef::parse(name.as_wire(), 0).unwrap(),
+            Type::PTR,
+            Class::IN,
+        )
+        .unwrap();
+    let _ = builder.finish();
+    let peer = "[::1]:1234".parse().unwrap();
+    let mut response = Vec::with_capacity(65535);
+    let run = |response: &mut Vec<u8>| {
+        let future = Handler::handle_shared(&server, &wire, peer, Protocol::Udp, response);
+        let mut future = std::pin::pin!(future);
+        future
+            .as_mut()
+            .poll(&mut TaskContext::from_waker(Waker::noop()))
+    };
+    assert_eq!(run(&mut response), Poll::Ready(Action::Respond));
+    let region = Region::new(GLOBAL);
+    for _ in 0..100 {
+        assert_eq!(run(&mut response), Poll::Ready(Action::Respond));
+    }
+    let stats = region.change();
+    assert_eq!((stats.allocations, stats.reallocations), (0, 0));
+    let message = Message::parse(&response).unwrap();
+    assert_eq!(
+        message.answers().map(|rr| rr.rtype).collect::<Vec<_>>(),
+        [Type::CNAME, Type::PTR]
+    );
+}

@@ -3,7 +3,7 @@
 pub(crate) mod setup;
 
 use std::{
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -71,6 +71,109 @@ impl Dns64 {
         Ok(result)
     }
 
+    // RFC 6147 §5.3.1: match the configured Pref64 and the Well-Known Prefix.
+    fn embedded_ipv4(&self, ip: Ipv6Addr) -> Option<Ipv4Addr> {
+        crate::rfc6052::extract(&self.prefix, self.prefix_len, ip)
+            .or_else(|| crate::rfc6052::extract(&crate::rfc6052::WELL_KNOWN_PREFIX, 96, ip))
+    }
+
+    // RFC 6147 §5.3.1: a PTR Query under a Pref64 gets a CNAME to the IN-ADDR.ARPA name.
+    async fn serve_ptr<N: Next + Send>(
+        &self,
+        name: NameRef<'_>,
+        cx: &mut Context<'_, '_>,
+        next: N,
+    ) -> Outcome {
+        let query = cx.query;
+        // RFC 6147 §5.5: a Query with both DO and CD set gets no synthesis.
+        let validating =
+            query.flags() & 0x0010 != 0 && query.opt().is_some_and(|opt| opt.dnssec_ok());
+        let ipv4 = match crate::reverse_address(name) {
+            Some(IpAddr::V6(ip)) if query.opcode() == Opcode::QUERY && !validating => {
+                self.embedded_ipv4(ip)
+            }
+            _ => None,
+        };
+        let Some(ipv4) = ipv4 else {
+            return next.run(cx).await;
+        };
+        let start = Instant::now();
+        let outcome = next.run(cx).await;
+        // Only a failed lookup limits the time for the next one, as on the AAAA path.
+        let mut failed = false;
+        // A real answer wins: records, or an authoritative NODATA for a name that exists.
+        // A recursive NODATA says neither, so IN-ADDR.ARPA is still checked.
+        match outcome {
+            Outcome::Response => match Message::parse(cx.response) {
+                // RFC 1035 §4.1.1: AA marks an answer from the owner of the name.
+                Ok(message)
+                    if message.rcode() == Rcode::NOERROR
+                        && (message.answer_count() > 0 || message.flags() & 0x0400 != 0) =>
+                {
+                    return outcome;
+                }
+                Ok(message) => {
+                    failed = !matches!(message.rcode(), Rcode::NOERROR | Rcode::NXDOMAIN);
+                }
+                Err(_) => return Outcome::Error(ServerError::InvalidQuery),
+            },
+            Outcome::Unanswered(Rcode::SERVFAIL) => failed = true,
+            // No Plugin serves the IP6.ARPA name.
+            Outcome::Error(ServerError::NoNextPlugin) => {}
+            _ => return outcome,
+        }
+        let mut wire = [0; 32];
+        let target = in_addr_arpa(ipv4, &mut wire);
+        let deadline = failed.then(|| start + FAILURE_BUDGET);
+        let Some(Ok(lookup)) = within(deadline, cx.self_lookup_ref(target, Type::PTR)).await else {
+            return outcome;
+        };
+        let Ok(response) = Message::parse(&lookup) else {
+            return outcome;
+        };
+        // RFC 6147 §5.3.1: only point the CNAME at a name that has PTR data.
+        if response.rcode() != Rcode::NOERROR || !response.answers().any(|rr| rr.rtype == Type::PTR)
+        {
+            return outcome;
+        }
+        let ttl = response.answers().map(|rr| rr.ttl).min().unwrap_or(0);
+        let result = (|| {
+            let max = response_capacity(cx)?;
+            // RFC 1035 §4.1.1: AA, TC and RA come from the IN-ADDR.ARPA Response.
+            let flags = 0x8000 | (query.flags() & 0x0110) | (response.flags() & 0x0680);
+            let mut builder = MessageBuilder::new(cx.response, max, query.id(), flags)
+                .map_err(ServerError::Build)?;
+            builder
+                .question(name, Type::PTR, Class::IN)
+                .map_err(ServerError::Build)?;
+            builder
+                .record_with(
+                    Section::Answer,
+                    name,
+                    Type::CNAME,
+                    Class::IN,
+                    ttl,
+                    |writer| Rdata::Cname(target).write(writer),
+                )
+                .map_err(ServerError::Build)?;
+            for (section, records) in [
+                (Section::Answer, response.answers()),
+                (Section::Authority, response.authorities()),
+                (Section::Additional, response.additionals()),
+            ] {
+                for rr in records {
+                    copy_record(&mut builder, section, &rr)?;
+                }
+            }
+            let _ = builder.finish();
+            Ok(())
+        })();
+        match result {
+            Ok(()) => Outcome::Response,
+            Err(error) => Outcome::Error(error),
+        }
+    }
+
     pub(crate) fn set_metrics(
         &mut self,
         registry: &pharos_server::metrics::Registry,
@@ -99,6 +202,41 @@ fn parse_prefix(cursor: &Cursor<'_>, value: &str) -> Result<([u8; 16], u8), Erro
             crate::rfc6052::PrefixError::ReservedOctet => "invalid dns64 reserved octet",
         })
     })
+}
+
+// RFC 1035 §3.5: the IN-ADDR.ARPA name holds the octets in reverse order.
+fn in_addr_arpa(ip: Ipv4Addr, wire: &mut [u8; 32]) -> NameRef<'_> {
+    let mut len = 0;
+    for octet in ip.octets().into_iter().rev() {
+        let digits = [
+            b'0' + octet / 100,
+            b'0' + octet / 10 % 10,
+            b'0' + octet % 10,
+        ];
+        let label = &digits[match octet {
+            100.. => 0,
+            10.. => 1,
+            _ => 2,
+        }..];
+        wire[len] = label.len() as u8;
+        wire[len + 1..=len + label.len()].copy_from_slice(label);
+        len += 1 + label.len();
+    }
+    let suffix = b"\x07in-addr\x04arpa\x00";
+    wire[len..len + suffix.len()].copy_from_slice(suffix);
+    NameRef::parse(&wire[..len + suffix.len()], 0).expect("IN-ADDR.ARPA name")
+}
+
+/// The size limit for a rebuilt Response, growing the TCP buffer to it.
+fn response_capacity(cx: &mut Context<'_, '_>) -> Result<usize, ServerError> {
+    let max = cx.max_response_size.max(512);
+    if cx.response.capacity() < max {
+        if cx.protocol != Protocol::Tcp {
+            return Err(ServerError::ResponseBufferTooSmall);
+        }
+        cx.response.reserve(max.saturating_sub(cx.response.len()));
+    }
+    Ok(max)
 }
 
 /// Runs a Self Lookup, or returns `None` when the deadline passes first.
@@ -207,14 +345,7 @@ fn has_no_names(rtype: Type) -> bool {
 
 fn filter_excluded_aaaa(cx: &mut Context<'_, '_>, original_wire: &[u8]) -> Result<(), ServerError> {
     let original = Message::parse(original_wire).map_err(|_| ServerError::InvalidQuery)?;
-    let max = cx.max_response_size.max(512);
-    if cx.response.capacity() < max {
-        if cx.protocol == Protocol::Tcp {
-            cx.response.reserve(max.saturating_sub(cx.response.len()));
-        } else {
-            return Err(ServerError::ResponseBufferTooSmall);
-        }
-    }
+    let max = response_capacity(cx)?;
     let mut builder = MessageBuilder::new(cx.response, max, original.id(), original.flags())
         .map_err(ServerError::Build)?;
     for question in original.questions() {
@@ -246,13 +377,17 @@ impl Plugin for Dns64 {
         let Some(question) = query.questions().next() else {
             return next.run(cx).await;
         };
-        // RFC 6147 §5.1: DNS64 applies to IN AAAA Queries from IPv6 clients.
-        // RFC 6147 §5.3.1: process PTR queries for nonmatching prefixes as normal DNS queries.
-        if question.qtype != Type::AAAA
-            || question.qclass != Class::IN
+        // RFC 6147 §5.1: DNS64 applies to IN Queries from IPv6 clients.
+        if question.qclass != Class::IN
             || (!self.allow_ipv4
                 && (cx.client.is_ipv4() || cx.client.ip().to_canonical().is_ipv4()))
         {
+            return next.run(cx).await;
+        }
+        if question.qtype == Type::PTR {
+            return self.serve_ptr(question.name, cx, next).await;
+        }
+        if question.qtype != Type::AAAA {
             return next.run(cx).await;
         }
         // RFC 6147 §5.1: retrieve existing non-synthetic AAAA data before synthesis.
@@ -357,14 +492,7 @@ impl Plugin for Dns64 {
             };
         }
         let result = (|| {
-            let max = cx.max_response_size.max(512);
-            if cx.response.capacity() < max {
-                if cx.protocol == Protocol::Tcp {
-                    cx.response.reserve(max.saturating_sub(cx.response.len()));
-                } else {
-                    return Err(ServerError::ResponseBufferTooSmall);
-                }
-            }
+            let max = response_capacity(cx)?;
             // RFC 6147 §5.4: Assemble the response for the original question.
             // RFC 1035 §4.1.1: construct a Response for the original Question.
             // RFC 6604 §2.2: This response builder leaves AD clear.

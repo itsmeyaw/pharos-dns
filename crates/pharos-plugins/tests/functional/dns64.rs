@@ -1109,6 +1109,18 @@ impl Asked {
 }
 
 async fn ask(dns64: &str, script: Script, name: &str, qtype: Type) -> Asked {
+    ask_from("[::1]:1234", false, dns64, script, name, qtype).await
+}
+
+/// `checking` sets both DO and CD on the Query.
+async fn ask_from(
+    client: &str,
+    checking: bool,
+    dns64: &str,
+    script: Script,
+    name: &str,
+    qtype: Type,
+) -> Asked {
     let text = format!(".:53 {{\n {dns64}\n}}");
     let blocks = parse("Corefile", &text).unwrap();
     let mut config = configure::<Chain>(&blocks, directives())
@@ -1130,13 +1142,27 @@ async fn ask(dns64: &str, script: Script, name: &str, qtype: Type) -> Asked {
     let server = pharos_server::Server::new(router, key);
     let name: Name = name.parse().unwrap();
     let mut wire = Vec::with_capacity(512);
-    let mut builder = MessageBuilder::new(&mut wire, 512, 42, 0x100).unwrap();
+    let flags = if checking { 0x110 } else { 0x100 };
+    let mut builder = MessageBuilder::new(&mut wire, 512, 42, flags).unwrap();
     builder
         .question(name.as_name_ref(), qtype, Class::IN)
         .unwrap();
+    if checking {
+        let root = NameRef::parse(&[0], 0).unwrap();
+        builder
+            .record(
+                Section::Additional,
+                root,
+                Type::OPT,
+                Class(1232),
+                0x8000,
+                &[],
+            )
+            .unwrap();
+    }
     let _ = builder.finish();
     let mut response = Vec::with_capacity(65535);
-    let peer = "[::1]:1234".parse().unwrap();
+    let peer = client.parse().unwrap();
     assert_eq!(
         server
             .handle(&wire, peer, Protocol::Udp, &mut response)
@@ -1480,5 +1506,203 @@ async fn a_failed_aaaa_lookup_and_its_a_lookup_stay_inside_five_seconds() {
         assert_eq!(start.elapsed().as_secs(), seconds);
         assert_eq!(asked.lookups.len(), lookups);
         assert_eq!(asked.message().rcode(), rcode);
+    }
+}
+
+// 64:ff9b::808:808, which DNS64 synthesizes for 8.8.8.8.
+const PTR_8888: &str = "8.0.8.0.8.0.8.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.b.9.f.f.4.6.0.0.ip6.arpa.";
+
+fn ptr_8888(name: &str) -> (u64, Reply) {
+    assert_eq!(name, "8.8.8.8.in-addr.arpa.");
+    let records = vec![an(
+        "8.8.8.8.in-addr.arpa.",
+        Type::PTR,
+        &target("dns.example."),
+    )];
+    (0, Reply::Wire(0, records))
+}
+
+// RFC 6147 §5.3.1: a PTR Query under the Pref64 gets a CNAME to the IN-ADDR.ARPA name.
+#[tokio::test]
+async fn a_ptr_query_under_the_prefix_without_an_answer_gets_a_cname() {
+    for script in [
+        (|name, _| {
+            if name.ends_with("ip6.arpa.") {
+                (0, Reply::Wire(3, vec![soa("ip6.arpa.")]))
+            } else {
+                ptr_8888(name)
+            }
+        }) as Script,
+        |name, _| {
+            if name.ends_with("ip6.arpa.") {
+                (0, Reply::NoNext)
+            } else {
+                ptr_8888(name)
+            }
+        },
+        |name, _| {
+            if name.ends_with("ip6.arpa.") {
+                (0, Reply::Unanswered(Rcode::SERVFAIL))
+            } else {
+                ptr_8888(name)
+            }
+        },
+    ] {
+        let asked = ask("dns64", script, PTR_8888, Type::PTR).await;
+        assert_eq!(asked.message().rcode(), Rcode::NOERROR);
+        let answers: Vec<_> = asked
+            .message()
+            .answers()
+            .map(|rr| format!("{} {} {}", rr.name, rr.rtype, rr.data().unwrap()))
+            .collect();
+        assert_eq!(
+            answers,
+            [
+                format!("{PTR_8888} CNAME 8.8.8.8.in-addr.arpa."),
+                "8.8.8.8.in-addr.arpa. PTR dns.example.".into(),
+            ]
+        );
+        assert_eq!(asked.message().answers().next().unwrap().ttl, 60);
+        assert_eq!(asked.message().authority_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_real_ptr_answer_under_the_prefix_is_kept() {
+    for script in [
+        (|name, _| {
+            assert!(name.ends_with("ip6.arpa."));
+            let records = vec![an(PTR_8888, Type::PTR, &target("real.example."))];
+            (0, Reply::Wire(0, records))
+        }) as Script,
+        |_, _| (0, Reply::Wire(AA, vec![soa("ip6.arpa.")])),
+        |_, _| (0, Reply::Unanswered(Rcode::REFUSED)),
+    ] {
+        let asked = ask("dns64", script, PTR_8888, Type::PTR).await;
+        assert_eq!(asked.lookups.len(), 1);
+    }
+}
+
+// The AA bit, passed to `Reply::Wire` next to the RCODE.
+const AA: u16 = 0x0400;
+
+// A recursive NODATA does not show that anyone owns the IP6.ARPA name.
+#[tokio::test]
+async fn a_non_authoritative_empty_ptr_answer_is_checked_against_ipv4() {
+    let asked = ask(
+        "dns64",
+        |name, _| {
+            if name.ends_with("ip6.arpa.") {
+                (0, Reply::Wire(0, vec![soa("ip6.arpa.")]))
+            } else {
+                ptr_8888(name)
+            }
+        },
+        PTR_8888,
+        Type::PTR,
+    )
+    .await;
+    assert_eq!(asked.types(), [Type::CNAME, Type::PTR]);
+
+    let asked = ask(
+        "dns64",
+        |name, _| {
+            if name.ends_with("ip6.arpa.") {
+                (0, Reply::Wire(0, vec![soa("ip6.arpa.")]))
+            } else {
+                (0, Reply::Wire(3, vec![soa("in-addr.arpa.")]))
+            }
+        },
+        PTR_8888,
+        Type::PTR,
+    )
+    .await;
+    assert_eq!(asked.lookups.len(), 2);
+    assert_eq!(asked.message().rcode(), Rcode::NOERROR);
+    assert_eq!(asked.message().answer_count(), 0);
+    let authority = asked.message().authorities().next().unwrap().name;
+    assert_eq!(authority.to_string(), "ip6.arpa.");
+}
+
+// RFC 6147 §5.3.1: a CNAME is only synthesized towards a name that has PTR data.
+#[tokio::test]
+async fn a_ptr_query_without_ipv4_ptr_data_keeps_its_answer() {
+    let asked = ask(
+        "dns64",
+        |name, _| {
+            if name.ends_with("ip6.arpa.") {
+                (0, Reply::Wire(3, vec![soa("ip6.arpa.")]))
+            } else {
+                (0, Reply::Wire(3, vec![soa("in-addr.arpa.")]))
+            }
+        },
+        PTR_8888,
+        Type::PTR,
+    )
+    .await;
+    assert_eq!(asked.message().rcode(), Rcode::NXDOMAIN);
+    assert_eq!(asked.message().answer_count(), 0);
+    let authority = asked.message().authorities().next().unwrap().name;
+    assert_eq!(authority.to_string(), "ip6.arpa.");
+    assert_eq!(asked.lookups.len(), 2);
+}
+
+fn reverse(address: &str) -> String {
+    let octets = address.parse::<Ipv6Addr>().unwrap().octets();
+    let nibbles = octets
+        .iter()
+        .rev()
+        .map(|byte| format!("{:x}.{:x}.", byte & 0xf, byte >> 4));
+    nibbles.collect::<String>() + "ip6.arpa."
+}
+
+fn nxdomain_then_ptr(name: &str, _: Type) -> (u64, Reply) {
+    if name.ends_with("ip6.arpa.") {
+        (0, Reply::Wire(3, vec![]))
+    } else {
+        ptr_8888(name)
+    }
+}
+
+#[tokio::test]
+async fn ptr_synthesis_applies_to_the_configured_and_the_well_known_prefix() {
+    assert_eq!(reverse("64:ff9b::808:808"), PTR_8888);
+    for (address, lookups) in [
+        // RFC 6052 §2.2: a /64 prefix puts the IPv4 address after the u octet.
+        ("2001:db8:0:0:8:808:800:0", 2),
+        ("64:ff9b::808:808", 2),
+        ("2001:db8:1::808:808", 1),
+        // RFC 6052 §3.1: the Well-Known Prefix does not represent private addresses.
+        ("64:ff9b::a00:1", 1),
+    ] {
+        let asked = ask(
+            "dns64 2001:db8::/64",
+            nxdomain_then_ptr,
+            &reverse(address),
+            Type::PTR,
+        )
+        .await;
+        assert_eq!(asked.lookups.len(), lookups, "{address}");
+    }
+}
+
+#[tokio::test]
+async fn ptr_synthesis_leaves_ipv4_clients_and_validating_queries_alone() {
+    for (client, checking, lookups) in [
+        ("127.0.0.1:1234", false, 1),
+        // RFC 6147 §5.5: no synthesis when both DO and CD are set.
+        ("[::1]:1234", true, 1),
+        ("[::1]:1234", false, 2),
+    ] {
+        let asked = ask_from(
+            client,
+            checking,
+            "dns64",
+            nxdomain_then_ptr,
+            PTR_8888,
+            Type::PTR,
+        )
+        .await;
+        assert_eq!(asked.lookups.len(), lookups, "{client} {checking}");
     }
 }
