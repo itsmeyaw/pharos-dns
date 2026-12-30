@@ -17,6 +17,7 @@ const SERVICES: &str = r#"[
  {"metadata":{"name":"svc12","namespace":"testns"},"spec":{"type":"LoadBalancer","clusterIP":"10.0.0.3","externalIPs":["dummy.hostname"],"ports":[{"name":"http","protocol":"TCP","port":80}]}},
  {"metadata":{"name":"svc-multi-host","namespace":"testns"},"spec":{"type":"LoadBalancer","clusterIP":"10.0.0.5","externalIPs":["lb.example.net"],"ports":[{"name":"http","protocol":"TCP","port":80},{"name":"https","protocol":"TCP","port":443}]}},
  {"metadata":{"name":"mixed","namespace":"testns"},"spec":{"type":"LoadBalancer","clusterIP":"10.0.0.4","externalIPs":["192.0.2.1"],"ports":[{"name":"http","protocol":"TCP","port":80},{"name":"https","protocol":"TCP","port":443}]},"status":{"loadBalancer":{"ingress":[{"hostname":"one.target.test"},{"ip":"2001:db8::1"},{"ip":"192.0.2.2"},{"ip":"2001:0db8:0:0:0:0:0:1"},{"hostname":"two.target.test"},{"ip":"2001:db8::2"},{"ip":"192.0.2.1"}]}}},
+ {"metadata":{"name":"aliases","namespace":"testns"},"spec":{"type":"LoadBalancer","clusterIP":"10.0.0.6","ports":[{"name":"http","protocol":"TCP","port":80}]},"status":{"loadBalancer":{"ingress":[{"hostname":"z.target.test"},{"hostname":""},{"hostname":"B.target.test"},{"hostname":"a.target.test"}]}}},
  {"metadata":{"name":"svc-headless","namespace":"testns"},"spec":{"type":"ClusterIP","clusterIP":"None","ports":[{"name":"http","protocol":"TCP","port":80}]}},
  {"metadata":{"name":"dns-service","namespace":"kube-system"},"spec":{"clusterIP":"10.0.0.111","externalIPs":["127.0.0.1"]}}
 ]"#;
@@ -341,7 +342,15 @@ async fn coredns_scenario() {
             [SOA],
             []
         ),
-        case!("svc12.testns.example.com.", SRV, NOERROR, [], [SOA], []),
+        // RFC 1034 §3.6.2: an alias owner answers every QTYPE with its CNAME.
+        case!(
+            "svc12.testns.example.com.",
+            SRV,
+            NOERROR,
+            ["svc12.testns.example.com. CNAME dummy.hostname."],
+            [],
+            []
+        ),
         // Kubernetes DNS spec 1.1.0 §2.4.1: Headless answers include ready endpoint A and AAAA.
         case!(
             "svc-headless.testns.example.com.",
@@ -460,7 +469,7 @@ async fn coredns_scenario() {
 
 #[tokio::test]
 #[cfg(feature = "plugin-hosts")]
-async fn multi_port_hostname_srv_uses_the_answer_chase_for_each_port() {
+async fn multi_port_hostname_srv_is_served_at_the_port_names() {
     let (endpoint, task) = api(local_ip()).await;
     let text = format!(
         ".:0 {{\n k8s_external example.com\n kubernetes cluster.local {{\n  endpoint {endpoint}\n  startup_timeout 3s\n }}\n hosts /nonexistent example.net {{\n  ttl 5\n  203.0.113.9 lb.example.net\n }}\n}}"
@@ -470,25 +479,42 @@ async fn multi_port_hostname_srv_uses_the_answer_chase_for_each_port() {
             .unwrap();
     lifecycle.run(Phase::Startup).await.unwrap();
     let (_, server) = configured.drain().next().unwrap();
-    let case = case!(
-        "svc-multi-host.testns.example.com.",
-        SRV,
-        NOERROR,
-        [
-            "svc-multi-host.testns.example.com. SRV 0 50 80 lb.example.net.",
-            "svc-multi-host.testns.example.com. SRV 0 50 443 lb.example.net."
-        ],
-        [],
-        ["lb.example.net. A 203.0.113.9"]
-    );
-    check(&server, &case).await;
+    for case in [
+        // RFC 1034 §3.6.2: the Service name is an alias, so it has no SRV records of its own.
+        case!(
+            "svc-multi-host.testns.example.com.",
+            SRV,
+            NOERROR,
+            ["svc-multi-host.testns.example.com. CNAME lb.example.net."],
+            [],
+            []
+        ),
+        case!(
+            "_http._tcp.svc-multi-host.testns.example.com.",
+            SRV,
+            NOERROR,
+            ["_http._tcp.svc-multi-host.testns.example.com. SRV 0 100 80 lb.example.net."],
+            [],
+            ["lb.example.net. A 203.0.113.9"]
+        ),
+        case!(
+            "_https._tcp.svc-multi-host.testns.example.com.",
+            SRV,
+            NOERROR,
+            ["_https._tcp.svc-multi-host.testns.example.com. SRV 0 100 443 lb.example.net."],
+            [],
+            ["lb.example.net. A 203.0.113.9"]
+        ),
+    ] {
+        check(&server, &case).await;
+    }
     lifecycle.run(Phase::Shutdown).await.unwrap();
     task.abort();
 }
 
 #[tokio::test]
 #[cfg(feature = "plugin-hosts")]
-async fn mixed_external_addresses_preserve_coredns_answer_order() {
+async fn mixed_external_addresses_publish_only_the_addresses() {
     mixed_order_scenario().await;
 }
 
@@ -504,37 +530,12 @@ async fn mixed_order_scenario() {
     lifecycle.run(Phase::Startup).await.unwrap();
     let (_, server) = configured.drain().next().unwrap();
     let name: Name = "mixed.testns.example.com.".parse().unwrap();
+    // RFC 1034 §3.6.2: a CNAME cannot sit next to addresses, so the hostnames are not published.
     for (kind, expected) in [
-        (
-            Type::A,
-            vec![
-                "A 192.0.2.1",
-                "CNAME one.target.test.",
-                "A 203.0.113.1",
-                "CNAME one.target.test.",
-                "A 203.0.113.1",
-                "A 192.0.2.2",
-                "CNAME two.target.test.",
-                "A 203.0.113.2",
-                "CNAME two.target.test.",
-                "A 203.0.113.2",
-            ],
-        ),
+        (Type::A, vec!["A 192.0.2.1", "A 192.0.2.2"]),
         (
             Type::AAAA,
-            vec![
-                "CNAME one.target.test.",
-                "AAAA 2001:db8::11",
-                "CNAME one.target.test.",
-                "AAAA 2001:db8::11",
-                "AAAA 2001:db8::1",
-                "AAAA 2001:db8::1",
-                "CNAME two.target.test.",
-                "AAAA 2001:db8::22",
-                "CNAME two.target.test.",
-                "AAAA 2001:db8::22",
-                "AAAA 2001:db8::2",
-            ],
+            vec!["AAAA 2001:db8::1", "AAAA 2001:db8::1", "AAAA 2001:db8::2"],
         ),
     ] {
         let mut query = Vec::with_capacity(512);
@@ -567,6 +568,74 @@ async fn mixed_order_scenario() {
             })
             .collect();
         assert_eq!(actual, expected, "{kind:?}");
+    }
+    lifecycle.run(Phase::Shutdown).await.unwrap();
+    task.abort();
+}
+
+// RFC 1034 §3.6.2: an alias has one CNAME and no other data at its name.
+#[tokio::test]
+#[cfg(feature = "plugin-hosts")]
+async fn several_hostnames_publish_one_alias() {
+    let (endpoint, task) = api(local_ip()).await;
+    let text = format!(
+        ".:0 {{\n k8s_external example.com\n kubernetes cluster.local {{\n  endpoint {endpoint}\n  startup_timeout 3s\n }}\n hosts /nonexistent target.test {{\n  ttl 5\n  203.0.113.1 a.target.test\n  2001:db8::11 a.target.test\n  203.0.113.2 b.target.test z.target.test\n }}\n}}"
+    );
+    let (mut configured, lifecycle) =
+        servers(configure::<Chain>(&parse("Corefile", &text).unwrap(), directives()).unwrap())
+            .unwrap();
+    lifecycle.run(Phase::Startup).await.unwrap();
+    let (_, server) = configured.drain().next().unwrap();
+    const CNAME: &str = "aliases.testns.example.com. CNAME a.target.test.";
+    for case in [
+        case!(
+            "aliases.testns.example.com.",
+            A,
+            NOERROR,
+            [CNAME, "a.target.test. A 203.0.113.1"],
+            [],
+            []
+        ),
+        case!(
+            "aliases.testns.example.com.",
+            AAAA,
+            NOERROR,
+            [CNAME, "a.target.test. AAAA 2001:db8::11"],
+            [],
+            []
+        ),
+        case!("aliases.testns.example.com.", SRV, NOERROR, [CNAME], [], []),
+        case!("aliases.testns.example.com.", TXT, NOERROR, [CNAME], [], []),
+        case!(
+            "aliases.testns.example.com.",
+            CNAME,
+            NOERROR,
+            [CNAME],
+            [],
+            []
+        ),
+        // RFC 2181 §10.1: the SRV owner has other data, so it is not an alias.
+        case!(
+            "_http._tcp.aliases.testns.example.com.",
+            A,
+            NOERROR,
+            [],
+            [SOA],
+            []
+        ),
+        case!(
+            "_http._tcp.aliases.testns.example.com.",
+            SRV,
+            NOERROR,
+            ["_http._tcp.aliases.testns.example.com. SRV 0 100 80 a.target.test."],
+            [],
+            [
+                "a.target.test. A 203.0.113.1",
+                "a.target.test. AAAA 2001:db8::11"
+            ]
+        ),
+    ] {
+        check(&server, &case).await;
     }
     lifecycle.run(Phase::Shutdown).await.unwrap();
     task.abort();

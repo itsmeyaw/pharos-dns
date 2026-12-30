@@ -186,7 +186,27 @@ impl External {
             return Outcome::Unanswered(pharos_proto::Rcode::SERVFAIL);
         };
         let zone_ref = NameRef::parse(zone.name.as_wire(), 0).unwrap();
-        let serial = store.with_read(|index| index.external_serial());
+        let mut alias_wire = [0; 255];
+        let mut alias = false;
+        let serial = store.with_read(|index| {
+            // RFC 1034 §4.3.2: an alias owner answers every other QTYPE with its CNAME.
+            if let Some(request) = request
+                && request.port.is_empty()
+                && !matches!(q.qtype, Type::A | Type::AAAA)
+            {
+                let captured;
+                let snapshot = match snapshot {
+                    Some(snapshot) => snapshot,
+                    None => {
+                        captured = lookup::capture(index, request, self.config.headless);
+                        &captured
+                    }
+                };
+                alias = lookup::alias(snapshot)
+                    .is_some_and(|name| hostname(name, &mut alias_wire).is_some());
+            }
+            index.external_serial()
+        });
         let max = cx.max_response_size.max(512);
         if cx.response.capacity() < max {
             if cx.protocol == pharos_server::Protocol::Tcp {
@@ -206,6 +226,20 @@ impl External {
             )?;
             b.question(q.name, q.qtype, q.qclass)?;
             let mut answers = 0usize;
+            if alias
+                && let Ok(target) = NameRef::parse(&alias_wire, 0)
+                // RFC 1035 §3.3.1: CNAME RDATA identifies the canonical name.
+                && b.record_with(
+                    Section::Answer,
+                    q.name,
+                    Type::CNAME,
+                    Class::IN,
+                    kubernetes.ttl(),
+                    |w| w.write_name(target),
+                )?
+            {
+                answers += 1;
+            }
             if let Some(request) = request
                 && matches!(q.qtype, Type::A | Type::AAAA)
             {
@@ -240,11 +274,7 @@ impl External {
                                             return;
                                         };
                                         // RFC 1034 §3.6.2: emit one CNAME RR per target name.
-                                        if !scratch.extra.insert(
-                                            key,
-                                            &entry.ordinal.to_be_bytes(),
-                                            0,
-                                        ) {
+                                        if !scratch.extra.insert(key, b"", 0) {
                                             return;
                                         }
                                         truncated |= entry.answers.iter().flatten().any(|wire| {
@@ -309,6 +339,7 @@ impl External {
             // RFC 2782 §The format of the SRV RR: Add target addresses to Additional.
             if let Some(request) = request
                 && q.qtype == Type::SRV
+                && !alias
             {
                 let mut error = None;
                 let mut scratch = scratch::lease();
@@ -890,20 +921,26 @@ impl External {
                             |address, port, _| {
                                 let current = ordinal;
                                 ordinal += 1;
-                                if address.parse::<std::net::IpAddr>().is_ok()
-                                    || q.qtype == Type::SRV && !port.has_srv()
-                                {
+                                // RFC 1034 §3.6.2: only the alias owner follows the CNAME for
+                                // A/AAAA, and SRV at that owner is the CNAME alone.
+                                let skip = if q.qtype == Type::SRV {
+                                    !port.has_srv() || request.port.is_empty()
+                                } else {
+                                    !request.port.is_empty()
+                                };
+                                if skip || address.parse::<std::net::IpAddr>().is_ok() {
                                     return;
                                 }
                                 let mut wire = [0; 255];
                                 if let Some(target) =
                                     service_target(request, None, address, zone_ref, &mut wire)
                                     && let Ok(name) = target.to_string().parse::<Name>()
-                                    && (q.qtype != Type::SRV || {
+                                    && {
+                                        // RFC 1034 §3.6.2: one CNAME and one lookup per target.
                                         let mut key = [0; 255];
                                         canonical_wire(target, &mut key)
                                             .is_some_and(|key| scratch.extra.insert(key, b"", 0))
-                                    })
+                                    }
                                 {
                                     chased.push(Chased {
                                         ordinal: current,

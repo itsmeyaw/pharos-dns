@@ -298,7 +298,8 @@ fn external_service_preserves_coredns_ttls_and_duplicates() {
             }
         }
     }
-    assert_eq!((a_count, cname_count, bare_srv, named_srv), (1, 1, 1, 2));
+    // RFC 1034 §3.6.2: the hostname next to an address is not published.
+    assert_eq!((a_count, cname_count, bare_srv, named_srv), (1, 0, 1, 2));
 }
 
 #[test]
@@ -372,11 +373,11 @@ fn non_headless_many_ports_and_ips_preserve_name_seen_order() {
     }
     let mut expected = Vec::new();
     for (ip_index, ip) in service.external_ips.iter().enumerate() {
+        // RFC 1034 §3.6.2: the hostname next to addresses is not published.
         if ip_index == 1 {
-            expected.push(format!("{base} CNAME lb.example.net."));
-        } else {
-            expected.push(format!("{base} A {ip}"));
+            continue;
         }
+        expected.push(format!("{base} A {ip}"));
         for (port_index, port) in service.ports.iter().enumerate() {
             if ip_index == 0 && port_index == 1 {
                 expected.push(format!("{base} SRV 100 1000 {base}"));
@@ -426,6 +427,52 @@ fn axfr_hostname_emits_cname_without_target_addresses() {
     assert_eq!(cnames, 1);
 }
 
+// RFC 1034 §3.6.2: one CNAME per alias, with no other data at its name.
+#[test]
+fn axfr_alias_is_one_stable_cname_without_other_data() {
+    let plugin = plugin();
+    let zone: Name = "example.com.".parse().unwrap();
+    let base: Name = "web.hidden.example.com.".parse().unwrap();
+    let mut service = fixture_service();
+    service.external_ips = vec![
+        "z.example.net".into(),
+        "".into(),
+        "B.example.net".into(),
+        "a.lb.example.net".into(),
+    ];
+    for _ in 0..2 {
+        let mut snapshot = fixture_snapshot(&plugin, &zone);
+        non_headless(
+            &mut snapshot,
+            &service,
+            NameRef::parse(base.as_wire(), 0).unwrap(),
+            &mut HashMap::with_capacity(service.ports.len()),
+        )
+        .unwrap();
+        let mut stream = stream_snapshot(snapshot.bytes.unwrap());
+        let mut wire = Vec::new();
+        let mut records = Vec::new();
+        while stream.next(&mut wire).unwrap() {
+            for rr in Message::parse(&wire).unwrap().answers() {
+                records.push(match rr.data().unwrap() {
+                    Rdata::Cname(target) => format!("{} CNAME {target}", rr.name),
+                    Rdata::Srv { target, .. } => format!("{} SRV {target}", rr.name),
+                    data => panic!("unexpected record: {data:?}"),
+                });
+            }
+        }
+        assert_eq!(
+            records,
+            [
+                "web.hidden.example.com. CNAME a.lb.example.net.",
+                "_http._tcp.web.hidden.example.com. SRV a.lb.example.net.",
+                "_https._tcp.web.hidden.example.com. SRV a.lb.example.net.",
+            ]
+        );
+        service.external_ips.reverse();
+    }
+}
+
 #[test]
 fn unnamed_port_does_not_create_transfer_srv_records() {
     use pharos_kubernetes::object::Port;
@@ -460,11 +507,11 @@ fn unnamed_port_does_not_create_transfer_srv_records() {
 fn transfer_hostname_fqdn_handles_escaped_final_dot() {
     let mut wire = [0; 255];
     assert_eq!(
-        hostname(r"example\.", 0, &mut wire).unwrap().to_string(),
+        hostname(r"example\.", &mut wire).unwrap().to_string(),
         r"example\.."
     );
     assert_eq!(
-        hostname(r"example\\.", 0, &mut wire).unwrap().to_string(),
+        hostname(r"example\\.", &mut wire).unwrap().to_string(),
         r"example\\."
     );
 }
@@ -1177,7 +1224,7 @@ async fn transfer_reads_unfiltered_services_and_headless_endpoints() {
             }
         }
     }
-    assert!(web && head && srv && cname);
+    assert!(web && head && srv && !cname);
     lifecycle.run(Phase::Shutdown).await.unwrap();
     task.abort();
 }
