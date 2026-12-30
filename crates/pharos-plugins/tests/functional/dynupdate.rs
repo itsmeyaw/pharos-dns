@@ -887,6 +887,14 @@ async fn exchange(chain: &Chain, wire: &[u8], signed: bool) -> (Rcode, Vec<Vec<u
 }
 
 async fn add(chain: &Chain, records: &[(&str, Type, &[u8])]) -> Rcode {
+    let records: Vec<_> = records
+        .iter()
+        .map(|&(owner, kind, rdata)| (owner, kind, Class::IN, rdata))
+        .collect();
+    update(chain, &records).await
+}
+
+async fn update(chain: &Chain, records: &[(&str, Type, Class, &[u8])]) -> Rcode {
     let zone: Name = "example.org.".parse().unwrap();
     let mut wire = Vec::with_capacity(4096);
     let mut builder = MessageBuilder::new(&mut wire, 4096, 1, 0x2800).unwrap();
@@ -897,11 +905,13 @@ async fn add(chain: &Chain, records: &[(&str, Type, &[u8])]) -> Rcode {
             Class::IN,
         )
         .unwrap();
-    for (owner, kind, rdata) in records {
+    for &(owner, kind, class, rdata) in records {
         let owner: Name = owner.parse().unwrap();
         let owner = NameRef::parse(owner.as_wire(), 0).unwrap();
+        // RFC 2136 §2.5: only an added RR has a TTL.
+        let ttl = if class == Class::IN { 60 } else { 0 };
         builder
-            .record(Section::Authority, owner, *kind, Class::IN, 60, rdata)
+            .record(Section::Authority, owner, kind, class, ttl, rdata)
             .unwrap();
     }
     let _ = builder.finish();
@@ -936,7 +946,9 @@ async fn malformed_rdata_update_is_formerr_and_changes_nothing() {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/file/example.zone"
     );
-    let chain = dynamic_chain(&format!("file {seed}"));
+    let chain = dynamic_chain(&format!(
+        "file {seed}\n allow key.example.org. * CDS\n allow key.example.org. * CDNSKEY"
+    ));
     let cases: &[(Type, &[u8])] = &[
         (Type::A, &[]),
         (Type::AAAA, &[]),
@@ -1043,6 +1055,8 @@ async fn cds_and_cdnskey_are_ordinary_data() {
             .await
             .unwrap();
         let apex = "example.org.";
+        // RFC 9615 §§2, 4.1: bootstrapping publishes these records below the apex too.
+        let signal = "_dsboot.child.example._signal.ns.example.org.";
         if !restarted {
             for kind in [Type::CDS, Type::CDNSKEY] {
                 let (code, answers) = lookup(&config, apex, kind).await;
@@ -1051,12 +1065,86 @@ async fn cds_and_cdnskey_are_ordinary_data() {
             let records: &[(&str, Type, &[u8])] =
                 &[(apex, Type::CDS, &cds), (apex, Type::CDNSKEY, &cdnskey)];
             assert_eq!(add(&config, records).await, Rcode::NOERROR);
+            let records: &[(&str, Type, &[u8])] =
+                &[(signal, Type::CDS, &cds), (signal, Type::CDNSKEY, &cdnskey)];
+            assert_eq!(add(&config, records).await, Rcode::NOERROR);
+        }
+        for (kind, rdata) in [(Type::CDS, &cds), (Type::CDNSKEY, &cdnskey)] {
+            let (_, answers) = lookup(&config, signal, kind).await;
+            assert_eq!(answers, [rdata.to_vec()], "{kind} restarted={restarted}");
         }
         for (kind, delete) in [(Type::CDS, &cds), (Type::CDNSKEY, &cdnskey)] {
             let (code, answers) = lookup(&config, apex, kind).await;
             assert_eq!(code, Rcode::NOERROR, "{kind}");
             assert_eq!(answers.len(), 2, "{kind} restarted={restarted}");
             assert!(answers.iter().any(|rdata| rdata == delete), "{kind}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn cds_and_cdnskey_need_a_rule_naming_them() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("pharos-dynupdate-cds-rule-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("seed"),
+        "@ 60 IN SOA ns.example.org. hostmaster.example.org. 1 60 60 60 60\n@ 60 IN NS ns.example.org.\nchild 60 IN A 192.0.2.1\nchild 60 IN CDS 1 13 4 AABB\nchild 60 IN CDNSKEY 257 3 13 AABB\n",
+    )
+    .unwrap();
+    let seed = format!("file {}", dir.join("seed").display());
+    let child = "child.example.org.";
+    // Each type with the RR the seed publishes and its RFC 8078 §4 delete form.
+    let published: [(Type, &[u8], &[u8]); 2] = [
+        (Type::CDS, &[0, 1, 13, 4, 0xaa, 0xbb], &[0, 0, 0, 0, 0]),
+        (Type::CDNSKEY, &[1, 1, 3, 13, 0, 0, 0x41], &[0, 0, 3, 0, 0]),
+    ];
+
+    let chain = dynamic_chain(&seed);
+    for (kind, present, delete_form) in published {
+        // An add, an RRset deletion and a single-RR deletion all name the type.
+        for (class, rdata) in [
+            (Class::IN, delete_form),
+            (Class::ANY, &[][..]),
+            (Class::NONE, present),
+        ] {
+            // RFC 2136 §3.3: one refused RR refuses the whole UPDATE.
+            let records: &[(&str, Type, Class, &[u8])] = &[
+                ("other.example.org.", Type::A, Class::IN, &[192, 0, 2, 2]),
+                (child, kind, class, rdata),
+            ];
+            let code = update(&chain, records).await;
+            assert_eq!(code, Rcode::REFUSED, "{kind} {class:?}");
+            let (code, _) = lookup(&chain, "other.example.org.", Type::A).await;
+            assert_eq!(code, Rcode::NXDOMAIN, "{kind} {class:?}");
+            let (_, answers) = lookup(&chain, child, kind).await;
+            assert_eq!(answers.len(), 1, "{kind} {class:?}");
+        }
+    }
+    // Deleting every RRset at a name is authorised for type ANY alone, as for any other type.
+    let records: &[(&str, Type, Class, &[u8])] = &[(child, Type::ANY, Class::ANY, &[])];
+    assert_eq!(update(&chain, records).await, Rcode::NOERROR);
+    for kind in [Type::A, Type::CDS, Type::CDNSKEY] {
+        let (code, _) = lookup(&chain, child, kind).await;
+        assert_eq!(code, Rcode::NXDOMAIN, "{kind}");
+    }
+
+    let chain = dynamic_chain(&format!(
+        "{seed}\n allow key.example.org. * CDS\n allow key.example.org. * CDNSKEY"
+    ));
+    for (kind, present, _) in published {
+        for (class, rdata, remaining) in [
+            (Class::NONE, present, 0),
+            (Class::IN, present, 1),
+            (Class::ANY, &[][..], 0),
+        ] {
+            let records: &[(&str, Type, Class, &[u8])] = &[(child, kind, class, rdata)];
+            let code = update(&chain, records).await;
+            assert_eq!(code, Rcode::NOERROR, "{kind} {class:?}");
+            let (_, answers) = lookup(&chain, child, kind).await;
+            assert_eq!(answers.len(), remaining, "{kind} {class:?}");
         }
     }
     std::fs::remove_dir_all(dir).unwrap();

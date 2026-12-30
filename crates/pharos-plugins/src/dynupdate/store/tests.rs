@@ -1453,9 +1453,9 @@ fn conversion_replaces_the_symlink_target_not_the_symlink() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-fn example_config(extra: &str) -> setup::Config {
-    let text = format!("dynupdate {{\nfile seed\n{extra}\nallow key.example.org. * *\n}}");
-    let tokens = lex("Corefile", &text);
+fn example_config() -> setup::Config {
+    let text = "dynupdate {\nfile seed\nallow key.example.org. * *\nallow key.example.org. * CDS\nallow key.example.org. * CDNSKEY\n}";
+    let tokens = lex("Corefile", text);
     setup::parse(
         &mut Cursor::new("Corefile", &tokens),
         &["example.org"],
@@ -1487,7 +1487,7 @@ fn record(owner: &str, kind: pharos_proto::Type, rdata: &[u8]) -> pharos_proto::
 #[test]
 fn every_accepted_record_reloads() {
     use pharos_proto::{Rcode, Type};
-    let config = example_config("");
+    let config = example_config();
     let key: pharos_proto::Name = "key.example.org.".parse().unwrap();
     let mut payloads: Vec<Vec<u8>> = (0..=48).map(|len| vec![0; len]).collect();
     payloads.extend([
@@ -1548,7 +1548,7 @@ fn every_accepted_record_reloads() {
 #[test]
 fn loads_older_malformed_records_or_names_them() {
     use pharos_proto::Type;
-    let config = example_config("");
+    let config = example_config();
     let load = |extra: pharos_proto::zone::ZoneRecord| {
         let mut records = base_zone().records().to_vec();
         records.push(extra);
