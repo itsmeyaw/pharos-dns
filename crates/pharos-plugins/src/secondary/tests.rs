@@ -1927,3 +1927,48 @@ async fn kept_copy_expires_while_the_first_transfer_after_restart_fails() {
     }
     task.abort();
 }
+
+// RFC 1035 §3.3.13: EXPIRE is the upper limit, so a newer serial that never transfers does not renew it.
+// RFC 1034 §4.3.5: an expired copy is obsolete and is not transferred onwards.
+#[cfg(feature = "plugin-transfer")]
+#[tokio::test(start_paused = true)]
+async fn zone_whose_transfers_keep_failing_expires_and_is_not_exported() {
+    use crate::transfer::{TransferRequest, Transferer};
+    let _clock = hold_clock();
+    let soa = [1, 100, 40, 200, 60];
+    let (listener, shared, _, task) = running_secondary(soa).await;
+    let secondary = Secondary {
+        shared,
+        fallthrough: Vec::new(),
+    };
+    let apex: Name = "example.org.".parse().unwrap();
+    let request = |qtype, serial| TransferRequest {
+        zone: NameRef::parse(apex.as_wire(), 0).unwrap(),
+        serial,
+        id: 1,
+        flags: 0,
+        protocol: pharos_server::Protocol::Tcp,
+        qtype,
+        qclass: Class::IN,
+    };
+    for seconds in [100, 40, 40] {
+        advance(seconds).await;
+        assert!(
+            secondary
+                .transfer(request(Type::AXFR, 0))
+                .unwrap()
+                .is_some()
+        );
+        let mut socket = connection(&listener).await;
+        respond(&mut socket, NOERROR, &[Type::SOA], [2, 100, 40, 200, 60]).await;
+        respond(&mut socket, REFUSED, &[], soa).await;
+        closed(socket).await;
+        assert_no_connection(&listener).await;
+    }
+    // t = 200.
+    advance(20).await;
+    assert_no_connection(&listener).await;
+    assert!(secondary.transfer(request(Type::AXFR, 0)).is_err());
+    assert!(secondary.transfer(request(Type::IXFR, 1)).is_err());
+    task.abort();
+}

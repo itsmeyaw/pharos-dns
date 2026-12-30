@@ -20,5 +20,8 @@ See the [CoreDNS secondary documentation](https://github.com/coredns/coredns/tre
   transfer cannot keep the old copy alive past EXPIRE (RFC 1035 §3.3.13: "the upper limit on the time
   interval that can elapse before the zone is no longer authoritative"). Expiry is applied between
   attempts, so a transfer in progress can delay it by up to its 10-minute deadline.
+- An expired Zone answers SERVFAIL to Queries, AXFR and IXFR (RFC 1034 §4.3.5). The copy stays in
+  memory, unused, so an unchanged serial can revive it without a transfer. CoreDNS still transfers an
+  expired Zone to its own Secondary Servers.
 - SOA checks and AXFR are not TSIG-signed, matching CoreDNS; RFC 5936 §6 recommends TSIG for AXFR (RFC 8945).
 - No IXFR client (RFC 1995): every change costs a full AXFR (RFC 5936).
