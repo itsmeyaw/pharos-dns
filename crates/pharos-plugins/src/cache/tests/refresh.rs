@@ -218,3 +218,75 @@ async fn authoritative_nxdomain_replaces_stale_data_unless_positive_is_preferred
         assert_eq!(resolver.ask().await, expected, "{options}");
     }
 }
+
+// RFC 9520 §§2.3 and 3.2: a refresh that times out is a resolution failure, so it is not retried
+// while cached. The answer being refreshed stays.
+#[tokio::test]
+async fn refresh_without_a_response_is_not_retried() {
+    for (options, first, due, answer) in [
+        // Prefetch of a positive answer, then of an NXDOMAIN, which must not turn into SERVFAIL.
+        ("success 1024 10 0", POSITIVE, 1, (Rcode::NOERROR, 1)),
+        (
+            "success 1024 10 0\n denial 1024 10",
+            Some(0x8483),
+            1,
+            (Rcode::NXDOMAIN, 0),
+        ),
+        // A stale refresh.
+        (
+            "success 1024 1 0\n prefetch 0\n serve_stale 30s",
+            POSITIVE,
+            2,
+            (Rcode::NOERROR, 1),
+        ),
+    ] {
+        let resolver = Resolver::start(options, &[first, None]).await;
+        resolver.ask().await;
+        resolver.age(Duration::from_secs(due));
+        resolver.ask().await;
+        // `forward` gives up on a silent Upstream after 2 s.
+        resolver.settle(2).await;
+        assert_eq!(resolver.ask_cached(2).await, answer, "{options}");
+    }
+}
+
+// RFC 9520 §3.2: a failed refresh is cached no longer than the answer it was refreshing is usable.
+#[tokio::test]
+async fn failed_prefetch_does_not_outlive_the_positive_answer() {
+    let resolver = Resolver::start("", &[POSITIVE, SERVFAIL, POSITIVE]).await;
+    resolver.ask().await;
+    resolver.ask().await;
+    resolver.settle(2).await;
+    resolver.age(Duration::from_secs(2));
+    assert_eq!(resolver.ask().await, (Rcode::NOERROR, 1));
+    resolver.settle(3).await;
+}
+
+// RFC 9520 §3.2: a stale refresh answered with SERVFAIL or REFUSED is not repeated while cached,
+// and the stale answer stays.
+#[tokio::test]
+async fn stale_refresh_answered_with_servfail_is_not_retried() {
+    assert_failed_stale_refresh_is_not_retried(SERVFAIL).await;
+}
+
+#[tokio::test]
+async fn stale_refresh_answered_with_refused_is_not_retried() {
+    assert_failed_stale_refresh_is_not_retried(REFUSED).await;
+}
+
+async fn assert_failed_stale_refresh_is_not_retried(failure: Option<u16>) {
+    for (options, first, answer) in [
+        ("success 1024 1 0", POSITIVE, (Rcode::NOERROR, 1)),
+        ("denial 1024 1", Some(0x8483), (Rcode::NXDOMAIN, 0)),
+    ] {
+        for mode in ["immediate", "verify"] {
+            let options = format!("{options}\n prefetch 0\n serve_stale 30s {mode}");
+            let resolver = Resolver::start(&options, &[first, failure]).await;
+            resolver.ask().await;
+            resolver.age(Duration::from_secs(2));
+            assert_eq!(resolver.ask().await, answer, "{options}");
+            resolver.settle(2).await;
+            assert_eq!(resolver.ask_cached(2).await, answer, "{options}");
+        }
+    }
+}

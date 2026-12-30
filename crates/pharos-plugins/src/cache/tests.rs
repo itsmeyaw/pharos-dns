@@ -99,6 +99,25 @@ fn refused_is_a_cacheable_resolution_failure() {
 }
 
 #[test]
+fn only_resolution_failures_count_against_a_refresh() {
+    use pharos_server::{Error, Outcome};
+    for (outcome, failed) in [
+        (Outcome::Unanswered(Rcode::SERVFAIL), true),
+        (Outcome::Error(Error::Internal), true),
+        // `forward` reports `max_concurrent` as REFUSED.
+        (Outcome::Unanswered(Rcode::REFUSED), false),
+        (Outcome::Error(Error::SelfLookupUnavailable), false),
+        (Outcome::Error(Error::SelfLookupDropped), false),
+        // The client's size limit in a `verify` refresh, not the Upstream.
+        (Outcome::Error(Error::ResponseBufferTooSmall), false),
+        (Outcome::Drop, false),
+        (Outcome::Response, false),
+    ] {
+        assert_eq!(super::is_refresh_failure(&outcome), failed, "{outcome:?}");
+    }
+}
+
+#[test]
 fn nodata_without_soa_is_not_cacheable() {
     let name = NameRef::parse(b"\x01x\0", 0).unwrap();
     let mut wire = Vec::with_capacity(64);

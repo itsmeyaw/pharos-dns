@@ -68,6 +68,8 @@ pub(super) struct Item {
     wire: Box<[u8]>,
     ttl_offsets: Box<[u32]>,
     ttl: u32,
+    // RFC 9520 §3.2: a failure's backoff step, which `cap_failure` leaves alone.
+    backoff: u32,
     // RFC 1035 §6.1.3: Track cached TTL age from an absolute monotonic insertion time.
     stored: Instant,
     hits: i64,
@@ -83,6 +85,7 @@ pub(super) struct Hit {
     pub key: u64,
     pub stale: bool,
     pub failure: bool,
+    pub ttl: u32,
     pub refresh: Option<Instant>,
     pub generation: Instant,
 }
@@ -161,8 +164,8 @@ impl Store {
         // RFC 9520 §3.2: Exponentially increase repeated failure caching, capped at 5 minutes.
         previous
             // RFC 9520 §3.2: Treat failures within two TTLs as persistent; reset after that local window.
-            .filter(|item| item.stored.elapsed() < Duration::from_secs(u64::from(item.ttl) * 2))
-            .map_or(base, |item| item.ttl.saturating_mul(2).max(base))
+            .filter(|item| item.stored.elapsed() < Duration::from_secs(u64::from(item.backoff) * 2))
+            .map_or(base, |item| item.backoff.saturating_mul(2).max(base))
             .min(300)
     }
 
@@ -405,6 +408,7 @@ impl Store {
             key: item_key,
             stale,
             failure: item.failure,
+            ttl: item.ttl,
             refresh,
             generation,
         })
@@ -474,6 +478,17 @@ impl Item {
                 .map_or(0, |good| good.wire.len())
     }
 
+    /// Ends a failed refresh's entry when the answer it was refreshing stops being usable.
+    pub(super) fn cap_failure(&mut self, usable_until: Instant) {
+        let left = usable_until.saturating_duration_since(self.stored);
+        if self.failure && !left.is_zero() {
+            // RFC 9520 §3.2: cache a failure for at least 1 second; rounding up to whole seconds
+            // keeps that minimum and allows one refresh per cached answer.
+            let left = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+            self.ttl = self.ttl.min(u32::try_from(left).unwrap_or(u32::MAX));
+        }
+    }
+
     // RFC 2181 §5.4.1: Preserve sections so additional data cannot become an answer.
     // RFC 4035 §4.5: Store a cacheable response as one entry with its DNSSEC records.
     pub(super) fn new(response: &Message<'_>, ttl: u32) -> Option<Self> {
@@ -523,6 +538,7 @@ impl Item {
             wire: wire.into_boxed_slice(),
             ttl_offsets,
             ttl,
+            backoff: ttl,
             stored: Instant::now(),
             hits: 0,
             last_hit: None,
