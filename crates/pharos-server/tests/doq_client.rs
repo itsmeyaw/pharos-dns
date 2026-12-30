@@ -20,6 +20,7 @@ use quinn::{
     crypto::rustls::HandshakeData,
 };
 use tokio::{
+    net::UdpSocket,
     sync::{Barrier, mpsc},
     time::timeout,
 };
@@ -325,6 +326,52 @@ async fn a_reset_stream_leaves_the_connection_usable() {
     send.finish().unwrap();
     second.await.unwrap().unwrap();
     assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+}
+
+/// Forwards datagrams to `server` and records the size of each short-header one the client sends.
+async fn recording_relay(server: SocketAddr) -> (SocketAddr, Arc<Mutex<Vec<usize>>>) {
+    let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    back.connect(server).await.unwrap();
+    let address = front.local_addr().unwrap();
+    let sizes = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&sizes);
+    tokio::spawn(async move {
+        let mut up = vec![0; 65535];
+        let mut down = vec![0; 65535];
+        let mut client = None;
+        loop {
+            tokio::select! {
+                datagram = front.recv_from(&mut up) => {
+                    let (length, from) = datagram.unwrap();
+                    client = Some(from);
+                    // RFC 9000 §17.3: a short header, which 1-RTT packets use, has a clear first bit.
+                    if up[0] & 0x80 == 0 {
+                        seen.lock().unwrap().push(length);
+                    }
+                    back.send(&up[..length]).await.unwrap();
+                }
+                length = back.recv(&mut down) => {
+                    front.send_to(&down[..length.unwrap()], client.unwrap()).await.unwrap();
+                }
+            }
+        }
+    });
+    (address, sizes)
+}
+
+// RFC 9250 §5.4: Queries are padded at the QUIC packet level, so their size does not show.
+// RFC 9000 §14.1: 1200 octets is the smallest datagram every path carries.
+#[tokio::test]
+async fn pads_query_datagrams_to_the_path_mtu() {
+    let server = scripted(|_, query| frame(&answer(query, 0)));
+    let (relay, sizes) = recording_relay(server.address).await;
+    let client = client(relay, None);
+    let connection = connect(&client).await;
+    exchange(&connection, QUERY).await.unwrap();
+    let sizes = sizes.lock().unwrap().clone();
+    assert!(!sizes.is_empty());
+    assert!(sizes.iter().all(|&size| size >= 1200), "{sizes:?}");
 }
 
 // RFC 9250 §4.3.1: An abandoned transaction uses STOP_SENDING with DOQ_REQUEST_CANCELLED.

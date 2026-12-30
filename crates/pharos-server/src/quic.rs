@@ -60,11 +60,17 @@ pub(crate) enum Kind {
 const MAX_POOLED: usize = 64;
 const MAX_POOLED_BYTES: usize = MAX_POOLED * 16 * 1024;
 
+/// quinn reserves state for every stream a peer may open when it accepts a connection.
+const MAX_STREAMS: u64 = u16::MAX as u64;
+
 /// RFC 9114 §6.2.1, RFC 9204 §4.2: the control stream and the QPACK encoder and decoder streams.
 const MIN_UNI_STREAMS: u64 = 3;
 
 /// One DoQ Message is at most 65535 octets plus its two-octet length (RFC 9250 §4.2).
 pub(crate) const STREAM_WINDOW: u32 = 66 * 1024;
+
+/// The most data one connection's streams may hold together: what the default `max_streams` of 256 gets.
+const MAX_WINDOW: u64 = 256 * STREAM_WINDOW as u64;
 
 /// Resource limits of a `quic://` Listener; defaults match CoreDNS v1.15.0.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -167,12 +173,13 @@ fn server_config(
     let streams = if options.max_streams == 0 {
         100
     } else {
-        options.max_streams as u64
+        // RFC 9000 §4.6: the MAX_STREAMS credit is the server's to choose; bound what one connection costs.
+        (options.max_streams as u64).min(MAX_STREAMS)
     };
     // RFC 9114 §10.5: bound the state a connection commits with stream credit and flow control.
     // RFC 9250 §5.8: bound what a connection can make the server buffer to its stream credit times one Message.
     // RFC 9000 §4.1: advertise stream and connection receive limits (MAX_STREAM_DATA, MAX_DATA).
-    let window = u64::from(STREAM_WINDOW) * streams;
+    let window = (u64::from(STREAM_WINDOW) * streams).min(MAX_WINDOW);
     // RFC 9000 §21.7: cap stream and aggregate receive credit at one 66 KiB Message per stream.
     transport.stream_receive_window(VarInt::from_u32(STREAM_WINDOW));
     // RFC 9000 §16: VarInt tops out at 2^62-1; larger values fall back to VarInt::MAX.
@@ -274,26 +281,9 @@ impl Buffers {
 
 struct Connections {
     active: AtomicUsize,
-    /// Handshakes in progress; they count against `max_connections` before a connection exists.
-    pending: Arc<AtomicUsize>,
     buffers: Buffers,
     /// Query and Response buffers of HTTP/3 requests.
     pool: Arc<Pool>,
-}
-
-struct Pending(Arc<AtomicUsize>);
-
-impl Pending {
-    fn new(counter: &Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::Relaxed);
-        Self(Arc::clone(counter))
-    }
-}
-
-impl Drop for Pending {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
 }
 
 struct ActiveGuard<'a>(&'a AtomicUsize);
@@ -314,7 +304,6 @@ pub(crate) fn spawn<H: Handler>(
     tokio::spawn(async move {
         let state = Arc::new(Connections {
             active: AtomicUsize::new(0),
-            pending: Arc::new(AtomicUsize::new(0)),
             buffers: Buffers::new(),
             pool: Arc::default(),
         });
@@ -361,22 +350,27 @@ pub(crate) fn spawn<H: Handler>(
                             current
                         }
                     };
-                    // RFC 9250 §5.3, RFC 9000 §8.1.2: at the limit, make the client prove its address with Retry
-                    // before it holds a handshake slot, then refuse.
-                    if current.options.max_connections != 0
-                        && state.pending.load(Ordering::Relaxed) >= current.options.max_connections
-                    {
-                        // RFC 9001 §4.7: use QUIC Retry, not TLS HelloRetryRequest.
-                        if incoming.may_retry() {
+                    let max = current.options.max_connections;
+                    if max != 0 {
+                        // Each handshake and connection is one task that only this loop adds and reaps,
+                        // so the length misses none, as two counters read one after the other could.
+                        let held = connections.len();
+                        // RFC 9250 §5.3, RFC 9000 §8.1.2: from half the limit, make a client prove its
+                        // address with Retry before it holds a slot, so spoofed sources cannot fill it.
+                        if !incoming.remote_address_validated() && held >= max / 2 {
+                            // RFC 9001 §4.7: use QUIC Retry, not TLS HelloRetryRequest.
                             // RFC 9000 §8.1.1: Retry tokens are marked, unlike NEW_TOKEN.
                             let _ = incoming.retry();
-                        } else {
+                            continue;
+                        }
+                        // RFC 9250 §5.5.2: handshakes share the limit with open connections; one more
+                        // is let through, to be closed with the reason.
+                        if held > max {
                             // RFC 9000 §5.2.2: refuse() closes with CONNECTION_REFUSED.
                             incoming.refuse();
+                            continue;
                         }
-                        continue;
                     }
-                    let handshake = Pending::new(&state.pending);
                     // The identity is chosen per connection so a Reload applies to new connections.
                     // RFC 9250 §4.1: accept DoQ connections through QUIC.
                     let Ok(connecting) = incoming.accept_with(Arc::new(current.config.clone())) else {
@@ -388,7 +382,6 @@ pub(crate) fn spawn<H: Handler>(
                         (Arc::clone(&handler), Arc::clone(&socket)),
                         current,
                         Arc::clone(&state),
-                        handshake,
                         shutdown.clone(),
                     ));
                 }
@@ -408,7 +401,6 @@ async fn serve_connection<H: Handler>(
     (handler, socket): (Arc<H>, Arc<Socket<H>>),
     shared: Arc<Shared>,
     state: Arc<Connections>,
-    handshake: Pending,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let connection = tokio::select! {
@@ -419,7 +411,6 @@ async fn serve_connection<H: Handler>(
             Err(_) => return,
         },
     };
-    drop(handshake);
     // CoreDNS v1.15.0 core/dnsserver/server_quic.go ServeQUIC: a connection over the limit is closed with code 0.
     // CoreDNS server_https3.go limitQUICListener.Accept: HTTP/3 closes it with H3_EXCESSIVE_LOAD instead.
     let count = state.active.fetch_add(1, Ordering::Relaxed) + 1;
@@ -610,14 +601,21 @@ async fn answer<H: Handler>(stream: &mut Stream<H>, buffers: &mut (Vec<u8>, Vec<
     let (query, response) = buffers;
     response.clear();
     // RFC 9250 §4.6: EDNS UDP message size is ignored; DoQ messages allow up to 65,535 octets.
-    let action = crate::conn::handle(
+    let chain = crate::conn::handle(
         &stream.handler,
         stream.tlv.as_deref(),
         query,
         stream.peer,
         response,
-    )
-    .await;
+    );
+    // RFC 9250 §4.4: a failed connection's transactions are abandoned; the Chain is dropped where it waits.
+    // shortcut: RFC 9250 §4.3.1 STOP_SENDING is noticed only by the write below, as quinn's watch for
+    // it allocates per Query; watch it here once quinn offers one that does not.
+    let action = tokio::select! {
+        biased;
+        action = chain => action,
+        _ = stream.connection.closed() => return,
+    };
     // A dropped Query or a Zone Transfer has no DoQ Response here.
     let (Action::Respond, Ok(length)) = (action, u16::try_from(response.len())) else {
         return fail(&mut stream.send, metrics);

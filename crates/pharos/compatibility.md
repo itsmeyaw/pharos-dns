@@ -246,6 +246,7 @@
 ## quic
 
 - [quic Plugin notes](../pharos-plugins/src/quic/README.md)
+- A DoQ Query cancelled with STOP_SENDING keeps its worker until the Plugin Chain ends (RFC 9250 §4.3.1, SHOULD NOT continue); CoreDNS stops it. Pharos's QUIC library can only report STOP_SENDING through a heap allocation per Query. A closed connection does stop its Queries.
 
 ## ready
 
