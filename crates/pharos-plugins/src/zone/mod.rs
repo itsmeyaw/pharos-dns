@@ -868,7 +868,9 @@ fn write_set(
     dnssec: bool,
 ) -> Result<bool, pharos_server::Error> {
     // RFC 2308 §3: Negative-answer SOA and its RRSIG use min(TTL, MINIMUM).
-    let ttl_cap = (section == Section::Authority && kind == Type::SOA).then_some(zone.negative_ttl);
+    // RFC 9077 §3.2: so does every returned NSEC; the RRSIG Original TTL keeps it verifiable.
+    let ttl_cap = (kind == Type::NSEC || section == Section::Authority && kind == Type::SOA)
+        .then_some(zone.negative_ttl);
     let output_ttl = |ttl: u32| ttl_cap.map_or(ttl, |cap| ttl.min(cap));
     // RFC 2181 §10.2: PTR RRsets may contain multiple records.
     let mut has_records = false;
@@ -881,7 +883,7 @@ fn write_set(
                 owner,
                 rr.rtype,
                 rr.class,
-                // RFC 1035 §6.1.3, RFC 2308 §3: Emit Zone TTLs as relative seconds; cap SOA.
+                // RFC 1035 §6.1.3, RFC 2308 §3: Emit Zone TTLs as relative seconds; cap SOA and NSEC.
                 output_ttl(rr.ttl),
                 &rr.rdata,
             )

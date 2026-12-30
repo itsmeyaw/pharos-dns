@@ -1247,3 +1247,122 @@ async fn duplicate_zone_entries_notify_each_configured_name() {
     }
     lifecycle.run(Phase::Shutdown).await.unwrap();
 }
+
+/// A stored-signed Zone: SOA TTL 3600 and MINIMUM 120, NSEC records stored with TTL 3600.
+/// Canonical order: apex, alias, child, dangling, far, ns, *.wild, www.
+const SIGNED_ZONE: &str = "$TTL 3600
+@ IN SOA ns.example.org. hostmaster.example.org. 1 7200 900 1209600 120
+@ IN NS ns.example.org.
+@ IN NSEC alias.example.org. NS SOA RRSIG NSEC
+alias IN CNAME www.example.org.
+alias IN NSEC child.example.org. CNAME RRSIG NSEC
+child IN NS ns.child.example.org.
+child IN NSEC dangling.example.org. NS RRSIG NSEC
+ns.child IN A 192.0.2.3
+dangling IN CNAME missing.example.org.
+dangling IN NSEC far.example.org. CNAME RRSIG NSEC
+far IN CNAME missing.other.test.
+far IN NSEC ns.example.org. CNAME RRSIG NSEC
+ns IN A 192.0.2.1
+ns IN NSEC *.wild.example.org. A RRSIG NSEC
+*.wild IN A 192.0.2.4
+*.wild IN NSEC www.example.org. A RRSIG NSEC
+www IN A 192.0.2.2
+www IN NSEC example.org. A RRSIG NSEC
+www IN RRSIG NSEC 13 3 3600 20370101000000 20200101000000 12345 example.org. AAAA
+";
+
+const OTHER_ZONE: &str = "$TTL 3600
+@ IN SOA ns.other.test. hostmaster.other.test. 1 7200 900 1209600 60
+@ IN NS ns.other.test.
+@ IN NSEC ns.other.test. NS SOA RRSIG NSEC
+ns IN A 192.0.2.1
+ns IN NSEC other.test. A RRSIG NSEC
+";
+
+/// Serves each `(apex, zone text)` with `file` and returns the Response to a DO Query.
+async fn ask_zones(zones: &[(&str, &str)], name: &str, kind: Type) -> Vec<u8> {
+    static FILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut corefile = String::new();
+    let mut paths = Vec::new();
+    for (apex, text) in zones {
+        let path = std::env::temp_dir().join(format!(
+            "pharos-proof-{}-{}.zone",
+            std::process::id(),
+            FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::write(&path, text).unwrap();
+        corefile.push_str(&format!("{apex}:53 {{\n file {}\n}}\n", path.display()));
+        paths.push(path);
+    }
+    let blocks = configure::<Chain>(&parse("Corefile", &corefile).unwrap(), directives()).unwrap();
+    for path in paths {
+        std::fs::remove_file(path).unwrap();
+    }
+    let (mut listeners, _) = servers(blocks).unwrap();
+    let (_, server) = listeners.drain().next().unwrap();
+    let name: Name = name.parse().unwrap();
+    let mut wire = Vec::with_capacity(512);
+    let mut builder = MessageBuilder::new(&mut wire, 512, 1, 0).unwrap();
+    builder
+        .question(NameRef::parse(name.as_wire(), 0).unwrap(), kind, Class::IN)
+        .unwrap();
+    builder
+        .record(
+            pharos_proto::Section::Additional,
+            NameRef::parse(&[0], 0).unwrap(),
+            Type::OPT,
+            Class(1232),
+            0x8000,
+            &[],
+        )
+        .unwrap();
+    let _ = builder.finish();
+    let mut response = Vec::with_capacity(65535);
+    let action = server
+        .handle(
+            &wire,
+            "127.0.0.1:1234".parse().unwrap(),
+            Protocol::Udp,
+            &mut response,
+        )
+        .await;
+    assert_eq!(action, Action::Respond);
+    response
+}
+
+async fn ask_signed(name: &str, kind: Type) -> Vec<u8> {
+    ask_zones(
+        &[("example.org", SIGNED_ZONE), ("other.test", OTHER_ZONE)],
+        name,
+        kind,
+    )
+    .await
+}
+
+// RFC 9077 §3.2: a stored NSEC is returned with min(SOA TTL, SOA.MINIMUM); RFC 4034 §3.1.4: the
+// signature keeps its Original TTL, so it still verifies.
+#[tokio::test]
+async fn stored_nsec_is_returned_with_the_negative_ttl() {
+    for (kind, proof_in_answer) in [(Type::AAAA, false), (Type::NSEC, true)] {
+        let wire = ask_signed("www.example.org.", kind).await;
+        let response = Message::parse(&wire).unwrap();
+        let proof: Vec<_> = if proof_in_answer {
+            response.answers().collect()
+        } else {
+            response
+                .authorities()
+                .filter(|rr| rr.rtype != Type::SOA)
+                .collect()
+        };
+        assert_eq!(
+            proof
+                .iter()
+                .map(|rr| (rr.rtype, rr.ttl))
+                .collect::<Vec<_>>(),
+            [(Type::NSEC, 120), (Type::RRSIG, 120)],
+            "{kind}"
+        );
+        assert_eq!(proof[1].rdata[4..8], 3600_u32.to_be_bytes(), "{kind}");
+    }
+}
