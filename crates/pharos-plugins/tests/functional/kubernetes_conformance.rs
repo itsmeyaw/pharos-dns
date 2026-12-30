@@ -247,3 +247,23 @@ async fn headless_srv_uses_service_port_when_slice_port_has_no_number() {
     }
     stop(chain, server).await;
 }
+
+// Kubernetes DNS spec 1.1.0 §§2.3.3, 2.4.3: any spelling of an IPv6 address has a PTR record.
+#[tokio::test]
+async fn reverse_lookup_finds_non_canonical_ipv6_addresses() {
+    let (chain, server) = chain(Objects {
+        services: r#"{"metadata":{"name":"web","namespace":"prod"},"spec":{"clusterIP":"None"}},{"metadata":{"name":"vip","namespace":"prod"},"spec":{"clusterIPs":["2001:DB8:0:0::5"]}}"#,
+        slices: r#"{"metadata":{"name":"web","namespace":"prod","labels":{"kubernetes.io/service-name":"web"}},"addressType":"IPv6","endpoints":[{"addresses":["2001:0DB8:0000:0000:0000:0000:0000:0001"],"hostname":"a"}]}"#,
+        ..Objects::default()
+    })
+    .await;
+    for (nibble, target) in [
+        ('1', "a.web.prod.svc.cluster.local."),
+        ('5', "vip.prod.svc.cluster.local."),
+    ] {
+        let name = format!("{nibble}.{}8.b.d.0.1.0.0.2.ip6.arpa.", "0.".repeat(23));
+        let (_, records) = answers(&chain, &name, Type::PTR).await;
+        assert_eq!(records, [format!("{name} PTR {target}")]);
+    }
+    stop(chain, server).await;
+}
