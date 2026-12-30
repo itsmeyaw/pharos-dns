@@ -548,6 +548,7 @@
 - `any` synthesizes HINFO before checking CNAME and cannot sign the generated answer when DO=1 (RFC 8482 §4.2); CoreDNS v1.15.0 `plugin/any` has the same behavior.
 - `hosts` returns authoritative NXDOMAIN with a synthetic SOA for unmapped names instead of CoreDNS's SERVFAIL (RFC 1034 §4.3.2; RFC 2308 §3; CoreDNS v1.15.0 `plugin/hosts/hosts_test.go` `hostsExample`).
 - `hosts` authoritative NODATA also includes a synthetic SOA for negative caching (RFC 2308 §3).
+- `hosts` returns NODATA, not NXDOMAIN, for empty non-terminals and for PTR owners queried for another type, unless `fallthrough` passes them on; CoreDNS answers SERVFAIL (RFC 8020 §3.1).
 - The local plugin returns negative NODATA for `localhost.` apex NS/SOA queries as RFC 6761 §6.3 requires; CoreDNS's positive apex records are not retained.
 - The local plugin serves the RFC 6303 reverse-zone catalogue with authoritative negative answers and per-zone `disable`; configured file Zones take precedence.
 - Local answers set AA; local NS and SOA MNAME use resolvable `localhost.`, and SOA RNAME is `nobody.invalid.` (RFC 1034 §4.3.2; RFC 2181 §7.3; RFC 6303 §3; CoreDNS v1.15.0 `plugin/local`).

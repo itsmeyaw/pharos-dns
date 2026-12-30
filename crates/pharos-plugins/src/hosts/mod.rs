@@ -327,6 +327,8 @@ impl pharos_server::Plugin for Hosts {
         if missing && fallthrough {
             return next.run(cx).await;
         }
+        // RFC 8020 §3.1: an empty non-terminal exists, so it gets NODATA, not NXDOMAIN.
+        let nxdomain = missing && !entries.exists(key) && !self.inline_entries.exists(key);
         let soa_owner = negative.then(|| {
             self.domain_names
                 .iter()
@@ -352,7 +354,7 @@ impl pharos_server::Plugin for Hosts {
                 0x0400
             }
             | (cx.query.flags() & 0x7800)
-            | if missing { 3 } else { 0 };
+            | if nxdomain { 3 } else { 0 };
         if cx.query.opcode() == Opcode::QUERY {
             flags |= cx.query.flags() & 0x0110;
         }
