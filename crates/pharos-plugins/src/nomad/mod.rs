@@ -9,7 +9,7 @@ pub(crate) mod setup;
 #[cfg(test)]
 mod stub;
 
-use pharos_proto::{Class, Name, NameRef, Opcode};
+use pharos_proto::{Class, Name, NameRef, Opcode, Rcode};
 use std::{net::SocketAddr, sync::Arc};
 
 use pharos_server::{Context, Next, Outcome, Plugin, Protocol, Readiness, metrics::NomadMetrics};
@@ -136,6 +136,17 @@ impl Nomad {
         }
     }
 
+    // CoreDNS v1.15.0 plugin/nomad/nomad.go ServeDNS: the counters are labelled by the Query's namespace.
+    fn count(&self, local: SocketAddr, namespace: &[u8], success: bool) {
+        if let Some((_, metrics)) = self.metrics.iter().find(|(address, _)| *address == local) {
+            if success {
+                metrics.success(namespace);
+            } else {
+                metrics.failure(namespace);
+            }
+        }
+    }
+
     /// The service and namespace labels of a lower-cased Query name inside the zone.
     // CoreDNS v1.15.0 plugin/nomad/nomad.go processQName and extractNamespaceAndService: `<service>.<namespace>.<zone>`, further labels ignored.
     fn split<'w>(&self, wire: &'w [u8]) -> Option<(&'w [u8], &'w [u8])> {
@@ -203,15 +214,16 @@ impl Plugin for Nomad {
         }
         let mut lease = nomad.client.lease();
         let registrations = match lease.registrations(service, namespace, &nomad.filter).await {
-            Ok(registrations) => Some(registrations),
+            Ok(registrations) => registrations,
             Err(error) => {
-                // CoreDNS v1.15.0 plugin/nomad/nomad.go ServeDNS: a failed lookup is logged and answered empty.
                 pharos_server::logging::log_bounded(
                     "WARN",
                     "nomad",
                     format_args!("service lookup failed: {error}"),
                 );
-                None
+                nomad.count(cx.local, namespace, false);
+                // RFC 1035 §4.1.1: RCODE 2 is a server failure; an empty NOERROR would claim NODATA.
+                return Outcome::Unanswered(Rcode::SERVFAIL);
             }
         };
         // RFC 1035 §4.1.1: Responses set QR and copy the opcode and RD; CoreDNS sets AA.
@@ -226,22 +238,12 @@ impl Plugin for Nomad {
             question,
             owner: wire,
             ttl: nomad.ttl,
+            zone: &nomad.zone,
             mailbox: &nomad.mailbox,
         };
         match response::build(cx.response, &reply, registrations) {
             Ok(success) => {
-                // CoreDNS v1.15.0 plugin/nomad/nomad.go ServeDNS: the counters are labelled by the Query's namespace.
-                if let Some((_, metrics)) = nomad
-                    .metrics
-                    .iter()
-                    .find(|(address, _)| *address == cx.local)
-                {
-                    if success {
-                        metrics.success(namespace);
-                    } else {
-                        metrics.failure(namespace);
-                    }
-                }
+                nomad.count(cx.local, namespace, success);
                 Outcome::Response
             }
             Err(error) => Outcome::Error(error),
