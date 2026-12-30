@@ -347,7 +347,7 @@ async fn answers_a_aaaa_and_srv() {
 }
 
 #[tokio::test]
-async fn the_wrong_address_family_is_an_empty_noerror() {
+async fn the_wrong_address_family_is_nodata_with_the_zone_soa() {
     let nomad = stub(nomad_api).await;
     let (server, _, _) = front(&nomad_block(&nomad.address, ""));
     for (name, qtype) in [
@@ -357,8 +357,13 @@ async fn the_wrong_address_family_is_an_empty_noerror() {
         let seen = ask(&server, name, qtype).await;
         assert_eq!(seen.rcode, Rcode::NOERROR, "{name}");
         assert!(seen.authoritative, "{name}");
-        assert!(
-            seen.answer.is_empty() && seen.authority.is_empty(),
+        assert!(seen.answer.is_empty(), "{name}");
+        // RFC 2308 §2.2 and §3: NODATA carries the SOA of the zone in Authority.
+        assert_eq!(
+            seen.authority,
+            strings(&[
+                "service.nomad. 30 SOA ns1.service.nomad. hostmaster.service.nomad. 0 3600 600 86400 30"
+            ]),
             "{name}"
         );
     }
@@ -478,7 +483,7 @@ async fn the_token_is_not_echoed_when_nomad_fails() {
         let (server, _, _) = front(&nomad_block(&nomad.address, " token tok-SECRET-123"));
         let wire = ask_type(&server, "example.default.service.nomad.", Type::A).await;
         assert!(!String::from_utf8_lossy(&wire).contains("SECRET"));
-        assert_eq!(render(&wire).rcode, Rcode::NOERROR);
+        assert_eq!(render(&wire).rcode, Rcode::SERVFAIL);
     }
 }
 
@@ -575,15 +580,14 @@ async fn ttl_applies_to_the_soa() {
     assert!(seen.answer[0].contains(" 0 SOA "), "{seen:?}");
 }
 
-// CoreDNS v1.15.0 plugin/nomad/nomad.go handleServiceLookupError: a lookup failure is an empty authoritative NOERROR.
+// RFC 1035 §4.1.1: a lookup that fails is a server failure, not an answer about the name.
 #[tokio::test]
-async fn nomad_down_is_a_fast_empty_noerror() {
+async fn nomad_down_is_a_fast_servfail() {
     let (server, registry, _) = front(&nomad_block(&dead().await, ""));
     let start = Instant::now();
     let seen = ask(&server, "example.default.service.nomad.", Type::A).await;
     assert!(start.elapsed() < Duration::from_secs(2));
-    assert_eq!(seen.rcode, Rcode::NOERROR);
-    assert!(seen.authoritative);
+    assert_eq!(seen.rcode, Rcode::SERVFAIL);
     assert!(seen.answer.is_empty() && seen.authority.is_empty() && seen.extra.is_empty());
     let mut text = String::new();
     registry.encode(&mut text);
@@ -600,12 +604,12 @@ async fn nomad_down_is_a_fast_empty_noerror() {
 }
 
 #[tokio::test]
-async fn a_nomad_error_status_is_an_empty_noerror() {
+async fn a_nomad_error_status_is_servfail() {
     for status in [403, 404, 429, 500, 503] {
         let nomad = stub(move |_| Reply::status(status, "[]")).await;
         let (server, _, _) = front(&nomad_block(&nomad.address, ""));
         let seen = ask(&server, "example.default.service.nomad.", Type::A).await;
-        assert_eq!(seen.rcode, Rcode::NOERROR, "{status}");
+        assert_eq!(seen.rcode, Rcode::SERVFAIL, "{status}");
         assert!(seen.answer.is_empty(), "{status}");
     }
 }
@@ -622,7 +626,7 @@ async fn a_slow_nomad_is_cut_off_by_the_timeout() {
         waited >= Duration::from_secs(5) && waited < Duration::from_secs(6),
         "{waited:?}"
     );
-    assert_eq!(seen.rcode, Rcode::NOERROR);
+    assert_eq!(seen.rcode, Rcode::SERVFAIL);
     assert!(seen.answer.is_empty());
     let mut text = String::new();
     registry.encode(&mut text);
@@ -655,7 +659,7 @@ async fn failover_moves_to_the_next_address_and_stays_there() {
 }
 
 #[tokio::test]
-async fn every_address_failing_is_an_empty_noerror() {
+async fn every_address_failing_is_servfail() {
     let broken = stub(|_| Reply::status(500, "")).await;
     let (server, _, _) = front(&format!(
         ".:0 {{\n nomad {{\n address {}\n address {}\n }}\n}}",
@@ -663,7 +667,7 @@ async fn every_address_failing_is_an_empty_noerror() {
         broken.address
     ));
     let seen = ask(&server, "example.default.service.nomad.", Type::A).await;
-    assert_eq!(seen.rcode, Rcode::NOERROR);
+    assert_eq!(seen.rcode, Rcode::SERVFAIL);
     assert!(seen.answer.is_empty());
 }
 

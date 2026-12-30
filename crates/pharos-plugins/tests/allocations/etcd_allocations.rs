@@ -207,6 +207,6 @@ pinned!(
     "cn.skydns.test.",
     Type::A,
     2,
-    15,
+    14,
     3
 );

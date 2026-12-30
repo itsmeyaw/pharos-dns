@@ -435,12 +435,77 @@ async fn srv_target_strip() {
     );
 }
 
+// RFC 1034 §4.3.2 and RFC 6604 §3: the CNAME stays, and the RCODE is that of its target.
 #[tokio::test]
-async fn a_of_an_unresolvable_cname_is_nodata() {
+async fn a_cname_to_a_missing_name_in_the_zone_is_nxdomain_with_the_cname() {
     let f = lookup().await;
     f.ask("cname.prod.region1.skydns.test.", Type::A)
         .await
-        .expect(Rcode::NOERROR, &[], &[SOA], &[]);
+        .expect(
+            Rcode::NXDOMAIN,
+            &["cname.prod.region1.skydns.test. 300 CNAME unresolvable.skydns.test."],
+            &[SOA],
+            &[],
+        );
+}
+
+// RFC 2308 §2.2: a chain that ends at a name without the type is NODATA.
+#[tokio::test]
+async fn a_cname_to_a_name_without_the_type_is_nodata_with_the_cname() {
+    let f = cnames().await;
+    f.ask("cname6.region2.skydns.test.", Type::AAAA)
+        .await
+        .expect(
+            Rcode::NOERROR,
+            &["cname6.region2.skydns.test. 300 CNAME endpoint.region2.skydns.test."],
+            &[SOA],
+            &[],
+        );
+}
+
+// RFC 1034 §3.6.2: a target below the owner is not a loop unless its data is already in the name's.
+#[tokio::test]
+async fn a_cname_to_a_name_below_its_owner_is_followed() {
+    let f = Fixture::new(
+        ZONES,
+        &[(
+            "a.below.skydns.test.",
+            json!({"host": "b.a.below.skydns.test"}),
+        )],
+    )
+    .await;
+    f.ask("a.below.skydns.test.", Type::A).await.expect(
+        Rcode::NXDOMAIN,
+        &["a.below.skydns.test. 300 CNAME b.a.below.skydns.test."],
+        &[SOA],
+        &[],
+    );
+    // CoreDNS v1.15.0 plugin/backend_lookup.go `A`: a name lists every key under it.
+    let f = Fixture::new(
+        ZONES,
+        &[
+            ("w.dir.skydns.test.", json!({"host": "v.dir.skydns.test"})),
+            ("v.dir.skydns.test.", json!({"host": "10.0.0.9"})),
+        ],
+    )
+    .await;
+    f.ask("dir.skydns.test.", Type::A).await.expect(
+        Rcode::NOERROR,
+        &["dir.skydns.test. 300 A 10.0.0.9"],
+        &[],
+        &[],
+    );
+}
+
+#[tokio::test]
+async fn a_cname_without_a_self_lookup_is_servfail_with_the_cname() {
+    let f = Fixture::new(ZONES, &[("a.skydns.test.", json!({"host": "b.other"}))]).await;
+    f.ask("a.skydns.test.", Type::A).await.expect(
+        Rcode::SERVFAIL,
+        &["a.skydns.test. 300 CNAME b.other."],
+        &[],
+        &[],
+    );
 }
 
 #[tokio::test]
@@ -507,19 +572,28 @@ async fn srv_with_a_wildcard_in_the_middle() {
     }
 }
 
+// RFC 9520 §2.5 and RFC 1034 §3.6.2: a CNAME loop is signalled as an error.
 #[tokio::test]
-async fn a_cname_loop_is_nodata() {
+async fn a_cname_loop_is_servfail() {
     let f = lookup().await;
     f.ask("a.cname.skydns.test.", Type::A)
         .await
-        .expect(Rcode::NOERROR, &[], &[SOA], &[]);
+        .expect(Rcode::SERVFAIL, &[], &[SOA], &[]);
+    let f = Fixture::new(
+        ZONES,
+        &[("self.skydns.test.", json!({"host": "self.skydns.test"}))],
+    )
+    .await;
+    f.ask("self.skydns.test.", Type::A)
+        .await
+        .expect(Rcode::SERVFAIL, &[], &[SOA], &[]);
 }
 
 #[tokio::test]
 async fn txt_and_other_types_of_a_service_without_them_are_nodata() {
     let f = lookup().await;
     for qtype in [Type::TXT, Type::HINFO] {
-        f.ask("a.server1.dev.region1.skydns.test.", qtype)
+        f.ask("a.server1.prod.region1.skydns.test.", qtype)
             .await
             .expect(Rcode::NOERROR, &[], &[SOA], &[]);
     }
@@ -831,8 +905,14 @@ async fn a_long_cname_chain_is_cut() {
         &[],
         &[],
     );
-    let reply = f.ask("c0.skydns.test.", Type::A).await;
-    reply.expect(Rcode::NOERROR, &[], &[SOA], &[]);
+    // RFC 1034 §4.3.2: the partial chain lets the resolver restart at its last target.
+    let chain: Vec<_> = (0..12)
+        .map(|n| format!("c{n}.skydns.test. 300 CNAME c{}.skydns.test.", n + 1))
+        .collect();
+    let chain: Vec<_> = chain.iter().map(String::as_str).collect();
+    f.ask_sized("c0.skydns.test.", Type::A, 1232)
+        .await
+        .expect(Rcode::NOERROR, &chain, &[], &[]);
 }
 
 fn group_services() -> Vec<(&'static str, Value)> {
@@ -1125,7 +1205,7 @@ async fn a_name_error_falls_through_where_configured() {
     f.ask("doesnotexist.skydns.test.", Type::A)
         .await
         .expect(Rcode::NXDOMAIN, &[], &[SOA], &[]);
-    f.ask("a.server1.dev.region1.skydns.test.", Type::TXT)
+    f.ask("a.server1.prod.region1.skydns.test.", Type::TXT)
         .await
         .expect(Rcode::NOERROR, &[], &[SOA], &[]);
 }
@@ -1340,6 +1420,26 @@ async fn a_name_host_beside_an_address_takes_the_chase_and_keeps_the_address() {
         Rcode::NOERROR,
         &["mixed.skydns.test. 300 A 10.0.0.1"],
         &[],
+        &[],
+    );
+    // RFC 2181 §10.1: a name with an address is no alias, whatever the type asked.
+    f.ask("mixed.skydns.test.", Type::AAAA)
+        .await
+        .expect(Rcode::NOERROR, &[], &[SOA], &[]);
+}
+
+// RFC 2181 §10.1: a name has at most one CNAME.
+#[tokio::test]
+async fn a_name_with_several_dead_cnames_answers_the_first() {
+    let services = [
+        ("a.dead.skydns.test.", json!({"host": "gone.skydns.test"})),
+        ("b.dead.skydns.test.", json!({"host": "lost.skydns.test"})),
+    ];
+    let f = Fixture::new(ZONES, &services).await;
+    f.ask("dead.skydns.test.", Type::A).await.expect(
+        Rcode::NXDOMAIN,
+        &["dead.skydns.test. 300 CNAME gone.skydns.test."],
+        &[SOA],
         &[],
     );
 }

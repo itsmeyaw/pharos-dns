@@ -173,12 +173,18 @@ async fn a_record() {
     assert!(got.authority.is_empty() && got.extra.is_empty());
 }
 
+// The SOA of the zone for a NODATA Response.
+const NODATA_SOA: &str =
+    "service.nomad. 30 SOA ns1.service.nomad. hostmaster.service.nomad. 0 3600 600 86400 30";
+
+// RFC 2308 §2.2 and §3: NODATA carries the SOA of the zone in Authority.
 #[tokio::test]
-async fn aaaa_for_an_ipv4_service_is_empty() {
+async fn aaaa_for_an_ipv4_service_is_nodata_with_the_zone_soa() {
     let (nomad, _) = plugin().await;
-    let got = ask(&nomad, "example.default.service.nomad.", Type::AAAA).await;
+    let got = ask(&nomad, "Example.Default.Service.Nomad.", Type::AAAA).await;
     assert_eq!((got.rcode, got.flags), (Rcode::NOERROR, FLAGS));
-    assert!(got.answer.is_empty());
+    assert!(got.answer.is_empty() && got.extra.is_empty());
+    assert_eq!(got.authority, strings(&[NODATA_SOA]));
 }
 
 #[tokio::test]
@@ -193,6 +199,30 @@ async fn aaaa_record_and_empty_a_for_ipv6() {
     let got = ask(&nomad, "fakeipv6.default.service.nomad.", Type::A).await;
     assert_eq!(got.rcode, Rcode::NOERROR);
     assert!(got.answer.is_empty());
+    assert_eq!(got.authority, strings(&[NODATA_SOA]));
+}
+
+// RFC 2308 §3: the SOA TTL of a negative answer is the lower of its TTL and MINIMUM.
+#[tokio::test]
+async fn the_nodata_soa_ttl_is_at_most_its_minimum() {
+    let stub = Stub::default();
+    let address = stub.tcp(nomad_api).await;
+    for (ttl, soa_ttl) in [(3600, 30), (5, 5)] {
+        let nomad = Nomad::new(
+            Settings {
+                ttl,
+                ..settings(vec![address.clone()])
+            },
+            &|_| None,
+        )
+        .unwrap();
+        let got = ask(&nomad, "example.default.service.nomad.", Type::AAAA).await;
+        assert!(
+            got.authority[0].starts_with(&format!("service.nomad. {soa_ttl} SOA ")),
+            "{:?}",
+            got.authority
+        );
+    }
 }
 
 #[tokio::test]
@@ -298,16 +328,16 @@ async fn an_unsupported_type_is_nxdomain_with_the_soa() {
     assert!(got.answer[0].contains("SOA"));
 }
 
-// CoreDNS nomad.go handleServiceLookupError: NOERROR, authoritative, nothing else.
+// RFC 1035 §4.1.1: a lookup that fails says nothing about the name, so it is a server failure.
 #[tokio::test]
-async fn a_failed_lookup_is_an_empty_noerror() {
+async fn a_failed_lookup_is_servfail() {
     let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", dead.local_addr().unwrap());
     drop(dead);
     let nomad = Nomad::new(settings(vec![address]), &|_| None).unwrap();
-    let got = ask(&nomad, "example.default.service.nomad.", Type::A).await;
-    assert_eq!((got.rcode, got.flags), (Rcode::NOERROR, FLAGS));
-    assert!(got.answer.is_empty() && got.authority.is_empty() && got.extra.is_empty());
+    let wire = query("example.default.service.nomad.", Type::A, Class::IN);
+    let outcome = serve(&nomad, &wire).await.unwrap_err();
+    assert_eq!(outcome, Outcome::Unanswered(Rcode::SERVFAIL));
 }
 
 #[tokio::test]
@@ -400,7 +430,9 @@ async fn the_filter_and_ttl_come_from_the_settings() {
 #[tokio::test]
 async fn query_labels_are_percent_encoded_in_the_request() {
     let (nomad, stub) = plugin().await;
-    ask(&nomad, "a\\.b\\032c.d\\047e.service.nomad.", Type::A).await;
+    // The stub knows no such service, so only the request line is of interest.
+    let wire = query("a\\.b\\032c.d\\047e.service.nomad.", Type::A, Class::IN);
+    assert!(serve(&nomad, &wire).await.is_err());
     let head = stub.heads.lock().unwrap()[0].clone();
     assert!(
         head.starts_with("GET /v1/service/a.b%20c?namespace=d%2Fe "),
@@ -542,8 +574,8 @@ async fn a_hung_nomad_does_not_hang_the_query() {
     let got = tokio::time::timeout(Duration::from_secs(30), serve(&nomad, &wire))
         .await
         .expect("bounded by the client timeout")
-        .unwrap();
-    assert_eq!(render(&got).rcode, Rcode::NOERROR);
+        .unwrap_err();
+    assert_eq!(got, Outcome::Unanswered(Rcode::SERVFAIL));
 }
 
 fn counted(registry: &pharos_server::metrics::Registry) -> Vec<String> {
@@ -606,7 +638,8 @@ async fn a_failed_lookup_counts_as_failed() {
             address: "127.0.0.1:53".parse().unwrap(),
         }],
     );
-    ask(&nomad, "example.default.service.nomad.", Type::A).await;
+    let wire = query("example.default.service.nomad.", Type::A, Class::IN);
+    assert!(serve(&nomad, &wire).await.is_err());
     assert_eq!(
         counted(&registry).last().unwrap(),
         "pharos_nomad_failed_requests_total{namespace=\"default\",server=\"dns://127.0.0.1:53\"} 1"

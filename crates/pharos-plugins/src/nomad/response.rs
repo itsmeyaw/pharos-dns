@@ -17,9 +17,14 @@ pub(super) struct Reply<'a> {
     /// The lower-cased wire name of the Query: the owner of Additional records, the SRV target and the SOA owner.
     pub(super) owner: &'a [u8],
     pub(super) ttl: u32,
+    /// The lower-cased wire name of the zone: the owner of the SOA of a NODATA Response.
+    pub(super) zone: &'a [u8],
     /// The wire name `hostmaster.<zone>`.
     pub(super) mailbox: &'a [u8],
 }
+
+/// The MINIMUM of the SOA.
+const MINIMUM: u32 = 30;
 
 // RFC 2782 §2: the SRV priority and weight CoreDNS v1.15.0 plugin/nomad/helpers.go addSRVRecord hard-codes.
 const PRIORITY: u16 = 10;
@@ -33,33 +38,25 @@ fn ipv4(address: IpAddr) -> Option<Ipv4Addr> {
     }
 }
 
-/// `registrations` is `None` when the lookup failed. Returns whether the Response is a success: a failed lookup and an NXDOMAIN answer are not.
+/// Returns whether the Response is a success: an NXDOMAIN answer is not.
 pub(super) fn build(
     out: &mut Vec<u8>,
     reply: &Reply<'_>,
-    registrations: Option<&[Registration]>,
+    registrations: &[Registration],
 ) -> Result<bool, Error> {
     let qtype = reply.question.qtype;
-    let (served, denied) = match registrations {
-        // CoreDNS nomad.go handleServiceLookupError: NOERROR, authoritative, no records.
-        None => (&[][..], false),
-        Some(registrations) => {
-            // CoreDNS nomad.go addServiceResponses: records are added until a registration fails, then the Response becomes NXDOMAIN; an unsupported QTYPE fails the first.
-            let usable = if qtype == Type::A || qtype == Type::AAAA || qtype == Type::SRV {
-                registrations
-                    .iter()
-                    .take_while(|registration| registration.address.is_some())
-                    .count()
-            } else {
-                0
-            };
-            // CoreDNS nomad.go ServeDNS: no registrations at all is NXDOMAIN too.
-            (
-                &registrations[..usable],
-                usable < registrations.len() || registrations.is_empty(),
-            )
-        }
+    // CoreDNS nomad.go addServiceResponses: records are added until a registration fails, then the Response becomes NXDOMAIN; an unsupported QTYPE fails the first.
+    let usable = if qtype == Type::A || qtype == Type::AAAA || qtype == Type::SRV {
+        registrations
+            .iter()
+            .take_while(|registration| registration.address.is_some())
+            .count()
+    } else {
+        0
     };
+    let served = &registrations[..usable];
+    // CoreDNS nomad.go ServeDNS: no registrations at all is NXDOMAIN too.
+    let denied = usable < registrations.len() || registrations.is_empty();
     let owner = NameRef::parse(reply.owner, 0).map_err(|_| Error::InvalidQuery)?;
     // RFC 1035 §4.1.1: RCODE 3 is a name error.
     let flags = reply.flags | if denied { 3 } else { 0 };
@@ -121,8 +118,17 @@ pub(super) fn build(
         }
         .map_err(Error::Build)?;
     }
+    let answered = served.iter().any(|registration| {
+        registration.address.is_some_and(|address| {
+            qtype == Type::SRV || ipv4(address).is_some() == (qtype == Type::A)
+        })
+    });
     if denied {
-        soa(&mut builder, reply, owner)?;
+        soa(&mut builder, reply, Section::Answer, reply.owner, reply.ttl)?;
+    } else if !answered {
+        // RFC 2308 §2.2 and §3: NODATA carries the SOA of the zone in Authority, with the lower of its TTL and MINIMUM.
+        let ttl = reply.ttl.min(MINIMUM);
+        soa(&mut builder, reply, Section::Authority, reply.zone, ttl)?;
     }
     if qtype == Type::SRV {
         // RFC 2782 §The format of the SRV RR: Add available target address records to Additional.
@@ -155,42 +161,38 @@ pub(super) fn build(
         }
     }
     let _ = builder.finish();
-    Ok(registrations.is_some() && !denied)
+    Ok(!denied)
 }
 
-// CoreDNS v1.15.0 plugin/nomad/helpers.go createSOARecord, placed in the Answer section as CoreDNS does.
+// CoreDNS v1.15.0 plugin/nomad/helpers.go createSOARecord; CoreDNS places the NXDOMAIN one, owned by the Query name, in the Answer section.
 fn soa(
     builder: &mut MessageBuilder<'_>,
     reply: &Reply<'_>,
-    owner: NameRef<'_>,
+    section: Section,
+    apex: &[u8],
+    ttl: u32,
 ) -> Result<(), Error> {
     // RFC 1035 §2.3.4: a name is at most 255 octets; `ns1.` makes the owner four longer.
     let mut server = [0_u8; 260];
-    let length = 4 + reply.owner.len();
+    let length = 4 + apex.len();
     if length > 255 {
         return Err(Error::Internal);
     }
     server[..4].copy_from_slice(b"\x03ns1");
-    server[4..length].copy_from_slice(reply.owner);
+    server[4..length].copy_from_slice(apex);
     let server = NameRef::parse(&server[..length], 0).map_err(|_| Error::Internal)?;
     let mailbox = NameRef::parse(reply.mailbox, 0).map_err(|_| Error::Internal)?;
+    let apex = NameRef::parse(apex, 0).map_err(|_| Error::Internal)?;
     builder
-        .record_with(
-            Section::Answer,
-            owner,
-            Type::SOA,
-            Class::IN,
-            reply.ttl,
-            |writer| {
-                // RFC 1035 §3.3.13: MNAME, RNAME, SERIAL, REFRESH, RETRY, EXPIRE, MINIMUM.
-                writer.write_name(server)?;
-                writer.write_name(mailbox)?;
-                for value in [0_u32, 3600, 600, 86400, 30] {
-                    writer.write_bytes(&value.to_be_bytes())?;
-                }
-                Ok(())
-            },
-        )
+        .record_with(section, apex, Type::SOA, Class::IN, ttl, |writer| {
+            // RFC 1035 §3.3.13: MNAME, RNAME, SERIAL, REFRESH, RETRY, EXPIRE, MINIMUM.
+            writer.write_name(server)?;
+            writer.write_name(mailbox)?;
+            for value in [0_u32, 3600, 600, 86400, MINIMUM] {
+                writer.write_bytes(&value.to_be_bytes())?;
+            }
+            Ok(())
+        })
         .map_err(Error::Build)?;
     Ok(())
 }
