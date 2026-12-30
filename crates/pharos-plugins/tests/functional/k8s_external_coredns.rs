@@ -572,6 +572,71 @@ async fn mixed_order_scenario() {
     task.abort();
 }
 
+// RFC 1034 §4.3.2: a known owner without the queried type gets NODATA, not NXDOMAIN.
+// ADR 0003: with `fallthrough` the next Plugin still serves its records at that name.
+#[tokio::test]
+async fn known_reverse_owner_is_nodata_or_falls_through() {
+    const REVERSE_SOA: &str =
+        "in-addr.arpa. SOA ns1.dns.in-addr.arpa. hostmaster.dns.in-addr.arpa. 7200 1800 86400 5";
+    const FILE_SOA: &str = "1.in-addr.arpa. SOA ns.example. host.example. 7200 1800 86400 5";
+    let zone = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        zone.path(),
+        "@ 5 IN SOA ns.example. host.example. 0 7200 1800 86400 5\n@ 5 IN NS ns.example.\n4.3.2 5 IN A 192.0.2.250\n",
+    )
+    .unwrap();
+    for fallthrough in ["", "fallthrough"] {
+        let (endpoint, task) = api(local_ip()).await;
+        let text = format!(
+            ".:0 {{\n k8s_external example.com in-addr.arpa {{\n  {fallthrough}\n }}\n kubernetes cluster.local {{\n  endpoint {endpoint}\n  startup_timeout 3s\n }}\n file {} 1.in-addr.arpa\n}}",
+            zone.path().display()
+        );
+        let (mut configured, lifecycle) =
+            servers(configure::<Chain>(&parse("Corefile", &text).unwrap(), directives()).unwrap())
+                .unwrap();
+        lifecycle.run(Phase::Startup).await.unwrap();
+        let (_, server) = configured.drain().next().unwrap();
+        let passed_on = !fallthrough.is_empty();
+        for kind in [Type::A, Type::AAAA, Type::TXT, Type::SOA] {
+            let mut case = Case {
+                name: "4.3.2.1.in-addr.arpa.",
+                kind,
+                code: Rcode::NOERROR,
+                answer: &[],
+                authority: &[REVERSE_SOA],
+                additional: &[],
+            };
+            if passed_on && kind == Type::A {
+                case.answer = &["4.3.2.1.in-addr.arpa. A 192.0.2.250"];
+                case.authority = &["1.in-addr.arpa. NS ns.example."];
+            } else if passed_on {
+                case.authority = &[FILE_SOA];
+            }
+            check(&server, &case).await;
+        }
+        for kind in [Type::PTR, Type::ANY] {
+            let case = Case {
+                name: "4.3.2.1.in-addr.arpa.",
+                kind,
+                code: Rcode::NOERROR,
+                answer: &["4.3.2.1.in-addr.arpa. PTR svc1.testns.example.com."],
+                authority: &[],
+                additional: &[],
+            };
+            check(&server, &case).await;
+        }
+        if !passed_on {
+            check(
+                &server,
+                &case!("9.9.9.9.in-addr.arpa.", A, NXDOMAIN, [], [REVERSE_SOA], []),
+            )
+            .await;
+        }
+        lifecycle.run(Phase::Shutdown).await.unwrap();
+        task.abort();
+    }
+}
+
 // RFC 1035 §3.2.5: QCLASS ANY is a wildcard; this data is IN, so CH and HS do not match it.
 #[tokio::test]
 #[cfg(feature = "plugin-chaos")]

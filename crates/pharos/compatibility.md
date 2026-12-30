@@ -593,6 +593,7 @@
 - Kubernetes SOA serials are kept per process: transfer from one fixed replica. Another replica, or a restart on a slower clock or after the serial ran ahead of the clock under frequent transfers, can repeat or lower a serial, and the Secondary Server keeps its old copy until the serial passes the one it holds.
 - k8s_external suppresses SRV when a hostname target lacks a non-CNAME A/AAAA RRset (RFC 2782); AXFR still cannot resolve hostname targets synchronously.
 - k8s_external passes QCLASS other than IN and ANY to the next Plugin, and clears AA for QCLASS ANY; CoreDNS v1.15.0 answers any class with IN records (RFC 1035 §§3.2.5, 6.2).
+- Without `fallthrough`, k8s_external answers NODATA for other QTYPEs at the reverse name of a published address; CoreDNS v1.15.0 answers NXDOMAIN (RFC 1034 §4.3.2). With `fallthrough` both pass them to the next Plugin, except ANY, which Pharos answers with the PTR (RFC 1035 §3.2.3).
 - Multicluster accepts only `clusterset.local`; two-label source-cluster IDs are encoded as separate DNS labels, while CoreDNS v1.15.0 parses one cluster label (`plugin/kubernetes/parse.go`; KEP-1645 §§2.1,2.4.1–2.4.2).
 - `ignore empty_service` is accepted but does not suppress ClusterIP/ClusterSetIP records. `key!=value` selectors and repeated-key conjunctions are supported (conf/k8s #103).
 - Chased A/AAAA RCODE is NOERROR if any target answers; otherwise the final failed cycle determines RCODE (RFC 6604 §3; conf/k8s #103).

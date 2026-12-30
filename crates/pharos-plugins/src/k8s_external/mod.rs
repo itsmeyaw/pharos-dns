@@ -81,18 +81,15 @@ impl External {
         ip: &str,
     ) -> Option<Outcome> {
         let q = cx.query.questions().next()?;
-        let services = || {
-            index
-                .services_by_external_ip_unfiltered(ip)
-                // Pharos divergence from CoreDNS: PTR follows the forward namespace filter, including `namespace_labels`.
-                .filter(|service| index.namespace_exposed(&service.namespace))
-        };
+        let services = || reverse_services(index, ip);
         let code = if services().next().is_some() {
             pharos_proto::Rcode::NOERROR
         } else {
             pharos_proto::Rcode::NXDOMAIN
         };
-        if code == pharos_proto::Rcode::NXDOMAIN
+        // ADR 0003: `fallthrough` also passes on a QTYPE that the PTR records do not answer,
+        // so the next Plugin keeps serving its records there.
+        if (code == pharos_proto::Rcode::NXDOMAIN || !matches!(q.qtype, Type::PTR | Type::ANY))
             && self.fallthrough.iter().any(|zone| contains(q.name, zone))
         {
             return None;
@@ -119,7 +116,8 @@ impl External {
             b.question(q.name, q.qtype, q.qclass)?;
             let mut answers = 0usize;
             let first_zone = NameRef::parse(self.zones[0].name.as_wire(), 0).unwrap();
-            for service in services() {
+            // RFC 1035 §3.2.3: only PTR and ANY match the PTR records.
+            for service in services().filter(|_| matches!(q.qtype, Type::PTR | Type::ANY)) {
                 let mut wire = [0; 255];
                 let Some(target) = child_name(
                     &[service.name.as_bytes(), service.namespace.as_bytes()],
@@ -862,13 +860,15 @@ impl External {
                 *slot = label;
             }
             // RFC 1035 §3.5 and RFC 3596 §2.5: Reverse names encode octets or nibbles in reverse.
-            let reverse_ip = if q.qtype == Type::PTR {
+            let reverse_ip =
                 crate::kubernetes::reverse::address(&labels[..normalized.labels().count()])
-                    .map(crate::kubernetes::scratch::IpText::new)
-            } else {
-                None
-            };
-            if let Some(ip) = &reverse_ip {
+                    .map(crate::kubernetes::scratch::IpText::new);
+            // RFC 1034 §4.3.2: a known reverse owner exists for every QTYPE: NODATA, not NXDOMAIN.
+            if let Some(ip) = &reverse_ip
+                && (q.qtype == Type::PTR
+                    || store
+                        .with_read(|index| reverse_services(index, ip.as_str()).next().is_some()))
+            {
                 return store
                     .with_read(|index| self.reverse_response(index, cx, zone, ip.as_str()));
             }
@@ -1125,6 +1125,16 @@ fn response_flags(query: u16, qclass: Class, code: Rcode) -> u16 {
     // RFC 1035 §6.2: a QCLASS ANY Response is never authoritative.
     let aa = if qclass == Class::ANY { 0 } else { 0x0400 };
     0x8000 | aa | (query & 0x7910) | code.0
+}
+
+fn reverse_services<'a>(
+    index: &'a pharos_kubernetes::store::Index,
+    ip: &'a str,
+) -> impl Iterator<Item = &'a pharos_kubernetes::object::Service> {
+    index
+        .services_by_external_ip_unfiltered(ip)
+        // Pharos divergence from CoreDNS: PTR follows the forward namespace filter, including `namespace_labels`.
+        .filter(|service| index.namespace_exposed(&service.namespace))
 }
 
 fn write_soa(
