@@ -75,7 +75,8 @@ async fn send_once(socket: &UdpSocket, response: &[u8], reply: Reply) -> io::Res
     };
     // cmsg(3), Darwin: a 12-octet header (length, level, type), then data aligned to 4 octets.
     // Written by hand because nix's `sendmsg` allocates a control buffer per datagram.
-    let mut control = [0; 32];
+    let mut buffer = pktinfo::Control([0; 64]);
+    let control = &mut buffer.0;
     // Darwin ignores a v4-mapped IPV6_PKTINFO source: a dual-stack socket needs IP_PKTINFO for IPv4.
     let (length, level, kind) = match source.to_canonical() {
         IpAddr::V4(ip) => {
@@ -94,12 +95,13 @@ async fn send_once(socket: &UdpSocket, response: &[u8], reply: Reply) -> io::Res
     control[8..12].copy_from_slice(&kind.to_ne_bytes());
     let peer = socket2::SockAddr::from(reply.peer);
     let buffers = [io::IoSlice::new(response)];
-    let message = socket2::MsgHdr::new()
-        .with_addr(&peer)
-        .with_buffers(&buffers)
-        .with_control(&control[..length]);
     socket
         .async_io(tokio::io::Interest::WRITABLE, || {
+            // `MsgHdr` holds raw pointers; built here, it does not make this future `!Send`.
+            let message = socket2::MsgHdr::new()
+                .with_addr(&peer)
+                .with_buffers(&buffers)
+                .with_control(&control[..length]);
             socket2::SockRef::from(socket).sendmsg(&message, 0)
         })
         .await
@@ -131,7 +133,7 @@ mod pktinfo {
 
     // cmsg(3): control headers need the alignment of `cmsghdr`; 64 octets hold either pktinfo.
     #[repr(align(8))]
-    struct Control([u8; 64]);
+    pub(super) struct Control(pub(super) [u8; 64]);
 
     /// Ask for each datagram's destination address. A dual-stack socket reports IPv4 ones as mapped.
     pub(crate) fn enable(socket: &socket2::Socket, ipv6: bool) -> io::Result<()> {
