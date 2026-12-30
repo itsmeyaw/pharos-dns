@@ -360,7 +360,8 @@ async fn secondary_serializes_transfers_and_never_publishes_an_older_serial() {
         update::transfer(&shared, &zone)
     );
     first.unwrap();
-    second.unwrap();
+    // RFC 1982 §3.2: the older serial is a failed refresh, not a confirmation.
+    assert!(second.is_err());
     primary.await.unwrap();
     assert_eq!(peak.load(Ordering::SeqCst), 1);
     assert_eq!(zone.current.load_full().unwrap().serial(), Some(5));
@@ -1915,6 +1916,7 @@ async fn kept_copy_expires_while_the_first_transfer_after_restart_fails() {
     let _ = task.await;
     let started = tokio::time::Instant::now();
     let task = tokio::spawn(update::run(shared, Arc::clone(&zone)));
+    // One refused transfer, then SOA checks every RETRY.
     while started.elapsed() < std::time::Duration::from_secs(220) {
         refuse(&listener, soa).await;
         assert_eq!(
@@ -1923,7 +1925,7 @@ async fn kept_copy_expires_while_the_first_transfer_after_restart_fails() {
             "{:?}",
             started.elapsed()
         );
-        advance(10).await;
+        advance(40).await;
     }
     task.abort();
 }
@@ -2075,4 +2077,68 @@ fn preserved_copy_is_consistent_while_the_source_is_refreshed() {
         done.store(true, Ordering::Relaxed);
         assert_eq!(torn, 0);
     });
+}
+
+async fn answer_soa(listener: &tokio::net::TcpListener, soa: [u32; 5]) {
+    let mut socket = connection(listener).await;
+    respond(&mut socket, NOERROR, &[Type::SOA], soa).await;
+    closed(socket).await;
+}
+
+// RFC 1982 §3.2: an older serial confirms nothing, so it does not renew EXPIRE.
+#[tokio::test(start_paused = true)]
+async fn older_serial_does_not_renew_expire() {
+    let _clock = hold_clock();
+    let [older, equal, newer] = [4, 5, 6].map(|serial| [serial, 100, 40, 200, 60]);
+    let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut zone = plain_zone(first.local_addr().unwrap());
+    zone.config
+        .from
+        .push(second.local_addr().unwrap().to_string());
+    let zone = Arc::new(zone);
+    let (shared, _, _) = catalog_shared();
+    let task = tokio::spawn(update::run(shared, Arc::clone(&zone)));
+    respond(&mut connection(&first).await, NOERROR, ZONE, equal).await;
+    while zone.current.load().is_none() {
+        tokio::task::yield_now().await;
+    }
+    let serial = || zone.current.load().as_ref().unwrap().serial();
+    // t = 100: the second primary is asked, and renews the deadline to 300.
+    advance(100).await;
+    answer_soa(&first, older).await;
+    answer_soa(&second, equal).await;
+    assert_no_connection(&first).await;
+    // t = 200.
+    advance(100).await;
+    answer_soa(&first, older).await;
+    answer_soa(&second, older).await;
+    assert_no_connection(&first).await;
+    // t = 240: a newer SOA followed by an older AXFR confirms nothing either.
+    advance(40).await;
+    let mut socket = connection(&first).await;
+    respond(&mut socket, NOERROR, &[Type::SOA], newer).await;
+    respond(&mut socket, NOERROR, ZONE, older).await;
+    closed(socket).await;
+    assert_no_connection(&first).await;
+    // t = 280.
+    advance(40).await;
+    answer_soa(&first, older).await;
+    answer_soa(&second, older).await;
+    assert_no_connection(&first).await;
+    assert!(!zone.expired.load(Ordering::Relaxed));
+    advance(20).await;
+    assert_no_connection(&first).await;
+    assert!(zone.expired.load(Ordering::Relaxed));
+    assert_eq!(serial(), Some(5));
+    // t = 320: the expired copy is obsolete, so the primary's copy replaces it.
+    advance(20).await;
+    let mut socket = connection(&first).await;
+    respond(&mut socket, NOERROR, &[Type::SOA], older).await;
+    respond(&mut socket, NOERROR, ZONE, older).await;
+    while serial() != Some(4) {
+        tokio::task::yield_now().await;
+    }
+    assert!(!zone.expired.load(Ordering::Relaxed));
+    task.abort();
 }

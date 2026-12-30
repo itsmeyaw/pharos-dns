@@ -186,6 +186,10 @@ fn over_limit(name: &str, limit: usize) -> io::Error {
     )
 }
 
+fn older_serial() -> io::Error {
+    io::Error::other("Primary Server serial is older than the local copy")
+}
+
 type Built = (crate::zone::Zone, Option<super::catalog::Catalog>);
 
 fn build(apex: Name, mut records: Vec<ZoneRecord>, want_catalog: bool) -> Result<Built, String> {
@@ -297,8 +301,13 @@ async fn transfer_inner(
                     && serial_at_least(local, fetched)
                     && !zone.expired.load(Ordering::Relaxed)
                 {
-                    confirm(zone, None);
-                    return Ok(());
+                    // RFC 1982 §3.2: only an equal serial confirms the copy.
+                    if local == fetched {
+                        confirm(zone, None);
+                        return Ok(());
+                    }
+                    error = older_serial();
+                    continue;
                 }
                 let apex = zone.config.apex.clone();
                 let want_catalog = zone.config.catalog.is_some();
@@ -427,18 +436,25 @@ async fn should_transfer_at(
                 && answer.class == Class::IN
                 && let Ok(pharos_proto::Rdata::Soa { serial, .. }) = answer.data()
             {
-                let current = zone.current.load();
-                let changed = current
-                    .as_ref()
-                    .and_then(|zone| zone.serial())
-                    // RFC 1982 §3.2: transfer only when the Primary's serial is newer.
+                let local = zone.current.load().as_ref().and_then(|zone| zone.serial());
+                let changed = match local {
+                    // RFC 1034 §4.3.5: A successful unchanged SOA check renews this secondary copy.
+                    // A newer serial does not: RFC 1035 §3.3.13 makes EXPIRE an upper limit until the transfer completes.
+                    Some(local) if local == serial => {
+                        confirm(zone, None);
+                        false
+                    }
+                    // RFC 1982 §3.2: an older serial confirms nothing, so the check failed.
+                    // RFC 1034 §4.3.5: an expired copy is obsolete; take whatever the Primary holds.
+                    Some(local)
+                        if serial_at_least(local, serial)
+                            && !zone.expired.load(Ordering::Relaxed) =>
+                    {
+                        return Err(older_serial());
+                    }
                     // RFC 1996 §3.11: Compare the master SOA serial after NOTIFY.
-                    .is_none_or(|local| !serial_at_least(local, serial));
-                // RFC 1034 §4.3.5: A successful unchanged SOA check renews this secondary copy.
-                // A newer serial does not: RFC 1035 §3.3.13 makes EXPIRE an upper limit until the transfer completes.
-                if !changed {
-                    confirm(zone, None);
-                }
+                    _ => true,
+                };
                 return Ok((changed, socket));
             }
         }
@@ -568,15 +584,22 @@ pub(super) async fn run(shared: Arc<Shared>, zone: Arc<SecondaryZone>) {
     while let Err(error) = transfer(&shared, &zone).await {
         // RFC 1034 §4.3.5: a copy kept over a Restart or a catalog migration still expires.
         expire_if_due(&zone);
+        let kept = zone.current.load().is_some();
+        let wait = if kept { timers(&zone).1 } else { delay };
         // RFC 9432 §5.1: Log transfer failures with errors to identify broken catalogs.
         pharos_server::logging::log(
             "WARN",
             "secondary",
             &format!(
-                "Transfer {} failed; retrying in {delay:?}: {error}",
+                "Transfer {} failed; retrying in {wait:?}: {error}",
                 zone.config.apex
             ),
         );
+        // RFC 1035 §3.3.13: a kept copy has SOA timers, so RETRY paces the next check.
+        if kept {
+            zone.retry.notify_one();
+            break;
+        }
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(Duration::from_secs(10));
     }
