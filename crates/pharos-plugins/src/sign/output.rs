@@ -5,6 +5,7 @@ use std::{
     path::Path,
 };
 
+use pharos_dnssec::digest::signature_valid_at;
 use pharos_proto::{
     Name, Rdata, Type,
     zone::{ZoneParser, ZoneRecord},
@@ -32,9 +33,10 @@ pub(super) fn needs_resign(path: &Path, now: u32) -> bool {
             let expiration = u32::from_be_bytes(data[8..12].try_into().unwrap());
             let inception = u32::from_be_bytes(data[12..16].try_into().unwrap());
             // RFC 6781 §4.4.2.2: Re-sign when under seven days of validity remain.
-            if inception > now
-                || now - inception > 6 * 86400
-                || expiration.saturating_sub(now) < 7 * 86400
+            // RFC 4034 §3.1.5; RFC 1982 §3: signature times compare and subtract modulo 2^32.
+            if !signature_valid_at(inception, expiration, now)
+                || now.wrapping_sub(inception) > 6 * 86400
+                || expiration.wrapping_sub(now) < 7 * 86400
             {
                 return true;
             }
@@ -142,29 +144,38 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pharos-sign-resign-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("zone");
-        let now = 1_600_000_000_u32;
-        for (inception, expiration, expected) in [
-            (now - 86400, now + 8 * 86400, false),
-            (now - 6 * 86400, now + 7 * 86400, false),
-            (now - 6 * 86400 - 1, now + 7 * 86400, true),
-            (now - 86400, now + 7 * 86400 - 1, true),
-            (now + 1, now + 8 * 86400, true),
-            (now - 7 * 86400, now + 8 * 86400, true),
-            (now - 86400, now + 6 * 86400, true),
-        ] {
-            let mut data = vec![0, 6, 13, 2, 0, 0, 0, 60];
-            data.extend_from_slice(&expiration.to_be_bytes());
-            data.extend_from_slice(&inception.to_be_bytes());
-            data.extend_from_slice(&[0, 1, 0, 1]);
-            let record = ZoneRecord {
-                owner: "example.org.".parse().unwrap(),
-                ttl: 60,
-                class: pharos_proto::Class::IN,
-                rtype: Type::RRSIG,
-                rdata: data,
-            };
-            write(&dir, &path, &[record]).unwrap();
-            assert_eq!(needs_resign(&path, now), expected);
+        // RFC 4034 §3.1.5: the same ages hold when either time is across the 2^32 wrap from `now`.
+        for now in [1_600_000_000_u32, u32::MAX - 3600, 3600] {
+            let before = |seconds: u32| now.wrapping_sub(seconds);
+            let after = |seconds: u32| now.wrapping_add(seconds);
+            for (inception, expiration, expected) in [
+                (before(86400), after(8 * 86400), false),
+                (before(6 * 86400), after(7 * 86400), false),
+                (before(6 * 86400 + 1), after(7 * 86400), true),
+                (before(86400), after(7 * 86400 - 1), true),
+                (after(1), after(8 * 86400), true),
+                (before(7 * 86400), after(8 * 86400), true),
+                (before(86400), after(6 * 86400), true),
+                (before(2 * 86400), before(86400), true),
+            ] {
+                let mut data = vec![0, 6, 13, 2, 0, 0, 0, 60];
+                data.extend_from_slice(&expiration.to_be_bytes());
+                data.extend_from_slice(&inception.to_be_bytes());
+                data.extend_from_slice(&[0, 1, 0, 1]);
+                let record = ZoneRecord {
+                    owner: "example.org.".parse().unwrap(),
+                    ttl: 60,
+                    class: pharos_proto::Class::IN,
+                    rtype: Type::RRSIG,
+                    rdata: data,
+                };
+                write(&dir, &path, &[record]).unwrap();
+                assert_eq!(
+                    needs_resign(&path, now),
+                    expected,
+                    "now {now} inception {inception} expiration {expiration}"
+                );
+            }
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
