@@ -556,6 +556,8 @@ pub(super) async fn run(shared: Arc<Shared>, zone: Arc<SecondaryZone>) {
     let mut delay = Duration::from_millis(250);
     // RFC 9432 §5.1: Retry transfers so catalog processing resumes after success.
     while let Err(error) = transfer(&shared, &zone).await {
+        // RFC 1034 §4.3.5: a copy kept over a Restart or a catalog migration still expires.
+        expire_if_due(&shared, &zone);
         // RFC 9432 §5.1: Log transfer failures with errors to identify broken catalogs.
         pharos_server::logging::log(
             "WARN",

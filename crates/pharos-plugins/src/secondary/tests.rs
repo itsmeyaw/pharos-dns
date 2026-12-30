@@ -1410,6 +1410,11 @@ async fn coredns_catalog_ownership_requires_coo_and_preserves_same_id() {
         .clone();
     assert!(!Arc::ptr_eq(&member, &migrated));
     assert_eq!(migrated.current.load().as_ref().unwrap().serial(), Some(7));
+    // RFC 1034 §4.3.5: preserving the copy does not renew it.
+    assert_eq!(
+        *migrated.expire_at.lock().unwrap(),
+        *member.expire_at.lock().unwrap()
+    );
     for task in shared.tasks.lock().unwrap().drain(..) {
         task.abort();
     }
@@ -1897,5 +1902,28 @@ async fn successful_notify_check_renews_expire() {
         refuse(&listener, soa).await;
     }
     assert!(zone.expired.load(Ordering::Relaxed));
+    task.abort();
+}
+
+// RFC 1034 §4.3.5: a copy kept over a restart of the refresh loop still expires.
+#[tokio::test(start_paused = true)]
+async fn kept_copy_expires_while_the_first_transfer_after_restart_fails() {
+    let _clock = hold_clock();
+    let soa = [1, 100, 40, 200, 60];
+    let (listener, shared, zone, task) = running_secondary(soa).await;
+    task.abort();
+    let _ = task.await;
+    let started = tokio::time::Instant::now();
+    let task = tokio::spawn(update::run(shared, Arc::clone(&zone)));
+    while started.elapsed() < std::time::Duration::from_secs(220) {
+        refuse(&listener, soa).await;
+        assert_eq!(
+            zone.expired.load(Ordering::Relaxed),
+            started.elapsed() > std::time::Duration::from_secs(200),
+            "{:?}",
+            started.elapsed()
+        );
+        advance(10).await;
+    }
     task.abort();
 }
