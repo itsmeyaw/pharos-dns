@@ -1553,3 +1553,27 @@ async fn alias_into_an_overflowing_dname_is_yxdomain() {
         [Type::CNAME, Type::DNAME]
     );
 }
+
+// RFC 4035 §3.1.3.3: a wildcard answer reached through a CNAME keeps its closer-name proof.
+#[tokio::test]
+async fn alias_to_a_wildcard_name_keeps_the_proof_of_the_expansion() {
+    let zone = "$TTL 60
+@ IN SOA ns.example.org. hostmaster.example.org. 1 2 3 4 5
+@ IN NS ns.example.org.
+@ IN NSEC a.example.org. NS SOA NSEC
+a IN CNAME x.wild.example.org.
+a IN NSEC *.wild.example.org. CNAME NSEC
+*.wild IN A 192.0.2.4
+*.wild IN NSEC example.org. A NSEC
+";
+    let wire = ask_zones(&[("example.org", zone)], "a.example.org.", Type::A).await;
+    let response = Message::parse(&wire).unwrap();
+    assert_eq!(response.answer_count(), 2);
+    assert_eq!(
+        authority(&response),
+        expected(&[
+            ("example.org.", Type::NS),
+            ("*.wild.example.org.", Type::NSEC),
+        ])
+    );
+}

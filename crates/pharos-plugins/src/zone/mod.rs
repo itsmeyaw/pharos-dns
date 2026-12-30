@@ -1433,36 +1433,41 @@ impl Zone {
                 for rr in response.authorities() {
                     copy_record(&mut builder, Section::Authority, rr)?;
                 }
-            } else if let Some(response) = denial {
-                // RFC 2308 §2.1.1: a denial carries its SOA and DNSSEC proof, without NS records.
-                for rr in response.authorities() {
+            } else {
+                if denial.is_none()
+                    && !(cut.is_none()
+                        && name.eq_ignore_ascii_case(zone.apex.as_wire())
+                        && question.qtype == Type::NS)
+                {
+                    let owner = NameRef::parse(authority_owner, 0)
+                        .map_err(|_| pharos_server::Error::InvalidQuery)?;
+                    // RFC 9471 §3.3: Referral responses copy delegated NS records to Authority.
+                    // RFC 1034 §2.3: Return delegation referrals so clients continue resolving.
+                    write_set(
+                        &mut builder,
+                        zone,
+                        authority_owner,
+                        owner,
+                        authority_type,
+                        Section::Authority,
+                        dnssec && cut.is_none(),
+                    )?;
+                }
+                // RFC 2308 §2.1.1: a looked-up denial brings its SOA and proof, without NS records.
+                // RFC 4035 §3.1.3.3: a looked-up wildcard answer brings its NSEC too.
+                for rr in external.iter().flat_map(|response| response.authorities()) {
                     let kind = match rr.rdata.get(..2) {
                         Some(&[high, low]) if rr.rtype == Type::RRSIG => {
                             Type(u16::from_be_bytes([high, low]))
                         }
                         _ => rr.rtype,
                     };
-                    if matches!(kind, Type::SOA | Type::NSEC | Type::NSEC3) {
+                    if matches!(kind, Type::NSEC | Type::NSEC3)
+                        || kind == Type::SOA && denial.is_some()
+                    {
                         copy_record(&mut builder, Section::Authority, rr)?;
                     }
                 }
-            } else if !(cut.is_none()
-                && name.eq_ignore_ascii_case(zone.apex.as_wire())
-                && question.qtype == Type::NS)
-            {
-                let owner = NameRef::parse(authority_owner, 0)
-                    .map_err(|_| pharos_server::Error::InvalidQuery)?;
-                // RFC 9471 §3.3: Referral responses copy delegated NS records to Authority.
-                // RFC 1034 §2.3: Return delegation referrals so clients continue resolving.
-                write_set(
-                    &mut builder,
-                    zone,
-                    authority_owner,
-                    owner,
-                    authority_type,
-                    Section::Authority,
-                    dnssec && cut.is_none(),
-                )?;
             }
             // RFC 4035 §3.1.3.1: authenticated NODATA includes the owner's NSEC proof.
             let nodata_at = if chain_nodata {
@@ -1558,7 +1563,7 @@ impl Zone {
                 && (found || !source.eq_ignore_ascii_case(rr.owner.as_wire()))
                 // RFC 4035 §3.1.3.4: nor when the end of the chain has sent the same NSEC.
                 && !(chain_nodata && target.eq_ignore_ascii_case(rr.owner.as_wire()))
-                && !denial.is_some_and(|response| {
+                && !external.is_some_and(|response| {
                     response.authorities().any(|sent| {
                         sent.rtype == Type::NSEC
                             && NameRef::parse(rr.owner.as_wire(), 0)
