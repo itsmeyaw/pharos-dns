@@ -10,8 +10,8 @@ pub use crate::zone::Zone;
 use crate::zone::{ZoneHolder, contains};
 use pharos_corefile::{Cursor, Error, origins_from_args_or_server_block};
 #[cfg(test)]
-use pharos_proto::{Class, Message, MessageBuilder, NameRef, Section, Type, zone::ZoneParser};
-use pharos_proto::{Name, Rcode};
+use pharos_proto::{Class, Message, MessageBuilder, NameRef, Section, zone::ZoneParser};
+use pharos_proto::{Name, Opcode, Rcode, Type};
 #[cfg(test)]
 use pharos_server::Protocol;
 use pharos_server::{Context, Next, Outcome, Plugin};
@@ -351,6 +351,25 @@ impl File {
 }
 
 impl File {
+    // RFC 4035 §3.1.4.1, Erratum 5226: the nearest ancestor Zone with a cut at or above `apex`.
+    fn delegating_zone(&self, apex: &[u8]) -> Option<&Arc<Loaded>> {
+        let ancestors = || {
+            self.zones.iter().filter(|zone| {
+                contains(apex, &zone.apex) && !apex.eq_ignore_ascii_case(zone.apex.as_wire())
+            })
+        };
+        // RFC 1034 §4.3.2: a cut at or above a nearer configured Zone, loaded or not, refers back here.
+        let floor = ancestors().map(|zone| zone.apex.label_count()).max()?;
+        ancestors()
+            .filter(|zone| {
+                zone.current.load().as_ref().is_some_and(|data| {
+                    data.cut(apex, Type::NS)
+                        .is_some_and(|cut| cut.owner.label_count() > floor)
+                })
+            })
+            .max_by_key(|zone| zone.apex.label_count())
+    }
+
     pub(crate) async fn serve_with<N: Next + Send>(
         &self,
         cx: &mut Context<'_, '_>,
@@ -371,7 +390,7 @@ impl File {
         len += 1;
         let name = &wire[..len];
         // RFC 1034 §4.3.2: Select the nearest ancestor Zone for QNAME.
-        let Some(loaded) = self
+        let Some(mut loaded) = self
             .zones
             .iter()
             .filter(|zone| contains(name, &zone.apex))
@@ -388,6 +407,14 @@ impl File {
                 outcome
             };
         };
+        // RFC 4035 §3.1.4.1: DS at a child Apex moves to a served parent side only across a Zone Cut.
+        if question.qtype == Type::DS
+            && cx.query.opcode() == Opcode::QUERY
+            && name.eq_ignore_ascii_case(loaded.apex.as_wire())
+            && let Some(parent) = self.delegating_zone(name)
+        {
+            loaded = parent;
+        }
         let snapshot = loaded.current.load();
         // RFC 9520 §2.1: a zone with no loaded data answers SERVFAIL.
         let Some(zone) = snapshot.as_ref() else {
