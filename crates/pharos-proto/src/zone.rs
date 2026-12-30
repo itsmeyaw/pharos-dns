@@ -368,11 +368,7 @@ impl<R: BufRead> ZoneParser<R> {
                     return Err(err_at(2, "invalid origin"));
                 }
                 reject_quote(&tokens[1])?;
-                if has_raw_non_ascii(&tokens[1].raw) {
-                    return Err(err_at(1, "non-ASCII octet must be escaped"));
-                }
-                self.origin = Name::parse(&normalize_escapes(&tokens[1]), &self.origin)
-                    .map_err(|e| err_at(1, &e.to_string()))?;
+                self.origin = parse_name(&tokens[1], &self.origin).map_err(|e| err_at(1, &e))?;
             // RFC 2308 §4: $TTL sets the default TTL for following non-SIG records without one.
             } else if tokens[0].eq_ignore_ascii_case("$TTL") {
                 if tokens.len() != 2 {
@@ -413,11 +409,7 @@ impl<R: BufRead> ZoneParser<R> {
                 };
                 let file = File::open(&path).map_err(|e| err_at(1, &e.to_string()))?;
                 let origin = if tokens.len() == 3 {
-                    if has_raw_non_ascii(&tokens[2].raw) {
-                        return Err(err_at(2, "non-ASCII octet must be escaped"));
-                    }
-                    Name::parse(&normalize_escapes(&tokens[2]), &self.origin)
-                        .map_err(|e| err_at(2, &e.to_string()))?
+                    parse_name(&tokens[2], &self.origin).map_err(|e| err_at(2, &e))?
                 } else {
                     self.origin.clone()
                 };
@@ -477,12 +469,7 @@ impl<R: BufRead> ZoneParser<R> {
             self.owner.clone().ok_or_else(|| err("missing owner"))?
         } else {
             i += 1;
-            // RFC 4343 §2.1: Raw non-ASCII octets in owner names need escapes.
-            if has_raw_non_ascii(&tokens[0].raw) {
-                return Err(err_at(0, "non-ASCII octet must be escaped"));
-            }
-            Name::parse(&normalize_escapes(&tokens[0]), &self.origin)
-                .map_err(|e| err(&e.to_string()))?
+            parse_name(&tokens[0], &self.origin).map_err(|e| err(&e))?
         };
         // RFC 1712 §4: omitted TTL and class default to the last defined value.
         let mut ttl = self.ttl;
@@ -519,22 +506,26 @@ impl<R: BufRead> ZoneParser<R> {
         let ttl = ttl
             .or_else(|| saw_class.then_some(0))
             .ok_or_else(|| err_at(i - 1, "missing TTL"))?;
-        // RFC 3123 §5: An APL zone record may use the IN class.
         // RFC 6895 §3.2: NONE, ANY, and reserved CLASS0 are not zone RR classes.
         if matches!(class, Class::NONE | Class::ANY | Class(0)) {
             return Err(err_at(i - 1, "invalid record class"));
         }
-        // RFC 1706 §5 and RFC 2163 §4: NSAP and PX RRs are Internet class only.
-        if class != Class::IN && matches!(rtype, Type::NSAP | Type::PX) {
+        // RFC 3596 §2.1 and the other type definitions: see `Type::is_in_only`.
+        // RFC 3123 §5: An APL zone record may use the IN class.
+        if class != Class::IN && rtype.is_in_only() {
             return Err(err_at(i - 1, "record type requires IN class"));
+        }
+        // RFC 1035 §3.3.10: NULL RRs are not allowed in master files.
+        if rtype == Type::NULL {
+            return Err(err_at(i - 1, "NULL records are not allowed in zone files"));
         }
         // RFC 1035 §§3.3.4-5: obsolete MD/MF RRs should be rejected from master files.
         if matches!(rtype, Type::MD | Type::MF) {
             return Err(err_at(i - 1, "obsolete record type"));
         }
-        // RFC 6895 §3.1: query-only and meta types are not stored as zone RRs.
+        // RFC 6895 §3.1: 128–255 are QTYPEs and Meta-TYPEs, which are not stored as zone RRs.
         // RFC 6891 §6.1.1: Do not store OPT pseudo-RRs in or load them from master files.
-        if matches!(rtype.0, 0 | 41 | 249..=255) {
+        if matches!(rtype.0, 0 | 41 | 128..=255) {
             return Err(err_at(i - 1, "invalid zone record type"));
         }
         // RFC 1035 §5.1: quotes delimit character-strings, not merely whitespace.
@@ -661,6 +652,18 @@ impl<R: BufRead> ZoneParser<R> {
             rdata,
         }))
     }
+}
+
+fn parse_name(token: &Token, origin: &Name) -> Result<Name, String> {
+    // RFC 4343 §2.1: Raw non-ASCII octets in owner and directive names need escapes.
+    if has_raw_non_ascii(&token.raw) {
+        return Err("non-ASCII octet must be escaped".into());
+    }
+    // RFC 1035 §5.1: `\X` needs a non-digit X; a digit starts a three-digit `\DDD`.
+    if has_invalid_digit_escape(token) {
+        return Err("invalid escape in name".into());
+    }
+    Name::parse(&normalize_escapes(token), origin).map_err(|e| e.to_string())
 }
 
 // RFC 1035 §5.1: quoted text represents character-strings in master files.

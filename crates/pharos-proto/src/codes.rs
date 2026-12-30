@@ -307,4 +307,27 @@ dns_code! {
 impl Type {
     /// Type code zero has no RR mnemonic and displays as `TYPE0`.
     pub const NONE: Self = Self(0);
+
+    /// Returns whether records of this type exist in class IN only.
+    #[must_use]
+    pub const fn is_in_only(self) -> bool {
+        // RFC 1035 §3.4, RFC 3596 §2.1, RFC 3123 §3, RFC 4701 §3 and RFC 9460 §§2.1, 6:
+        // A, WKS, AAAA, APL, DHCID, SVCB and HTTPS are Internet-class types.
+        // RFC 1706 §5, RFC 2163 §4, RFC 2230 §3 and RFC 2782 §The format of the SRV RR:
+        // NSAP, PX, KX and SRV are too.
+        matches!(
+            self,
+            Self::A
+                | Self::WKS
+                | Self::NSAP
+                | Self::PX
+                | Self::KX
+                | Self::SRV
+                | Self::AAAA
+                | Self::APL
+                | Self::DHCID
+                | Self::SVCB
+                | Self::HTTPS
+        )
+    }
 }
