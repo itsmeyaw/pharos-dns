@@ -8,7 +8,7 @@ Corefile and change arguments such as `-conf /etc/coredns/Corefile` to
 `--conf /etc/coredns/Corefile`. Pharos uses POSIX-style flags; old single-dash
 long flags report their replacements. DNS ports and the configured health,
 readiness, and metrics ports and probe paths are unchanged. Check the
-[compatibility document](docs/compatibility.md) for endpoint differences.
+[compatibility document](crates/pharos/compatibility.md) for endpoint differences.
 
 For a new installation, `deploy/kubernetes/pharos.yaml` is an example using
 the kubeadm Corefile and least-privilege watch RBAC. Set its image to one
@@ -48,7 +48,7 @@ RBAC does not grant ServiceImports; add `list` and `watch` on
 
 ## Transports
 
-Pharos serves `dns://`, `tls://`, `https://`, `https3://`, `quic://` and `grpc://` (`grpc_server`) Listeners, with `proxyproto` on each, and the differential suite compares them with CoreDNS v1.15.0. `forward` accepts `tls://`, `quic://` and `https://` Upstreams; `grpc` forwards over gRPC. Known differences, such as `grpc://` and `unix://` `forward` Upstreams being rejected, AD cleared on encrypted Upstream Responses, and ACME limited to DNS-01, are listed in the [compatibility document](docs/compatibility.md).
+Pharos serves `dns://`, `tls://`, `https://`, `https3://`, `quic://` and `grpc://` (`grpc_server`) Listeners, with `proxyproto` on each, and the differential suite compares them with CoreDNS v1.15.0. `forward` accepts `tls://`, `quic://` and `https://` Upstreams; `grpc` forwards over gRPC. Known differences, such as `grpc://` and `unix://` `forward` Upstreams being rejected, AD cleared on encrypted Upstream Responses, and ACME limited to DNS-01, are listed in the [compatibility document](crates/pharos/compatibility.md).
 
 ## Metrics
 
