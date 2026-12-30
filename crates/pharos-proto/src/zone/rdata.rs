@@ -564,6 +564,13 @@ fn generic_rdata(rtype: Type, data: &[u8]) -> Result<Vec<u8>, String> {
     if matches!(rtype, Type::DS | Type::CDS | Type::DLV | Type::TA) && data.len() >= 4 {
         ds_digest_length(data[3], data.len() - 4)?;
     }
+    // RFC 4034 §§2.1.1–2.1.2: a created DNSKEY has reserved flags clear and Protocol 3.
+    if matches!(rtype, Type::DNSKEY | Type::CDNSKEY)
+        && let [high, low, protocol, ..] = *data
+        && (u16::from_be_bytes([high, low]) & !0x0181 != 0 || protocol != 3)
+    {
+        return Err("invalid generic DNSKEY flags or protocol".into());
+    }
     // Fields are integers, names, character strings, addresses, bitmaps, or opaque tails.
     let layout: &[u8] = match rtype.0 {
         1 => b"a",

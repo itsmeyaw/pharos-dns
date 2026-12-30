@@ -411,3 +411,16 @@ fn ds_format_digests_have_the_length_of_their_type() {
     // RFC 8078 §4: the CDS delete signal uses digest type 0.
     assert!(parse(Type::CDS, &["0", "0", "0", "00"]).is_ok());
 }
+
+// RFC 4034 §§2.1.1–2.1.2: a created DNSKEY has reserved flags clear and Protocol 3.
+#[test]
+fn generic_dnskey_data_follows_the_creation_rules() {
+    for rtype in [Type::DNSKEY, Type::CDNSKEY] {
+        for data in ["00020308aa", "02000308aa", "01010408aa", "01010008aa"] {
+            assert!(parse(rtype, &[r"\#", "5", data]).is_err(), "{rtype} {data}");
+        }
+        for data in ["01010308aa", "01810308aa", "0000030000"] {
+            assert!(parse(rtype, &[r"\#", "5", data]).is_ok(), "{rtype} {data}");
+        }
+    }
+}
