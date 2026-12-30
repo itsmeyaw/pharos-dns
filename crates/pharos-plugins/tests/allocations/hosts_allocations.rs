@@ -38,6 +38,8 @@ async fn routed_hosts_hit() {
         ("www.example.com.", Type::A),
         ("www.example.com.", Type::AAAA),
         ("www.example.com.", Type::TXT),
+        ("example.com.", Type::A),
+        ("absent.example.com.", Type::A),
         ("1.2.0.192.in-addr.arpa.", Type::PTR),
     ] {
         let name: Name = name.parse().unwrap();

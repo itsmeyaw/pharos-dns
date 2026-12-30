@@ -15,7 +15,7 @@ use hyper::{
     Method, Request, StatusCode, Uri,
     header::{ACCEPT, CONTENT_TYPE, HOST, HeaderValue},
 };
-use pharos_proto::{Message, ResponseType, Type, typify_response};
+use pharos_proto::{Message, Rdata, ResponseType, Type, typify_response};
 
 use crate::metrics::{Registry, TransportStatus};
 
@@ -230,26 +230,49 @@ pub fn max_age(response: &[u8], now: i64) -> u32 {
     let Ok(message) = Message::parse(response) else {
         return MINIMAL_TTL;
     };
-    if !matches!(
+    let cacheable = matches!(
         typify_response(Some(&message), now),
         ResponseType::Positive | ResponseType::NxDomain | ResponseType::NoData
-    ) {
-        return MINIMAL_TTL;
-    }
+    );
+    // RFC 8484 §5.1: freshness MUST NOT exceed the smallest Answer TTL, whatever the RCODE.
     let mut records = message
         .answers()
-        .chain(message.authorities())
-        .chain(message.additionals().filter(|rr| rr.rtype != Type::OPT))
+        .chain(
+            message
+                .authorities()
+                .chain(message.additionals())
+                .filter(|rr| cacheable && rr.rtype != Type::OPT),
+        )
         .map(|rr| rr.ttl)
         .peekable();
-    // A Response with no records, or only an OPT, gets the short fail-safe lifetime.
-    if records.peek().is_none() {
-        return MINIMAL_TTL;
+    // An error Response, or one with no records or only an OPT, gets at most the short fail-safe lifetime.
+    let limit = if cacheable && records.peek().is_some() {
+        MAXIMUM_TTL
+    } else {
+        MINIMAL_TTL
+    };
+    records.fold(limit, u32::min).min(soa_ceiling(&message))
+}
+
+// RFC 8484 §5.1: with no Answer, freshness MUST NOT exceed the MINIMUM of an Authority SOA.
+fn soa_ceiling(message: &Message<'_>) -> u32 {
+    if message.answers().next().is_some() {
+        return u32::MAX;
     }
-    records.fold(MAXIMUM_TTL, u32::min)
+    message
+        .authorities()
+        .filter(|rr| rr.rtype == Type::SOA)
+        .filter_map(|rr| match rr.data() {
+            Ok(Rdata::Soa { minimum, .. }) => Some(minimum),
+            _ => None,
+        })
+        .min()
+        .unwrap_or(u32::MAX)
 }
 
 /// A `Cache-Control` field value for a freshness lifetime.
+// RFC 8484 §5.1: an answer may depend on the client, so shared caches must not reuse it.
+// RFC 9111 §5.2.2.7: `private` forbids shared caches to store; the client's own cache still may.
 #[must_use]
 pub fn cache_control(max_age: u32) -> HeaderValue {
     // Values are built once, so a Response clones a reference-counted value instead of allocating one.
@@ -257,7 +280,7 @@ pub fn cache_control(max_age: u32) -> HeaderValue {
     let values = VALUES.get_or_init(|| {
         (0..=MAXIMUM_TTL)
             .map(|seconds| {
-                HeaderValue::from_str(&format!("max-age={seconds}"))
+                HeaderValue::from_str(&format!("private, max-age={seconds}"))
                     .expect("ASCII digits form a header value")
             })
             .collect()
