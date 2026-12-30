@@ -12,6 +12,7 @@ use pharos_proto::{Message, Name, NameRef, Rcode};
 use pharos_server::{Context, Next, Outcome, Plugin, metrics::GrpcMetrics};
 use tokio::time::{Instant, timeout_at};
 
+use crate::proxy::{self, Transport};
 use client::{Client, Pool, Reply};
 
 /// CoreDNS v1.15.0 plugin/grpc/setup.go `max`: the most Upstreams one Directive takes.
@@ -121,6 +122,26 @@ impl Grpc {
     }
 }
 
+/// Adapt the OPT of the outgoing Query to this hop.
+fn sanitize(wire: &mut Vec<u8>) {
+    // RFC 6891 §6.1.1: the OPT is an additional record, so ARCOUNT zero means none.
+    if wire[10..12] == [0, 0] {
+        return;
+    }
+    let Ok(query) = Message::parse(wire) else {
+        return;
+    };
+    // RFC 8945 §5.5 and RFC 2931 §3.1: the signature covers the OPT, so a signed Query goes unchanged.
+    if proxy::has_transaction_security(&query) {
+        return;
+    }
+    let opt = proxy::opt_rdata_range(&query, wire);
+    let length = wire.len();
+    // RFC 7871 §6: ECS SCOPE PREFIX-LENGTH is 0; RFC 6891 §6.2.6: HTTP/2 manages its connection, so no keepalive.
+    let length = proxy::sanitize_edns(wire, length, Transport::Https, false, opt);
+    wire.truncate(length);
+}
+
 /// RFC 1035 §4.1.1: the Response to `query` carrying only `rcode`, as miekg/dns `SetRcode` builds it.
 fn write_rcode(query: &Message<'_>, response: &mut Vec<u8>, rcode: Rcode) {
     // RFC 1035 §4.1.1: QR marks a Response; OPCODE is copied, and RD and CD are copied for a QUERY.
@@ -176,6 +197,7 @@ impl Plugin for Grpc {
         } else {
             buffer.extend_from_slice(original);
         }
+        sanitize(buffer);
         let message = request.wire();
         let deadline = Instant::now() + TIMEOUT;
         let mut buffer = [0; MAX_UPSTREAMS];

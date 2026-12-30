@@ -255,6 +255,14 @@ pub(crate) fn has_ecs(message: &Message<'_>) -> bool {
     })
 }
 
+/// Whether TSIG or SIG(0) covers the Message's octets, so they must not change.
+pub(crate) fn has_transaction_security(message: &Message<'_>) -> bool {
+    // RFC 8945 §5.1 and RFC 2931 §3.1: both are Additional records; SIG(0) is a SIG with Type Covered 0.
+    message.additionals().any(|record| {
+        record.rtype == Type::TSIG || record.rtype == Type::SIG && record.rdata.starts_with(&[0, 0])
+    })
+}
+
 pub(crate) fn has_unsigned_ecs_message(message: &Message<'_>) -> bool {
     // RFC 7871 §6 and RFC 8945 §5.5: Detect rewritable ECS in one Additional scan.
     let mut has_ecs = false;
@@ -470,7 +478,7 @@ fn apply_rrset_ttl_normalization(wire: &mut [u8], records: usize) -> bool {
     })
 }
 
-fn opt_rdata_range(message: &Message<'_>, wire: &[u8]) -> Option<(usize, usize)> {
+pub(crate) fn opt_rdata_range(message: &Message<'_>, wire: &[u8]) -> Option<(usize, usize)> {
     let record = message
         .additionals()
         .find(|record| record.rtype == Type::OPT)?;
@@ -482,7 +490,7 @@ fn opt_rdata_range(message: &Message<'_>, wire: &[u8]) -> Option<(usize, usize)>
 }
 
 // RFC 6891 §6.2.6: Process OPT contents when adapting upstream transactions to their transport.
-fn sanitize_edns(
+pub(crate) fn sanitize_edns(
     wire: &mut [u8],
     length: usize,
     transport: Transport,

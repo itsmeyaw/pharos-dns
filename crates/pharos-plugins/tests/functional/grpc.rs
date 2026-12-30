@@ -17,7 +17,9 @@ use hyper::{HeaderMap, Request, Response, Uri, body::Incoming, service::service_
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use pharos_corefile::{configure, parse};
 use pharos_plugins::{Chain, directives, servers_with_registry};
-use pharos_proto::{Class, Message, MessageBuilder, Name, NameRef, Type};
+use pharos_proto::{
+    Class, EdnsOption, Message, MessageBuilder, Name, NameRef, TsigAlgorithm, TsigKey, Type,
+};
 use pharos_server::{
     Action, Handler, Lifecycle, ListenerKey, ListenerRegistry, Phase, Protocol, Transport,
     grpc::{self, FramePrefix},
@@ -232,11 +234,11 @@ fn front(corefile: &str) -> (impl Handler, Registry, Lifecycle) {
     (servers.drain().next().unwrap().1, registry, lifecycle)
 }
 
-async fn ask_type(server: &impl Handler, name: &str, qtype: Type) -> Vec<u8> {
+async fn ask_wire(server: &impl Handler, query: &[u8]) -> Vec<u8> {
     let mut response = Vec::with_capacity(65535);
     assert_eq!(
         Box::pin(server.handle(
-            &query(name, qtype),
+            query,
             "127.0.0.1:1234".parse().unwrap(),
             Protocol::Udp,
             &mut response
@@ -245,6 +247,10 @@ async fn ask_type(server: &impl Handler, name: &str, qtype: Type) -> Vec<u8> {
         Action::Respond
     );
     response
+}
+
+async fn ask_type(server: &impl Handler, name: &str, qtype: Type) -> Vec<u8> {
+    ask_wire(server, &query(name, qtype)).await
 }
 
 async fn ask(server: &impl Handler, name: &str) -> Vec<u8> {
@@ -761,6 +767,108 @@ async fn the_pharos_grpc_listener_answers() {
         assert!(!from_whoami(&response));
     }
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+// A Query whose OPT holds `options`.
+fn with_options(options: &[u8]) -> Vec<u8> {
+    let mut wire = query("www.example.org.", Type::A);
+    wire[11] = 1;
+    wire.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, options.len() as u8]);
+    wire.extend_from_slice(options);
+    wire
+}
+
+// RFC 7871 §6: FAMILY 1, SOURCE PREFIX-LENGTH 24, SCOPE PREFIX-LENGTH 8, ADDRESS 192.0.2.
+const ECS: &[u8] = &[0, 8, 0, 7, 0, 1, 24, 8, 192, 0, 2];
+
+fn ecs_of(wire: &[u8]) -> Option<(u8, u8)> {
+    let message = Message::parse(wire).unwrap();
+    let opt = message.opt()?;
+    opt.options().iter().find_map(|option| match option {
+        EdnsOption::ClientSubnet(subnet) => Some((subnet.source_prefix(), subnet.scope_prefix())),
+        _ => None,
+    })
+}
+
+/// A stub that keeps every Query it gets and answers with `script`.
+async fn recording(
+    script: impl Fn(&[u8]) -> Reply + Send + Sync + 'static,
+) -> (Stub, Arc<Mutex<Vec<Vec<u8>>>>) {
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let seen = queries.clone();
+    let upstream = stub(move |query| {
+        seen.lock().unwrap().push(query.to_vec());
+        script(query)
+    })
+    .await;
+    (upstream, queries)
+}
+
+fn refused(query: &[u8]) -> Reply {
+    let mut wire = query.to_vec();
+    wire[2] |= 0x80;
+    wire[3] |= 5;
+    Reply::Message(wire)
+}
+
+// RFC 7871 §6: Queries carry SCOPE PREFIX-LENGTH 0; RFC 6891 §6.2.6: HTTP/2 manages its own connection.
+#[tokio::test]
+async fn the_upstream_gets_ecs_scope_zero() {
+    let (upstream, queries) = recording(echo).await;
+    let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
+    let keepalive = [0, 11, 0, 0];
+    let response = ask_wire(&server, &with_options(&[ECS, &keepalive].concat())).await;
+    assert_eq!(rcode(&response), 0);
+    let mut expected = with_options(ECS);
+    let scope = expected.len() - 4;
+    expected[scope] = 0;
+    assert_eq!(queries.lock().unwrap()[0], expected);
+}
+
+// RFC 7871 §6: the same after an earlier Plugin modified the Query.
+#[cfg(feature = "plugin-rewrite")]
+#[tokio::test]
+async fn a_rewritten_query_gets_ecs_scope_zero() {
+    let (upstream, queries) = recording(echo).await;
+    let (server, _, _) = front(&format!(
+        ".:0 {{\n rewrite name www.example.org a.example.org\n grpc . {}\n}}",
+        upstream.address
+    ));
+    assert_eq!(rcode(&ask_wire(&server, &with_options(ECS)).await), 0);
+    assert_eq!(ecs_of(&queries.lock().unwrap()[0]), Some((24, 0)));
+}
+
+// RFC 2931 §3.1: SIG(0) covers the Message, so it goes unchanged and gets no retry.
+#[tokio::test]
+async fn a_sig0_query_is_not_altered() {
+    let (upstream, queries) = recording(refused).await;
+    let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
+    let keepalive = [0, 11, 0, 0];
+    let mut wire = with_options(&[ECS, &keepalive].concat());
+    wire[11] = 2;
+    // A SIG RR at the root, class ANY, Type Covered 0: 18 fixed octets, the root signer, a signature.
+    wire.extend_from_slice(&[0, 0, 24, 0, 255, 0, 0, 0, 0, 0, 23]);
+    wire.extend_from_slice(&[0; 19]);
+    wire.extend_from_slice(&[1; 4]);
+    assert_eq!(rcode(&ask_wire(&server, &wire).await), 5);
+    assert_eq!(*queries.lock().unwrap(), [wire]);
+}
+
+// RFC 8945 §5.5: the MAC covers the OPT, so a signed Query goes unchanged.
+#[tokio::test]
+async fn a_signed_query_is_not_altered() {
+    let (upstream, queries) = recording(refused).await;
+    let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
+    let mut wire = with_options(ECS);
+    let key = TsigKey::new(
+        "key.example.".parse().unwrap(),
+        TsigAlgorithm::Sha256,
+        b"secret",
+    );
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    key.sign(&mut wire, now, 300, None).unwrap();
+    assert_eq!(rcode(&ask_wire(&server, &wire).await), 5);
+    assert_eq!(*queries.lock().unwrap(), [wire]);
 }
 
 // RFC 9844 §6, RFC 4007 §11.2: the zone identifier is local and is not sent in `:authority`.
