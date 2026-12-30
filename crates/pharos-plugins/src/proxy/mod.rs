@@ -553,10 +553,8 @@ pub(crate) fn without_ecs(
     transport: Transport,
 ) -> Result<Option<usize>, Error> {
     let message = Message::parse(query).map_err(|_| Error::InvalidRequest)?;
-    // RFC 8945 §5.5: An ECS-free retry cannot rewrite a signed Query.
-    if message
-        .additionals()
-        .any(|record| record.rtype == Type::TSIG)
+    // RFC 8945 §5.5 and RFC 2931 §3.1: An ECS-free retry cannot rewrite a signed Query.
+    if has_transaction_security(&message)
         || ecs_option(&message)
             .map_err(|_| Error::InvalidRequest)?
             .is_none()

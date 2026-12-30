@@ -811,6 +811,15 @@ fn refused(query: &[u8]) -> Reply {
     Reply::Message(wire)
 }
 
+// RFC 7871 §7.3: an Upstream that refuses any Query carrying ECS.
+fn refuses_ecs(query: &[u8]) -> Reply {
+    if ecs_of(query).is_some() {
+        refused(query)
+    } else {
+        echo(query)
+    }
+}
+
 // RFC 7871 §6: Queries carry SCOPE PREFIX-LENGTH 0; RFC 6891 §6.2.6: HTTP/2 manages its own connection.
 #[tokio::test]
 async fn the_upstream_gets_ecs_scope_zero() {
@@ -869,6 +878,61 @@ async fn a_signed_query_is_not_altered() {
     key.sign(&mut wire, now, 300, None).unwrap();
     assert_eq!(rcode(&ask_wire(&server, &wire).await), 5);
     assert_eq!(*queries.lock().unwrap(), [wire]);
+}
+
+// RFC 7871 §7.3: retry a REFUSED ECS Query without ECS.
+#[tokio::test]
+async fn a_refused_ecs_query_is_retried_without_ecs() {
+    let (upstream, queries) = recording(refuses_ecs).await;
+    let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
+    let response = ask_wire(&server, &with_options(ECS)).await;
+    assert_eq!(rcode(&response), 0);
+    let queries = queries.lock().unwrap();
+    assert_eq!(queries.len(), 2);
+    assert_eq!(queries[1], with_options(&[]));
+}
+
+// RFC 7871 §§7.1.2, 7.3: SOURCE PREFIX-LENGTH 0 holds no address, and the retry adds none.
+#[tokio::test]
+async fn a_refused_source_zero_query_is_retried_with_no_address() {
+    let (upstream, queries) = recording(refuses_ecs).await;
+    let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
+    // FAMILY 1, SOURCE and SCOPE PREFIX-LENGTH 0, no ADDRESS octets.
+    let opted_out = with_options(&[0, 8, 0, 4, 0, 1, 0, 0]);
+    assert_eq!(rcode(&ask_wire(&server, &opted_out).await), 0);
+    assert_eq!(*queries.lock().unwrap(), [opted_out, with_options(&[])]);
+}
+
+// RFC 7871 §7.3: the same for ECS an earlier Plugin added.
+#[cfg(feature = "plugin-rewrite")]
+#[tokio::test]
+async fn ecs_added_by_rewrite_is_retried_without_it() {
+    let (upstream, queries) = recording(refuses_ecs).await;
+    let (server, _, _) = front(&format!(
+        ".:0 {{\n rewrite edns0 subnet set 24 56\n grpc . {}\n}}",
+        upstream.address
+    ));
+    assert_eq!(rcode(&ask(&server, "www.example.org.").await), 0);
+    let queries = queries.lock().unwrap();
+    assert_eq!(queries.len(), 2);
+    assert!(ecs_of(&queries[0]).is_some());
+    assert!(ecs_of(&queries[1]).is_none());
+}
+
+// RFC 7871 §7.3: a retry that fails leaves the REFUSED Response as the answer.
+#[tokio::test]
+async fn a_failed_ecs_retry_keeps_the_refused_reply() {
+    let upstream = stub(|query| match ecs_of(query) {
+        Some(_) => refused(query),
+        None => Reply::Status(14),
+    })
+    .await;
+    let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
+    let response = ask_wire(&server, &with_options(ECS)).await;
+    assert_eq!(rcode(&response), 5);
+    // The first reply, which echoes the ECS sent; the retry sent none.
+    assert_eq!(ecs_of(&response), Some((24, 0)));
+    assert_eq!(upstream.calls(), 2);
 }
 
 // RFC 9844 §6, RFC 4007 §11.2: the zone identifier is local and is not sent in `:authority`.

@@ -8,12 +8,13 @@ use std::{
     time::Duration,
 };
 
+use bytes::Buf;
 use pharos_proto::{Message, Name, NameRef, Rcode};
 use pharos_server::{Context, Next, Outcome, Plugin, metrics::GrpcMetrics};
 use tokio::time::{Instant, timeout_at};
 
 use crate::proxy::{self, Transport};
-use client::{Client, Pool, Reply};
+use client::{Client, Pool, Reply, Wire};
 
 /// CoreDNS v1.15.0 plugin/grpc/setup.go `max`: the most Upstreams one Directive takes.
 pub(crate) const MAX_UPSTREAMS: usize = 15;
@@ -72,6 +73,16 @@ struct Upstream {
     metrics: Option<GrpcMetrics>,
 }
 
+/// How one call to an Upstream ended.
+enum Call {
+    /// The output buffer holds a Response to the Query sent.
+    Answered(Rcode),
+    /// The Upstream gave nothing usable; the output buffer is empty.
+    Failed,
+    /// The reply is not a Response to the Query's Question.
+    OtherQuestion,
+}
+
 /// One `grpc` Directive.
 pub struct Grpc {
     from: Name,
@@ -102,6 +113,85 @@ impl Grpc {
     pub(crate) fn stop(&self) {
         for upstream in &self.upstreams {
             upstream.client.stop();
+        }
+    }
+
+    /// Send `sent` to `upstream` and leave its checked Response to `query` in `out`.
+    async fn call(
+        &self,
+        upstream: &Upstream,
+        query: &Message<'_>,
+        sent: &Wire,
+        deadline: Instant,
+        out: &mut Vec<u8>,
+    ) -> Call {
+        let start = Instant::now();
+        let reply = timeout_at(deadline, upstream.client.call(sent, deadline, out)).await;
+        match reply {
+            Ok(Ok(Reply::Message)) => {}
+            // CoreDNS v1.15.0 plugin/grpc/proxy.go query: NotFound is an empty NXDOMAIN reply, not counted in metrics.
+            Ok(Ok(Reply::NotFound)) => write_rcode(query, out, Rcode::NXDOMAIN),
+            // CoreDNS v1.15.0 plugin/grpc/grpc.go ServeDNS: an error moves on to the next Upstream.
+            _ => {
+                out.clear();
+                return Call::Failed;
+            }
+        }
+        // RFC 5625 §4.2: Accept DNS names whether encoded directly or with label compression.
+        let Ok(response) = Message::parse(out.as_slice()) else {
+            out.clear();
+            return Call::Failed;
+        };
+        if matches!(reply, Ok(Ok(Reply::Message)))
+            && let Some(metrics) = &upstream.metrics
+        {
+            metrics.observe(response.rcode().0, start.elapsed().as_secs_f64());
+        }
+        // CoreDNS v1.15.0 request.go `Match`: one Question equal to the Query's, in a Response.
+        let asked = query.questions().next();
+        let matched = response.qr()
+            && response.question_count() == 1
+            && response
+                .questions()
+                .next()
+                .zip(asked)
+                .is_some_and(|(got, asked)| {
+                    // RFC 4343 §3: Compare DNS names without regard to ASCII letter case.
+                    got.name == asked.name && got.qtype == asked.qtype && got.qclass == asked.qclass
+                });
+        if !matched {
+            return Call::OtherQuestion;
+        }
+        Call::Answered(response.rcode())
+    }
+
+    // RFC 7871 §7.3: a REFUSED ECS Query is sent again without ECS; a failed retry keeps REFUSED.
+    async fn retry_without_ecs(
+        &self,
+        upstream: &Upstream,
+        query: &Message<'_>,
+        sent: &Wire,
+        deadline: Instant,
+        out: &mut Vec<u8>,
+    ) -> Rcode {
+        let mut retry = self.pool.take();
+        let buffer = retry.buffer();
+        let Ok(Some(len)) = proxy::without_ecs(sent.chunk(), buffer, Transport::Https) else {
+            return Rcode::REFUSED;
+        };
+        buffer.truncate(len);
+        let mut refused = self.pool.take();
+        refused.buffer().extend_from_slice(out);
+        match self
+            .call(upstream, query, &retry.wire(), deadline, out)
+            .await
+        {
+            Call::Answered(rcode) => rcode,
+            Call::Failed | Call::OtherQuestion => {
+                out.clear();
+                out.extend_from_slice(refused.contents());
+                Rcode::REFUSED
+            }
         }
     }
 
@@ -178,7 +268,6 @@ impl Plugin for Grpc {
             return next.run(cx).await;
         }
         let fall = self.falls_through(name);
-        let asked = question.map(|question| (question.name, question.qtype, question.qclass));
         // RFC 1035 §4.1.1: Return FORMERR when the query cannot be interpreted.
         let original = cx.query.as_wire();
         if cx.query.flags() != u16::from_be_bytes([original[2], original[3]])
@@ -210,46 +299,21 @@ impl Plugin for Grpc {
                 break;
             }
             let upstream = &self.upstreams[index];
-            let start = Instant::now();
-            let reply = timeout_at(
-                deadline,
-                upstream.client.call(&message, deadline, cx.response),
-            )
-            .await;
-            match reply {
-                Ok(Ok(Reply::Message)) => {}
-                // CoreDNS v1.15.0 plugin/grpc/proxy.go query: NotFound is an empty NXDOMAIN reply, not counted in metrics.
-                Ok(Ok(Reply::NotFound)) => write_rcode(&cx.query, cx.response, Rcode::NXDOMAIN),
-                // CoreDNS v1.15.0 plugin/grpc/grpc.go ServeDNS: an error moves on to the next Upstream.
-                _ => {
-                    cx.response.clear();
-                    continue;
-                }
-            }
-            // RFC 5625 §4.2: Accept DNS names whether encoded directly or with label compression.
-            let Ok(response) = Message::parse(cx.response.as_slice()) else {
-                cx.response.clear();
-                continue;
-            };
-            if matches!(reply, Ok(Ok(Reply::Message)))
-                && let Some(metrics) = &upstream.metrics
+            let mut rcode = match self
+                .call(upstream, &cx.query, &message, deadline, cx.response)
+                .await
             {
-                metrics.observe(response.rcode().0, start.elapsed().as_secs_f64());
-            }
-            // CoreDNS v1.15.0 request.go `Match`: one Question equal to the Query's, in a Response.
-            let matched = response.qr()
-                && response.question_count() == 1
-                && response.questions().next().zip(asked).is_some_and(
-                    |(got, (name, qtype, qclass))| {
-                        // RFC 4343 §3: Compare DNS names without regard to ASCII letter case.
-                        got.name == name && got.qtype == qtype && got.qclass == qclass
-                    },
-                );
-            if !matched {
+                Call::Answered(rcode) => rcode,
+                Call::Failed => continue,
                 // CoreDNS v1.15.0 plugin/grpc/grpc.go ServeDNS: a mismatched reply is FORMERR.
-                return Outcome::Unanswered(Rcode::FORMERR);
+                Call::OtherQuestion => return Outcome::Unanswered(Rcode::FORMERR),
+            };
+            if rcode == Rcode::REFUSED {
+                rcode = self
+                    .retry_without_ecs(upstream, &cx.query, &message, deadline, cx.response)
+                    .await;
             }
-            if response.rcode() == Rcode::NXDOMAIN && fall {
+            if rcode == Rcode::NXDOMAIN && fall {
                 // CoreDNS v1.15.0 plugin/grpc/grpc.go ServeDNS: `fallthrough` hands NXDOMAIN to the next Plugin.
                 let mut saved = self.pool.take();
                 saved.buffer().extend_from_slice(cx.response);
