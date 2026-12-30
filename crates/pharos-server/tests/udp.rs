@@ -781,3 +781,27 @@ async fn oversized_response_does_not_stop_worker() {
     assert_eq!(&buf[..n], b"valid");
     listener.shutdown().await.unwrap();
 }
+
+// recvmmsg(2) writes msg_namelen back: an IPv4 receive must not truncate the next IPv6 peer.
+#[tokio::test]
+async fn ipv6_peer_survives_an_ipv4_receive_on_the_same_thread() {
+    // Tokio current_thread: both Listeners receive on this thread.
+    for address in ["127.0.0.1:0", "[::]:0"] {
+        let listener = Listener::bind(address.parse().unwrap(), Echo)
+            .await
+            .unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client
+            .connect(("127.0.0.1", listener.local_addr().port()))
+            .await
+            .unwrap();
+        client.send(b"ping").await.unwrap();
+        let mut response = [0; 16];
+        let length = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut response))
+            .await
+            .unwrap_or_else(|_| panic!("no reply from {address}"))
+            .unwrap();
+        assert_eq!(&response[..length], b"ping");
+        listener.shutdown().await.unwrap();
+    }
+}

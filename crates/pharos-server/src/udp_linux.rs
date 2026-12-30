@@ -16,16 +16,20 @@ const BATCH: usize = 16;
 const MAX_MESSAGE: usize = 65535;
 
 thread_local! {
-    static RECEIVE: RefCell<MultiHeaders<SockaddrStorage>> = RefCell::new(MultiHeaders::preallocate(BATCH, None));
+    // recvmmsg(2) writes msg_namelen back and nix does not reset it: one header set per family.
+    static RECEIVE: [RefCell<MultiHeaders<SockaddrStorage>>; 2] =
+        std::array::from_fn(|_| RefCell::new(MultiHeaders::preallocate(BATCH, None)));
     static SEND: RefCell<MultiHeaders<SockaddrStorage>> = RefCell::new(MultiHeaders::preallocate(1, None));
 }
 
 fn receive(
     socket: &UdpSocket,
+    ipv6: bool,
     buffers: &mut [Vec<u8>; BATCH],
     peers: &mut [Option<(usize, SocketAddr)>; BATCH],
 ) -> io::Result<usize> {
-    RECEIVE.with_borrow_mut(|headers| {
+    RECEIVE.with(|headers| {
+        let headers = &mut *headers[usize::from(ipv6)].borrow_mut();
         let mut slices = buffers.each_mut().map(|buffer| [IoSliceMut::new(buffer)]);
         let messages = recvmmsg(
             socket.as_raw_fd(),
@@ -86,6 +90,7 @@ pub(crate) fn spawn<H: Handler>(
         // Zeroed on the first readable event, not at startup: 64 workers' buffers took ~30 ms to fault in.
         let mut buffers: Option<[Vec<u8>; BATCH]> = None;
         let mut peers = [None; BATCH];
+        let ipv6 = socket.local_addr()?.is_ipv6();
         let mut slot = None;
         let mut pending = tokio::task::JoinSet::new();
         let mut free = Vec::new();
@@ -110,9 +115,9 @@ pub(crate) fn spawn<H: Handler>(
             }
             let buffers =
                 buffers.get_or_insert_with(|| std::array::from_fn(|_| vec![0; MAX_MESSAGE]));
-            let count = match socket
-                .try_io(Interest::READABLE, || receive(&socket, buffers, &mut peers))
-            {
+            let count = match socket.try_io(Interest::READABLE, || {
+                receive(&socket, ipv6, buffers, &mut peers)
+            }) {
                 Ok(count) => count,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(error) => {
