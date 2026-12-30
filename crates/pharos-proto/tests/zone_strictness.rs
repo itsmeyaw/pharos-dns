@@ -371,3 +371,20 @@ fn record_text_rejects_class_in_types_in_other_classes() {
         );
     }
 }
+
+// RFC 6895 §3.1: 128–255 are reserved for QTYPEs and Meta-TYPEs.
+#[test]
+fn query_and_meta_type_codes_are_rejected_as_zone_data() {
+    for code in [128, 129, 200, 248] {
+        let text = format!(r"a 60 IN TYPE{code} \# 1 ab");
+        assert!(zone(&text).is_err(), "{text}");
+    }
+    assert!(zone(r"a 60 IN TYPE128 \# 0").is_err());
+    for text in [
+        r"a 60 IN TYPE127 \# 1 ab",
+        r"a 60 IN TYPE65280 \# 1 00",
+        "a 60 IN NSEC b RRSIG NSEC TYPE128",
+    ] {
+        assert!(zone(text).is_ok(), "{text}");
+    }
+}

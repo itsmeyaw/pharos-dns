@@ -523,9 +523,9 @@ impl<R: BufRead> ZoneParser<R> {
         if matches!(rtype, Type::MD | Type::MF) {
             return Err(err_at(i - 1, "obsolete record type"));
         }
-        // RFC 6895 §3.1: query-only and meta types are not stored as zone RRs.
+        // RFC 6895 §3.1: 128–255 are QTYPEs and Meta-TYPEs, which are not stored as zone RRs.
         // RFC 6891 §6.1.1: Do not store OPT pseudo-RRs in or load them from master files.
-        if matches!(rtype.0, 0 | 41 | 249..=255) {
+        if matches!(rtype.0, 0 | 41 | 128..=255) {
             return Err(err_at(i - 1, "invalid zone record type"));
         }
         // RFC 1035 §5.1: quotes delimit character-strings, not merely whitespace.
