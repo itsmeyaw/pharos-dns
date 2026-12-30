@@ -2107,3 +2107,37 @@ async fn expire_applies_during_a_slow_check_and_transfer() {
     assert!(!expired());
     task.abort();
 }
+
+// RFC 1996 §3.11: a NOTIFY check asks one primary, so it does not postpone the retry that asks them all.
+#[tokio::test(start_paused = true)]
+async fn repeated_failed_notifies_do_not_postpone_the_pending_retry() {
+    let _clock = hold_clock();
+    let soa = [1, 100, 40, 200, 60];
+    let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut zone = plain_zone(first.local_addr().unwrap());
+    zone.config
+        .from
+        .push(second.local_addr().unwrap().to_string());
+    let zone = Arc::new(zone);
+    let (shared, _, _) = catalog_shared();
+    let task = tokio::spawn(update::run(shared, Arc::clone(&zone)));
+    respond(&mut connection(&first).await, NOERROR, ZONE, soa).await;
+    while zone.current.load().is_none() {
+        tokio::task::yield_now().await;
+    }
+    advance(100).await;
+    refuse(&first, soa).await;
+    refuse(&second, soa).await;
+    // NOTIFY at t = 115 and 130; the retry stays due at t = 140.
+    for _ in 0..2 {
+        advance(15).await;
+        *zone.notify_source.lock().unwrap() = Some(first.local_addr().unwrap());
+        zone.notify.notify_one();
+        refuse(&first, soa).await;
+    }
+    advance(10).await;
+    refuse(&first, soa).await;
+    answer_soa(&second, soa).await;
+    task.abort();
+}

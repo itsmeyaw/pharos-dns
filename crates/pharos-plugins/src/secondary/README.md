@@ -12,6 +12,8 @@ See the [CoreDNS secondary documentation](https://github.com/coredns/coredns/tre
   plus RDATA octets) cap one AXFR. A transfer that exceeds either is rejected with a WARN log, keeping
   the Zone in service. One AXFR must also finish within 10 minutes. CoreDNS has no such bounds.
 - A failed NOTIFY-triggered SOA check or transfer enters the RETRY state (RFC 1996 §3.11; RFC 1034 §4.3.5).
+  A retry already pending keeps its time: a NOTIFY check asks one Primary Server, so repeated failures
+  there do not stop the periodic check from reaching the others.
 - RETRY is measured from the failure (RFC 1035 §3.3.13). CoreDNS starts its retry ticker at the last
   success, so its first retry can follow the failure at once.
 - EXPIRE runs from the last SOA check or transfer that confirmed the copy, including NOTIFY-triggered
