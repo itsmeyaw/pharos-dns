@@ -282,12 +282,22 @@ fn class_inherits_last_explicit_class_and_rejects_query_classes() {
 fn rejects_ttl_overflow_and_oversized_decimal_escape() {
     for zone in [
         "a 18446744073709551616 A 192.0.2.1\n",
-        "a 2147483648 A 192.0.2.1\n",
+        "a 4294967296 A 192.0.2.1\n",
         "a 60 TXT \"\\999\"\n",
     ] {
         let parser = ZoneParser::new(Cursor::new(zone), ".".parse().unwrap(), "strict");
         assert!(parser.collect::<Result<Vec<_>, _>>().is_err(), "{zone}");
     }
+}
+
+// RFC 8767 §4: a TTL is an unsigned 32-bit number of seconds.
+#[test]
+fn accepts_ttls_with_the_high_order_bit_set() {
+    let zone = "a 4294967295 A 192.0.2.1\n$TTL 2147483648\nb A 192.0.2.2\n";
+    let ttls: Vec<_> = ZoneParser::new(Cursor::new(zone), ".".parse().unwrap(), "ttl")
+        .map(|record| record.unwrap().ttl)
+        .collect();
+    assert_eq!(ttls, [u32::MAX, 0x8000_0000]);
 }
 
 #[test]
