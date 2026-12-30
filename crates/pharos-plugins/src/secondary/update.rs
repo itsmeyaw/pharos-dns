@@ -546,18 +546,21 @@ pub(super) async fn run(shared: Arc<Shared>, zone: Arc<SecondaryZone>) {
     }
     'restart: loop {
         let (refresh, retry, expire) = timers(&zone);
-        let mut refresh = tokio::time::interval_at(tokio::time::Instant::now() + refresh, refresh);
-        let mut retry = tokio::time::interval_at(tokio::time::Instant::now() + retry, retry);
+        // RFC 1034 §4.3.5: wait REFRESH before checking for a new serial.
+        let mut next = tokio::time::Instant::now() + refresh;
         // RFC 1034 §4.3.5: EXPIRE is measured from the last successful SOA check.
         let expire_at = tokio::time::Instant::now() + expire;
         let mut retry_active = false;
         loop {
             // RFC 9432 §5.1: Expired catalog zones lose catalog meaning until refreshed.
             let jitter = tokio::select! {
-                _ = refresh.tick(), if !retry_active => 5000,
-                _ = retry.tick(), if retry_active => 2000,
+                _ = tokio::time::sleep_until(next) => if retry_active { 2000 } else { 5000 },
                 _ = zone.retry.notified() => {
-                    retry_active = true;
+                    // RFC 1035 §3.3.13: RETRY elapses after the failure; a later NOTIFY does not postpone it.
+                    if !retry_active {
+                        retry_active = true;
+                        next = tokio::time::Instant::now() + retry;
+                    }
                     continue;
                 }
                 _ = tokio::time::sleep_until(expire_at), if retry_active && !zone.expired.load(Ordering::Relaxed) => {
@@ -572,31 +575,29 @@ pub(super) async fn run(shared: Arc<Shared>, zone: Arc<SecondaryZone>) {
             match should_transfer(&zone).await {
                 Ok(Some((primary, socket))) => {
                     // RFC 9103 §6.3.1: Reuse the checked socket when the Zone lock is available.
-                    if let Err(error) =
-                        transfer_on_connection(&shared, &zone, primary, socket, None).await
-                    {
-                        pharos_server::logging::log(
+                    match transfer_on_connection(&shared, &zone, primary, socket, None).await {
+                        Ok(()) => continue 'restart,
+                        Err(error) => pharos_server::logging::log(
                             "WARN",
                             "secondary",
                             &format!("Transfer {}: {error}", zone.config.apex),
-                        );
-                        retry_active = true;
-                        continue;
+                        ),
                     }
                 }
                 // RFC 1034 §4.3.5: A successful unchanged SOA check renews this secondary copy.
-                Ok(None) => zone.expired.store(false, Ordering::Relaxed),
-                Err(error) => {
-                    pharos_server::logging::log(
-                        "WARN",
-                        "secondary",
-                        &format!("SOA check {}: {error}", zone.config.apex),
-                    );
-                    retry_active = true;
-                    continue;
+                Ok(None) => {
+                    zone.expired.store(false, Ordering::Relaxed);
+                    continue 'restart;
                 }
+                Err(error) => pharos_server::logging::log(
+                    "WARN",
+                    "secondary",
+                    &format!("SOA check {}: {error}", zone.config.apex),
+                ),
             }
-            continue 'restart;
+            // RFC 1034 §4.3.5: start the next check RETRY seconds after this failure.
+            retry_active = true;
+            next = tokio::time::Instant::now() + retry;
         }
     }
 }

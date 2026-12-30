@@ -1735,3 +1735,136 @@ async fn invalid_catalog_transfer_retains_zone_but_regular_zone_accepts_it() {
         primary.await.unwrap();
     }
 }
+
+// An open blocking task stops the paused clock from advancing on its own while sockets are idle.
+fn hold_clock() -> std::sync::mpsc::Sender<()> {
+    let (hold, held) = std::sync::mpsc::channel();
+    tokio::task::spawn_blocking(move || held.recv());
+    hold
+}
+
+async fn advance(seconds: u64) {
+    tokio::time::advance(std::time::Duration::from_secs(seconds)).await;
+}
+
+/// The next connection from the Secondary, stepping the clock past the zero test jitter.
+async fn connection(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+    let started = std::time::Instant::now();
+    for step in 0.. {
+        tokio::select! {
+            biased;
+            accepted = listener.accept() => return accepted.unwrap().0,
+            () = tokio::task::yield_now() => {}
+        }
+        if step < 5 {
+            tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the Secondary did not connect"
+        );
+    }
+    unreachable!()
+}
+
+async fn assert_no_connection(listener: &tokio::net::TcpListener) {
+    for _ in 0..5 {
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("the Secondary connected early"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+}
+
+/// Answer one Query on `socket` with apex records of `types`.
+async fn respond(socket: &mut tokio::net::TcpStream, flags: u16, types: &[Type], soa: [u32; 5]) {
+    use pharos_proto::{Message, MessageBuilder, Section};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut input = vec![0; usize::from(socket.read_u16().await.unwrap())];
+    socket.read_exact(&mut input).await.unwrap();
+    let query = Message::parse(&input).unwrap();
+    let question = query.questions().next().unwrap();
+    let mut rdata = vec![0, 0];
+    for value in soa {
+        rdata.extend_from_slice(&value.to_be_bytes());
+    }
+    let mut output = Vec::with_capacity(512);
+    let mut builder = MessageBuilder::new(&mut output, 512, query.id(), flags).unwrap();
+    builder
+        .question(question.name, question.qtype, question.qclass)
+        .unwrap();
+    for &rtype in types {
+        let rdata = if rtype == Type::NS { &[0][..] } else { &rdata };
+        builder
+            .record(Section::Answer, question.name, rtype, Class::IN, 60, rdata)
+            .unwrap();
+    }
+    let _ = builder.finish();
+    socket.write_u16(output.len() as u16).await.unwrap();
+    socket.write_all(&output).await.unwrap();
+}
+
+const NOERROR: u16 = 0x8400;
+const REFUSED: u16 = 0x8405;
+const ZONE: &[Type] = &[Type::SOA, Type::NS, Type::SOA];
+
+async fn closed(mut socket: tokio::net::TcpStream) {
+    use tokio::io::AsyncReadExt;
+    assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+}
+
+/// Refuse the next connection's Query and wait for the Secondary to give up on it.
+async fn refuse(listener: &tokio::net::TcpListener, soa: [u32; 5]) {
+    let mut socket = connection(listener).await;
+    respond(&mut socket, REFUSED, &[], soa).await;
+    closed(socket).await;
+    assert_no_connection(listener).await;
+}
+
+/// Start the refresh loop and serve its first transfer.
+async fn running_secondary(
+    soa: [u32; 5],
+) -> (
+    tokio::net::TcpListener,
+    Arc<Shared>,
+    Arc<SecondaryZone>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let zone = Arc::new(plain_zone(listener.local_addr().unwrap()));
+    let (shared, _, _) = catalog_shared();
+    shared.zones.store(Arc::new(vec![Arc::clone(&zone)]));
+    let task = tokio::spawn(update::run(Arc::clone(&shared), Arc::clone(&zone)));
+    respond(&mut connection(&listener).await, NOERROR, ZONE, soa).await;
+    while zone.current.load().is_none() {
+        tokio::task::yield_now().await;
+    }
+    (listener, shared, zone, task)
+}
+
+// RFC 1035 §3.3.13: RETRY elapses after a failed refresh before it is retried.
+#[tokio::test(start_paused = true)]
+async fn retry_waits_one_interval_after_each_failed_check() {
+    let _clock = hold_clock();
+    let soa = [1, 3600, 600, 86400, 60];
+    for notify in [false, true] {
+        let (listener, _, zone, task) = running_secondary(soa).await;
+        if notify {
+            advance(1000).await;
+            *zone.notify_source.lock().unwrap() = Some(listener.local_addr().unwrap());
+            zone.notify.notify_one();
+        } else {
+            advance(3600).await;
+        }
+        refuse(&listener, soa).await;
+        for _ in 0..2 {
+            advance(599).await;
+            assert_no_connection(&listener).await;
+            advance(1).await;
+            refuse(&listener, soa).await;
+        }
+        task.abort();
+    }
+}
