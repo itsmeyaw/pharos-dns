@@ -144,6 +144,7 @@
 
 - [grpc Plugin notes](../crates/pharos-plugins/src/grpc/README.md)
 - `grpc` TOs follow CoreDNS `HostPortOrFile`, including schemes and file nameservers that only fail at the first Query. A service-name port such as `:domain` fails the call, where grpc-go dials it. AD is cleared on replies (RFC 4035 §4.6), CoreDNS preserves it.
+- `grpc` handles EDNS Client Subnet where CoreDNS passes it through: unsigned Queries are sent with SCOPE PREFIX-LENGTH 0 and without edns-tcp-keepalive, REFUSED ECS Queries are retried without ECS, and replies with mismatched ECS are discarded (RFC 7871 §§6, 7.3, 11.2). An IPv6 zone is not sent in `:authority` (RFC 9844 §6).
 
 ## grpc_server
 
@@ -577,8 +578,8 @@
 - A rewritten CNAME Response takes the final lookup's 12-bit RCODE; CoreDNS v1.15.0 keeps the first Response's RCODE (RFC 6604 §3; RFC 6891 §6.1.3).
 - `tolerate-unready-endpoints=true` enables ordinary Service endpoint answers/transfers; ServiceImport endpoints ignore the annotation (KEP-752; conf/k8s #103).
 - Malformed multicluster names such as `bad..zone` are rejected; CoreDNS accepts and drops the malformed token (conf/k8s #103).
-- `forward` clamps `max_connect_attempts` to 1–3 per upstream/transport; zero means one. Unsigned ECS Queries reserve one attempt for the RFC 7871 §7.1.3 retry. Configured three therefore allows only two ECS-bearing attempts (RFC 9520 §3.1; CoreDNS default is `2n`).
+- `forward` clamps `max_connect_attempts` to 1–3 per upstream/transport; zero means one. Unsigned ECS Queries reserve one attempt for the RFC 7871 §7.3 retry. Configured three therefore allows only two ECS-bearing attempts (RFC 9520 §3.1; CoreDNS default is `2n`).
 - Mismatched upstream responses are discarded; if no valid response arrives, clients receive SERVFAIL rather than FORMERR (RFC 1035 §4.1.1).
-- ECS response FAMILY/SOURCE/ADDRESS are validated, longer SCOPE is accepted, outgoing SCOPE is zero, and REFUSED retries without ECS. TSIG-signed Queries are not rewritten and do not receive the ECS retry (RFC 7871 §§6,7.1.3,7.3; RFC 7828 §3.2.1).
+- ECS response FAMILY/SOURCE/ADDRESS are validated, longer SCOPE is accepted, outgoing SCOPE is zero, and REFUSED retries without ECS. TSIG-signed Queries are not rewritten and do not receive the ECS retry; SIG(0)-signed Queries do not receive the retry either (RFC 7871 §§6,7.1.3,7.3; RFC 7828 §3.2.1; RFC 2931 §3.1).
 - Cross-section repeated RRsets are relayed unchanged because RFC 2181 §5.5 is SHOULD NOT. Mixed-TTL RRsets are normalized to their lowest TTL.
 - UDP source sockets remain pooled and reuse ports for warmed zero-allocation forwarding; unpredictable source-port rotation remains deferred to issue #109 (RFC 5452 §9.2).

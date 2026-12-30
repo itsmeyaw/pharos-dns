@@ -13,11 +13,13 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
-use hyper::{HeaderMap, Request, Response, body::Incoming, service::service_fn};
+use hyper::{HeaderMap, Request, Response, Uri, body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use pharos_corefile::{configure, parse};
 use pharos_plugins::{Chain, directives, servers_with_registry};
-use pharos_proto::{Class, Message, MessageBuilder, Name, NameRef, Type};
+use pharos_proto::{
+    Class, EdnsOption, Message, MessageBuilder, Name, NameRef, TsigAlgorithm, TsigKey, Type,
+};
 use pharos_server::{
     Action, Handler, Lifecycle, ListenerKey, ListenerRegistry, Phase, Protocol, Transport,
     grpc::{self, FramePrefix},
@@ -49,7 +51,7 @@ enum Reply {
 }
 
 type Script = Arc<dyn Fn(&[u8]) -> Reply + Send + Sync>;
-type Seen = Arc<Mutex<Vec<(String, HeaderMap)>>>;
+type Seen = Arc<Mutex<Vec<(Uri, HeaderMap)>>>;
 
 struct Stub {
     address: SocketAddr,
@@ -130,9 +132,7 @@ where
         let (script, calls, seen) = (script.clone(), calls.clone(), seen.clone());
         async move {
             let (parts, body) = request.into_parts();
-            seen.lock()
-                .unwrap()
-                .push((parts.uri.path().to_owned(), parts.headers));
+            seen.lock().unwrap().push((parts.uri, parts.headers));
             let body = body.collect().await.unwrap().to_bytes();
             calls.fetch_add(1, Ordering::SeqCst);
             let header = grpc::parse_header(&body).unwrap().unwrap();
@@ -149,7 +149,11 @@ where
         .await;
 }
 
-async fn start(script: impl Fn(&[u8]) -> Reply + Send + Sync + 'static, tls: bool) -> Stub {
+async fn start(
+    listen: &str,
+    script: impl Fn(&[u8]) -> Reply + Send + Sync + 'static,
+    tls: bool,
+) -> Stub {
     let script: Script = Arc::new(script);
     let acceptor = tls.then(|| {
         ServerTls::load(&ServerOptions {
@@ -163,7 +167,7 @@ async fn start(script: impl Fn(&[u8]) -> Reply + Send + Sync + 'static, tls: boo
         .with_alpn(grpc::ALPN)
         .acceptor()
     });
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind(listen).await.unwrap();
     let stub = Stub {
         address: listener.local_addr().unwrap(),
         calls: Arc::default(),
@@ -205,7 +209,7 @@ async fn start(script: impl Fn(&[u8]) -> Reply + Send + Sync + 'static, tls: boo
 
 // RFC 9113 §3.3: a cleartext HTTP/2 connection uses prior knowledge and the connection preface.
 async fn stub(script: impl Fn(&[u8]) -> Reply + Send + Sync + 'static) -> Stub {
-    start(script, false).await
+    start("127.0.0.1:0", script, false).await
 }
 
 fn query(name: &str, qtype: Type) -> Vec<u8> {
@@ -230,11 +234,11 @@ fn front(corefile: &str) -> (impl Handler, Registry, Lifecycle) {
     (servers.drain().next().unwrap().1, registry, lifecycle)
 }
 
-async fn ask_type(server: &impl Handler, name: &str, qtype: Type) -> Vec<u8> {
+async fn ask_wire(server: &impl Handler, query: &[u8]) -> Vec<u8> {
     let mut response = Vec::with_capacity(65535);
     assert_eq!(
         Box::pin(server.handle(
-            &query(name, qtype),
+            query,
             "127.0.0.1:1234".parse().unwrap(),
             Protocol::Udp,
             &mut response
@@ -243,6 +247,10 @@ async fn ask_type(server: &impl Handler, name: &str, qtype: Type) -> Vec<u8> {
         Action::Respond
     );
     response
+}
+
+async fn ask_type(server: &impl Handler, name: &str, qtype: Type) -> Vec<u8> {
+    ask_wire(server, &query(name, qtype)).await
 }
 
 async fn ask(server: &impl Handler, name: &str) -> Vec<u8> {
@@ -287,8 +295,8 @@ async fn the_call_names_the_service_method_and_a_deadline() {
     let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
     ask(&server, "www.example.org.").await;
     let seen = upstream.seen.lock().unwrap();
-    let (path, headers) = &seen[0];
-    assert_eq!(path, "/coredns.dns.DnsService/Query");
+    let (uri, headers) = &seen[0];
+    assert_eq!(uri.path(), "/coredns.dns.DnsService/Query");
     assert_eq!(headers["content-type"], "application/grpc");
     assert_eq!(headers["te"], "trailers");
     // CoreDNS v1.15.0 plugin/grpc/grpc.go ServeDNS: the call carries the 5 second deadline.
@@ -598,7 +606,7 @@ async fn shutdown_closes_the_connection() {
 // RFC 9113 §3.2, RFC 8310 §8.1, RFC 5280 §6.1, RFC 9525 §6: negotiate h2, verify certificate.
 #[tokio::test]
 async fn tls_verifies_the_upstream_with_the_configured_name_and_roots() {
-    let upstream = start(echo, true).await;
+    let upstream = start("127.0.0.1:0", echo, true).await;
     let to = upstream.address.to_string();
     let ca = format!("{FIXTURES}/ca.pem");
     let (server, _, _) = front(&grpc_block(
@@ -759,4 +767,254 @@ async fn the_pharos_grpc_listener_answers() {
         assert!(!from_whoami(&response));
     }
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+// A Query whose OPT holds `options`.
+fn with_options(options: &[u8]) -> Vec<u8> {
+    let mut wire = query("www.example.org.", Type::A);
+    wire[11] = 1;
+    wire.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, options.len() as u8]);
+    wire.extend_from_slice(options);
+    wire
+}
+
+// RFC 7871 §6: FAMILY 1, SOURCE PREFIX-LENGTH 24, SCOPE PREFIX-LENGTH 8, ADDRESS 192.0.2.
+const ECS: &[u8] = &[0, 8, 0, 7, 0, 1, 24, 8, 192, 0, 2];
+
+fn ecs_of(wire: &[u8]) -> Option<(u8, u8)> {
+    let message = Message::parse(wire).unwrap();
+    let opt = message.opt()?;
+    opt.options().iter().find_map(|option| match option {
+        EdnsOption::ClientSubnet(subnet) => Some((subnet.source_prefix(), subnet.scope_prefix())),
+        _ => None,
+    })
+}
+
+/// A stub that keeps every Query it gets and answers with `script`.
+async fn recording(
+    script: impl Fn(&[u8]) -> Reply + Send + Sync + 'static,
+) -> (Stub, Arc<Mutex<Vec<Vec<u8>>>>) {
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let seen = queries.clone();
+    let upstream = stub(move |query| {
+        seen.lock().unwrap().push(query.to_vec());
+        script(query)
+    })
+    .await;
+    (upstream, queries)
+}
+
+fn refused(query: &[u8]) -> Reply {
+    let mut wire = query.to_vec();
+    wire[2] |= 0x80;
+    wire[3] |= 5;
+    Reply::Message(wire)
+}
+
+// RFC 7871 §7.3: an Upstream that refuses any Query carrying ECS.
+fn refuses_ecs(query: &[u8]) -> Reply {
+    if ecs_of(query).is_some() {
+        refused(query)
+    } else {
+        echo(query)
+    }
+}
+
+// RFC 7871 §6: Queries carry SCOPE PREFIX-LENGTH 0; RFC 6891 §6.2.6: HTTP/2 manages its own connection.
+#[tokio::test]
+async fn the_upstream_gets_ecs_scope_zero() {
+    let (upstream, queries) = recording(echo).await;
+    let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
+    let keepalive = [0, 11, 0, 0];
+    let response = ask_wire(&server, &with_options(&[ECS, &keepalive].concat())).await;
+    assert_eq!(rcode(&response), 0);
+    let mut expected = with_options(ECS);
+    let scope = expected.len() - 4;
+    expected[scope] = 0;
+    assert_eq!(queries.lock().unwrap()[0], expected);
+}
+
+// RFC 7871 §6: the same after an earlier Plugin modified the Query.
+#[cfg(feature = "plugin-rewrite")]
+#[tokio::test]
+async fn a_rewritten_query_gets_ecs_scope_zero() {
+    let (upstream, queries) = recording(echo).await;
+    let (server, _, _) = front(&format!(
+        ".:0 {{\n rewrite name www.example.org a.example.org\n grpc . {}\n}}",
+        upstream.address
+    ));
+    assert_eq!(rcode(&ask_wire(&server, &with_options(ECS)).await), 0);
+    assert_eq!(ecs_of(&queries.lock().unwrap()[0]), Some((24, 0)));
+}
+
+// RFC 2931 §3.1: SIG(0) covers the Message, so it goes unchanged and gets no retry.
+#[tokio::test]
+async fn a_sig0_query_is_not_altered() {
+    let (upstream, queries) = recording(refused).await;
+    let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
+    let keepalive = [0, 11, 0, 0];
+    let mut wire = with_options(&[ECS, &keepalive].concat());
+    wire[11] = 2;
+    // A SIG RR at the root, class ANY, Type Covered 0: 18 fixed octets, the root signer, a signature.
+    wire.extend_from_slice(&[0, 0, 24, 0, 255, 0, 0, 0, 0, 0, 23]);
+    wire.extend_from_slice(&[0; 19]);
+    wire.extend_from_slice(&[1; 4]);
+    assert_eq!(rcode(&ask_wire(&server, &wire).await), 5);
+    assert_eq!(*queries.lock().unwrap(), [wire]);
+}
+
+// RFC 8945 §5.5: the MAC covers the OPT, so a signed Query goes unchanged.
+#[tokio::test]
+async fn a_signed_query_is_not_altered() {
+    let (upstream, queries) = recording(refused).await;
+    let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
+    let mut wire = with_options(ECS);
+    let key = TsigKey::new(
+        "key.example.".parse().unwrap(),
+        TsigAlgorithm::Sha256,
+        b"secret",
+    );
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    key.sign(&mut wire, now, 300, None).unwrap();
+    assert_eq!(rcode(&ask_wire(&server, &wire).await), 5);
+    assert_eq!(*queries.lock().unwrap(), [wire]);
+}
+
+// RFC 7871 §7.3: retry a REFUSED ECS Query without ECS.
+#[tokio::test]
+async fn a_refused_ecs_query_is_retried_without_ecs() {
+    let (upstream, queries) = recording(refuses_ecs).await;
+    let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
+    let response = ask_wire(&server, &with_options(ECS)).await;
+    assert_eq!(rcode(&response), 0);
+    let queries = queries.lock().unwrap();
+    assert_eq!(queries.len(), 2);
+    assert_eq!(queries[1], with_options(&[]));
+}
+
+// RFC 7871 §§7.1.2, 7.3: SOURCE PREFIX-LENGTH 0 holds no address, and the retry adds none.
+#[tokio::test]
+async fn a_refused_source_zero_query_is_retried_with_no_address() {
+    let (upstream, queries) = recording(refuses_ecs).await;
+    let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
+    // FAMILY 1, SOURCE and SCOPE PREFIX-LENGTH 0, no ADDRESS octets.
+    let opted_out = with_options(&[0, 8, 0, 4, 0, 1, 0, 0]);
+    assert_eq!(rcode(&ask_wire(&server, &opted_out).await), 0);
+    assert_eq!(*queries.lock().unwrap(), [opted_out, with_options(&[])]);
+}
+
+// RFC 7871 §7.3: the same for ECS an earlier Plugin added.
+#[cfg(feature = "plugin-rewrite")]
+#[tokio::test]
+async fn ecs_added_by_rewrite_is_retried_without_it() {
+    let (upstream, queries) = recording(refuses_ecs).await;
+    let (server, _, _) = front(&format!(
+        ".:0 {{\n rewrite edns0 subnet set 24 56\n grpc . {}\n}}",
+        upstream.address
+    ));
+    assert_eq!(rcode(&ask(&server, "www.example.org.").await), 0);
+    let queries = queries.lock().unwrap();
+    assert_eq!(queries.len(), 2);
+    assert!(ecs_of(&queries[0]).is_some());
+    assert!(ecs_of(&queries[1]).is_none());
+}
+
+// RFC 7871 §7.3: a retry that fails leaves the REFUSED Response as the answer.
+#[tokio::test]
+async fn a_failed_ecs_retry_keeps_the_refused_reply() {
+    let upstream = stub(|query| match ecs_of(query) {
+        Some(_) => refused(query),
+        None => Reply::Status(14),
+    })
+    .await;
+    let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
+    let response = ask_wire(&server, &with_options(ECS)).await;
+    assert_eq!(rcode(&response), 5);
+    // The first reply, which echoes the ECS sent; the retry sent none.
+    assert_eq!(ecs_of(&response), Some((24, 0)));
+    assert_eq!(upstream.calls(), 2);
+}
+
+// RFC 7871 §§7.3, 11.2: a Response whose FAMILY, SOURCE PREFIX-LENGTH or ADDRESS differ is discarded.
+#[tokio::test]
+async fn a_reply_with_another_ecs_is_discarded() {
+    // Offsets from the end of the echoed Query: FAMILY, SOURCE PREFIX-LENGTH, ADDRESS.
+    for (from_end, value) in [(6, 2), (5, 16), (1, 3)] {
+        let other = stub(move |query| {
+            let mut wire = query.to_vec();
+            wire[2] |= 0x80;
+            let at = wire.len() - from_end;
+            wire[at] = value;
+            if from_end == 6 {
+                // FAMILY 2 keeps the ADDRESS octets valid.
+                assert_eq!(wire[at - 1], 0);
+            }
+            Reply::Message(wire)
+        })
+        .await;
+        let good = stub(echo).await;
+        let (server, _, _) = front(&grpc_block(
+            &format!("{} {}", other.address, good.address),
+            " policy sequential",
+        ));
+        let response = ask_wire(&server, &with_options(ECS)).await;
+        assert_eq!(rcode(&response), 0, "{from_end}");
+        assert_eq!((other.calls(), good.calls()), (1, 1), "{from_end}");
+        let (server, _, _) = front(&grpc_block(&other.address.to_string(), ""));
+        let response = ask_wire(&server, &with_options(ECS)).await;
+        assert_eq!(rcode(&response), 2, "{from_end}");
+    }
+}
+
+// RFC 7871 §11.2: ECS in a Response to a Query without it matches nothing.
+#[tokio::test]
+async fn unsolicited_ecs_is_discarded() {
+    let upstream = stub(|_| {
+        let mut wire = with_options(ECS);
+        wire[2] |= 0x80;
+        Reply::Message(wire)
+    })
+    .await;
+    let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
+    assert_eq!(rcode(&ask(&server, "www.example.org.").await), 2);
+    let response = ask_wire(&server, &with_options(&[])).await;
+    assert_eq!(rcode(&response), 2);
+}
+
+// RFC 7871 §§7.2.2, 7.3: a SCOPE longer than SOURCE, or no ECS at all, is relayed.
+#[tokio::test]
+async fn a_matching_or_absent_ecs_reply_is_the_answer() {
+    let scoped = stub(|query| {
+        let mut wire = query.to_vec();
+        wire[2] |= 0x80;
+        let at = wire.len() - 4;
+        wire[at] = 32;
+        Reply::Message(wire)
+    })
+    .await;
+    let bare = stub(|_| {
+        let mut wire = with_options(&[]);
+        wire[2] |= 0x80;
+        Reply::Message(wire)
+    })
+    .await;
+    for upstream in [&scoped, &bare] {
+        let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
+        assert_eq!(rcode(&ask_wire(&server, &with_options(ECS)).await), 0);
+    }
+}
+
+// RFC 9844 §6, RFC 4007 §11.2: the zone identifier is local and is not sent in `:authority`.
+#[tokio::test]
+async fn the_authority_omits_the_zone_id() {
+    let upstream = start("[::1]:0", echo, false).await;
+    let port = upstream.address.port();
+    // Interface index 1 is the loopback.
+    let (server, _, _) = front(&grpc_block(&format!("[::1%1]:{port}"), ""));
+    assert_eq!(rcode(&ask(&server, "www.example.org.").await), 0);
+    let seen = upstream.seen.lock().unwrap();
+    assert_eq!(
+        seen[0].0.authority().unwrap().as_str(),
+        format!("[::1]:{port}")
+    );
 }
