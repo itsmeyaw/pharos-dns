@@ -1,35 +1,53 @@
 use std::{
     cell::RefCell,
     io::{self, IoSlice, IoSliceMut},
-    net::SocketAddr,
-    os::fd::AsRawFd,
+    net::IpAddr,
+    os::fd::{AsRawFd, RawFd},
     sync::Arc,
 };
 
-use nix::sys::socket::{MsgFlags, MultiHeaders, SockaddrStorage, recvmmsg, sendmmsg};
+use nix::{
+    cmsg_space,
+    sys::socket::{ControlMessage, MsgFlags, MultiHeaders, SockaddrStorage, recvmmsg, sendmmsg},
+};
 use tokio::{io::Interest, net::UdpSocket, sync::watch, task::JoinHandle};
 
-use crate::Handler;
+use crate::{
+    Handler,
+    udp_source::{Reply, destination, socket_address},
+};
 
 const BATCH: usize = 16;
 // RFC 5625 §4.4.3: Receive up to 65,535 octets, exceeding the 4,096-octet requirement.
 const MAX_MESSAGE: usize = 65535;
 
+type Headers<const KINDS: usize> = RefCell<[Option<MultiHeaders<SockaddrStorage>>; KINDS]>;
+
+// recvmmsg(2) writes the name and control lengths back into each header, and nix does not reset
+// them: a header set serves one socket shape (address family, wildcard or bound) only.
 thread_local! {
-    // recvmmsg(2) writes msg_namelen back and nix does not reset it: one header set per family.
-    static RECEIVE: [RefCell<MultiHeaders<SockaddrStorage>>; 2] =
-        std::array::from_fn(|_| RefCell::new(MultiHeaders::preallocate(BATCH, None)));
-    static SEND: RefCell<MultiHeaders<SockaddrStorage>> = RefCell::new(MultiHeaders::preallocate(1, None));
+    static RECEIVE: Headers<4> = const { RefCell::new([const { None }; 4]) };
+    static SEND: Headers<3> = const { RefCell::new([const { None }; 3]) };
 }
 
 fn receive(
     socket: &UdpSocket,
-    ipv6: bool,
+    (ipv6, wildcard): (bool, bool),
     buffers: &mut [Vec<u8>; BATCH],
-    peers: &mut [Option<(usize, SocketAddr)>; BATCH],
+    peers: &mut [Option<(usize, Reply)>; BATCH],
 ) -> io::Result<usize> {
-    RECEIVE.with(|headers| {
-        let headers = &mut *headers[usize::from(ipv6)].borrow_mut();
+    RECEIVE.with_borrow_mut(|headers| {
+        let headers =
+            headers[usize::from(ipv6) * 2 + usize::from(wildcard)].get_or_insert_with(|| {
+                let control = wildcard.then(|| {
+                    if ipv6 {
+                        cmsg_space!(libc::in6_pktinfo)
+                    } else {
+                        cmsg_space!(libc::in_pktinfo)
+                    }
+                });
+                MultiHeaders::preallocate(BATCH, control)
+            });
         let mut slices = buffers.each_mut().map(|buffer| [IoSliceMut::new(buffer)]);
         let messages = recvmmsg(
             socket.as_raw_fd(),
@@ -41,18 +59,16 @@ fn receive(
         .map_err(io::Error::from)?;
         let mut count = 0;
         for message in messages {
-            // RFC 4007 §8: Keep the sockaddr_in6 scope ID of the arrival interface with the peer.
-            let address = message.address.and_then(|address| {
-                address
-                    .as_sockaddr_in()
-                    .map(|v| SocketAddr::from(*v))
-                    .or_else(|| address.as_sockaddr_in6().map(|v| SocketAddr::from(*v)))
-            });
+            let address = message.address.and_then(socket_address);
+            // MSG_CTRUNC cannot happen: one fixed-size message is enabled and the buffer fits it.
+            let source = wildcard
+                .then(|| message.cmsgs().ok()?.find_map(destination))
+                .flatten();
             // POSIX.1-2024 recvmsg: MSG_TRUNC indicates discarded message data.
             peers[count] = if message.flags.contains(MsgFlags::MSG_TRUNC) {
                 None
             } else {
-                address.map(|address| (message.bytes, address))
+                address.map(|peer| (message.bytes, Reply { peer, source }))
             };
             count += 1;
         }
@@ -61,20 +77,54 @@ fn receive(
 }
 
 // RFC 2181 §4.2: Send UDP replies to the source port of the query.
-pub(crate) fn send(socket: &UdpSocket, response: &[u8], peer: SocketAddr) -> io::Result<()> {
+pub(crate) fn send(socket: &UdpSocket, response: &[u8], reply: Reply) -> io::Result<()> {
+    let fd = socket.as_raw_fd();
     let slices = [[IoSlice::new(response)]];
-    let peers = [Some(SockaddrStorage::from(peer))];
+    let peers = [Some(SockaddrStorage::from(reply.peer))];
+    // ip(7), RFC 3542 §6: name the source only; interface 0 leaves the route to the kernel.
+    match reply.source {
+        None => send_one(fd, &slices, peers, 0, || None, &[]),
+        Some(IpAddr::V4(ip)) => {
+            let info = libc::in_pktinfo {
+                ipi_ifindex: 0,
+                ipi_spec_dst: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(ip.octets()),
+                },
+                ipi_addr: libc::in_addr { s_addr: 0 },
+            };
+            let control = || Some(cmsg_space!(libc::in_pktinfo));
+            let messages = [ControlMessage::Ipv4PacketInfo(&info)];
+            send_one(fd, &slices, peers, 1, control, &messages)
+        }
+        Some(IpAddr::V6(ip)) => {
+            let info = libc::in6_pktinfo {
+                ipi6_addr: libc::in6_addr {
+                    s6_addr: ip.octets(),
+                },
+                // RFC 4007 §6: a link-local peer's sin6_scope_id already names the interface.
+                ipi6_ifindex: 0,
+            };
+            let control = || Some(cmsg_space!(libc::in6_pktinfo));
+            let messages = [ControlMessage::Ipv6PacketInfo(&info)];
+            send_one(fd, &slices, peers, 2, control, &messages)
+        }
+    }
+}
+
+// sendmmsg(2) sends the whole control buffer, so each control message size has its own header.
+fn send_one(
+    fd: RawFd,
+    slices: &[[IoSlice; 1]; 1],
+    peers: [Option<SockaddrStorage>; 1],
+    kind: usize,
+    control: fn() -> Option<Vec<u8>>,
+    messages: &[ControlMessage],
+) -> io::Result<()> {
     SEND.with_borrow_mut(|headers| {
+        let headers = headers[kind].get_or_insert_with(|| MultiHeaders::preallocate(1, control()));
         // One message avoids iterating nix's uninitialized send-address results.
-        sendmmsg(
-            socket.as_raw_fd(),
-            headers,
-            &slices,
-            peers,
-            [],
-            MsgFlags::MSG_DONTWAIT,
-        )
-        .map_err(io::Error::from)?;
+        sendmmsg(fd, headers, slices, peers, messages, MsgFlags::MSG_DONTWAIT)
+            .map_err(io::Error::from)?;
         Ok(())
     })
 }
@@ -90,7 +140,8 @@ pub(crate) fn spawn<H: Handler>(
         // Zeroed on the first readable event, not at startup: 64 workers' buffers took ~30 ms to fault in.
         let mut buffers: Option<[Vec<u8>; BATCH]> = None;
         let mut peers = [None; BATCH];
-        let ipv6 = socket.local_addr()?.is_ipv6();
+        let local = socket.local_addr()?;
+        let shape = (local.is_ipv6(), local.ip().is_unspecified());
         let mut slot = None;
         let mut pending = tokio::task::JoinSet::new();
         let mut free = Vec::new();
@@ -116,7 +167,7 @@ pub(crate) fn spawn<H: Handler>(
             let buffers =
                 buffers.get_or_insert_with(|| std::array::from_fn(|_| vec![0; MAX_MESSAGE]));
             let count = match socket.try_io(Interest::READABLE, || {
-                receive(&socket, ipv6, buffers, &mut peers)
+                receive(&socket, shape, buffers, &mut peers)
             }) {
                 Ok(count) => count,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
@@ -130,10 +181,13 @@ pub(crate) fn spawn<H: Handler>(
                 }
             };
             for index in 0..count {
-                if let Some((length, peer)) = peers[index] {
-                    let Some((start, client)) =
-                        crate::udp::proxied(&*handler, &mut proxy, &buffers[index][..length], peer)
-                    else {
+                if let Some((length, reply)) = peers[index] {
+                    let Some((start, client)) = crate::udp::proxied(
+                        &*handler,
+                        &mut proxy,
+                        &buffers[index][..length],
+                        reply.peer,
+                    ) else {
                         continue;
                     };
                     if let Some(cancelled) =
@@ -143,7 +197,7 @@ pub(crate) fn spawn<H: Handler>(
                             Arc::clone(&socket),
                             Arc::clone(&handler),
                             &buffers[index][start..length],
-                            peer,
+                            reply,
                             shutdown.clone(),
                             cancelled,
                             None,
@@ -156,15 +210,17 @@ pub(crate) fn spawn<H: Handler>(
                             .iter_mut()
                             .zip(&buffers[index + 1..count])
                         {
-                            if let Some((size, address)) = *later
-                                && let Some(cancelled) = handler
-                                    .parallel_query(&buffer[..size], crate::canonical_peer(address))
+                            if let Some((size, reply)) = *later
+                                && let Some(cancelled) = handler.parallel_query(
+                                    &buffer[..size],
+                                    crate::canonical_peer(reply.peer),
+                                )
                             {
                                 crate::udp::spawn_parallel(
                                     Arc::clone(&socket),
                                     Arc::clone(&handler),
                                     &buffer[..size],
-                                    address,
+                                    reply,
                                     shutdown.clone(),
                                     cancelled,
                                     None,
@@ -189,7 +245,7 @@ pub(crate) fn spawn<H: Handler>(
                     crate::udp::take_slot(&mut slot, &mut free, &handler, &socket, None);
                     slot.as_mut().unwrap().prepare(
                         &buffers[index][start..length],
-                        (peer, client),
+                        (reply, client),
                         &proxy.tlv,
                         None,
                     );
