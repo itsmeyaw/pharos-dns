@@ -3,8 +3,11 @@ use crate::zone::{
     Zone,
     update::{WKS_HEADER_LEN, WKS_TYPE, same_record_with_rdata_lengths},
 };
-use pharos_proto::{Class, Name, Rcode, Type, zone::ZoneRecord};
-use std::collections::BTreeMap;
+use pharos_proto::{
+    Class, Name, Rcode, Rdata, Type,
+    zone::{ZoneRecord, parse_rdata},
+};
+use std::{collections::BTreeMap, fmt::Write};
 
 // RFC 2136 §§3.2.1–3.2.3, 3.4.1.2: Classify query metatypes for prerequisite and Update checks.
 fn query_metatype(kind: Type) -> bool {
@@ -23,6 +26,42 @@ fn query_metatype(kind: Type) -> bool {
 
 fn known(kind: Type) -> bool {
     super::setup::known(kind)
+}
+
+// RFC 2136 §3.4.1: RDATA an UPDATE stores must be well-formed for its TYPE and must reload.
+fn valid_rdata(record: &ZoneRecord) -> bool {
+    let (kind, data) = (record.rtype, record.rdata.as_slice());
+    // RFC 1035 §3.2.1: RDLENGTH is 16 bits, and expanding compressed names can exceed it.
+    u16::try_from(data.len()).is_ok()
+        && super::wire::validate_names(kind, data).is_ok()
+        && match Rdata::parse(kind, data) {
+            Ok(Rdata::Unknown(..)) => valid_opaque(&record.owner, kind, data),
+            parsed => parsed.is_ok(),
+        }
+}
+
+// RFC 3597 §5: types the typed decoder leaves opaque are held to what a Zone file may state.
+fn valid_opaque(owner: &Name, kind: Type, data: &[u8]) -> bool {
+    match kind {
+        // Names and lengths are already checked by the decoder and the reload check.
+        Type::IPSECKEY | Type::HIP | Type::AMTRELAY => return true,
+        // RFC 1183 §3.2: the ISDN subaddress is optional.
+        Type::ISDN
+            if data
+                .first()
+                .is_some_and(|&len| usize::from(len) + 1 == data.len()) =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    let len = data.len().to_string();
+    let mut hex = String::with_capacity(data.len() * 2);
+    for byte in data {
+        // Writing to a String cannot fail.
+        let _ = write!(hex, "{byte:02x}");
+    }
+    parse_rdata(kind, &[r"\#", &len, &hex], owner).is_ok()
 }
 
 pub(super) fn build_zone(
@@ -155,6 +194,10 @@ pub(super) fn validate_updates(zone: &Zone, records: &[ExpandedRecord]) -> Rcode
         // RFC 7208 §14.1: reject type 99 in UPDATE while retaining seed-zone compatibility.
         if record.rtype == Type::SPF {
             return Rcode::NOTIMP;
+        }
+        // RFC 2136 §§2.5.1, 3.4.1: only an added RR becomes Zone data, so only its RDATA is checked.
+        if record.class == Class::IN && !valid_rdata(record) {
+            return Rcode::FORMERR;
         }
     }
     Rcode::NOERROR

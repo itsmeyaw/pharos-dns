@@ -84,6 +84,8 @@
 - [dynupdate Plugin notes](../pharos-plugins/src/dynupdate/README.md)
 - Seed, stored, and candidate dynamic Zones require apex NS (RFC 2181 §6.1). The server ignores a final-apex-NS deletion (RFC 2136 §3.4.2.4; §2.5.4 defines single-RR deletion syntax).
 - Persistent databases use the pharos-kv format, not bbolt: Pharos converts a bbolt file on first use and keeps the original as `<database>.bbolt.bak`; CoreDNS cannot read the converted file (#93).
+- An UPDATE that adds a record with RDATA malformed for its type, including empty RDATA where the type needs data, gets FORMERR and changes nothing (RFC 2136 §3.4.1; RFC 3596 §2.2; RFC 4025 §2.3; RFC 8777 §4.2.4). Types Pharos does not decode follow the Zone-file rules for `\#` data (RFC 3597 §5), so unknown types, NULL and APL may be empty. CoreDNS accepts empty RDATA for any type. Deletions are unchanged.
+- A database from an earlier version keeps loading and serving empty or short records it stored; remove them with a class ANY RRset deletion. IPSECKEY or AMTRELAY with a wrong gateway or relay length never loaded; startup still fails and now names the record, so recreate the database from a corrected seed. Undefined gateway and relay types now load.
 - Before upgrading a persistent NS-less database:
   1. Back up the database.
   2. Run the previous build and UPDATE to add apex NS; if UPDATE is unavailable, AXFR the full Zone, add apex NS to the export, and recreate the database from it.

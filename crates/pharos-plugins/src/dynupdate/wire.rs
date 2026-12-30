@@ -18,7 +18,7 @@ fn uncompressed_name(data: &[u8], offset: usize) -> io::Result<usize> {
 }
 
 // RFC 1035 §3.3.13: SOA RDATA is two names followed by five 32-bit fields.
-fn validate_names(kind: Type, data: &[u8]) -> io::Result<()> {
+pub(super) fn validate_names(kind: Type, data: &[u8]) -> io::Result<()> {
     if data.is_empty() {
         return Ok(());
     }

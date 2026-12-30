@@ -898,7 +898,7 @@ fn seed_file_and_hardlink_cannot_be_database() {
 }
 
 #[test]
-fn empty_cname_survives_database_restart() {
+fn empty_cname_from_older_database_still_loads() {
     use pharos_proto::{Class, Name, Rcode, Type, zone::ZoneRecord};
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target")
@@ -923,8 +923,6 @@ fn empty_cname_survives_database_restart() {
         Some(&dir),
     )
     .unwrap();
-    let shared = acquire(&config).unwrap();
-    let key: Name = "key.example.org.".parse().unwrap();
     let record = ZoneRecord {
         owner: "empty.example.org.".parse().unwrap(),
         rtype: Type::CNAME,
@@ -932,10 +930,27 @@ fn empty_cname_survives_database_restart() {
         ttl: 60,
         rdata: Vec::new(),
     };
+    let shared = acquire(&config).unwrap();
+    let key: Name = "key.example.org.".parse().unwrap();
+    // RFC 1035 §3.3.1: a CNAME needs its name, so an UPDATE can no longer store an empty one.
     assert_eq!(
-        shared.transact(&config, &key, &[], &[record]).unwrap().0,
-        Rcode::NOERROR
+        shared
+            .transact(&config, &key, &[], std::slice::from_ref(&record))
+            .unwrap()
+            .0,
+        Rcode::FORMERR
     );
+    // Older versions did, and their databases must keep loading.
+    let mut records = shared.current.load().records().to_vec();
+    records.push(record);
+    shared
+        .db
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .commit(&super::zone_ops(&config.origin, &records).unwrap())
+        .unwrap();
     drop(shared);
     std::fs::remove_file(dir.join("seed")).unwrap();
     let zone = validate(&config).unwrap();
@@ -1465,6 +1480,66 @@ fn record(owner: &str, kind: pharos_proto::Type, rdata: &[u8]) -> pharos_proto::
         class: pharos_proto::Class::IN,
         ttl: 60,
         rdata: rdata.to_vec(),
+    }
+}
+
+// RFC 2136 §3.5: an accepted UPDATE is durable, so whatever it stores must load again.
+#[test]
+fn every_accepted_record_reloads() {
+    use pharos_proto::{Rcode, Type};
+    let config = example_config("");
+    let key: pharos_proto::Name = "key.example.org.".parse().unwrap();
+    let mut payloads: Vec<Vec<u8>> = (0..=48).map(|len| vec![0; len]).collect();
+    payloads.extend([
+        vec![1, b'a'],
+        vec![0, 1, b'a', b'b'],
+        vec![0, 0, 0, 0, 0, 1, 0, 1, 0x40],
+        [vec![0, 0, 0, 0, 0, 0, 0, 0], vec![0; 12]].concat(),
+        vec![1, 4, 2, 9, 0],
+        vec![1, 4, 2, 0, 0x81],
+        vec![10, 4, 9],
+    ]);
+    // SOA needs the apex and a nonzero serial.
+    let mut soa = vec![0; 22];
+    soa[5] = 2;
+    for number in (1..=261).chain([32768, 32769, 65280]) {
+        let kind = Type(number);
+        let mut accepted = 0;
+        for data in payloads.iter().chain([&soa]) {
+            let owner = if kind == Type::SOA {
+                "example.org."
+            } else {
+                "t.example.org."
+            };
+            let shared = super::Shared::memory(Arc::new(base_zone()));
+            let update = record(owner, kind, data);
+            let (code, changed) = shared
+                .transact(&config, &key, &[], std::slice::from_ref(&update))
+                .unwrap();
+            if code != Rcode::NOERROR || !changed {
+                continue;
+            }
+            accepted += 1;
+            let bytes = super::wire::encode(shared.current.load().records()).unwrap();
+            let loaded = super::zone_from(b"example.org.", &bytes, &config)
+                .unwrap_or_else(|error| panic!("{kind} {data:?}: {error}"));
+            assert_eq!(loaded.records(), shared.current.load().records(), "{kind}");
+        }
+        let updatable = setup::known(kind)
+            && !setup::unsupported(kind)
+            && !matches!(
+                kind,
+                Type::ANY
+                    | Type::AXFR
+                    | Type::IXFR
+                    | Type::MAILA
+                    | Type::MAILB
+                    | Type::OPT
+                    | Type::TKEY
+                    | Type::TSIG
+                    | Type::SPF
+            );
+        assert_eq!(accepted > 0, updatable, "{kind}");
     }
 }
 
