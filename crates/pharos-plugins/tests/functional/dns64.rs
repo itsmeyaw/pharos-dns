@@ -1386,3 +1386,99 @@ async fn a_cname_loop_inside_one_response_is_a_server_failure() {
     assert_eq!(asked.message().rcode(), Rcode::SERVFAIL);
     assert_eq!(asked.lookups.len(), 2);
 }
+
+fn a_8888(name: &str, _: Type) -> (u64, Reply) {
+    assert_eq!(name, "a.example.");
+    (
+        0,
+        Reply::Wire(0, vec![an("a.example.", Type::A, &[8, 8, 8, 8])]),
+    )
+}
+
+// RFC 6147 §§5.1.2–5.1.3: SERVFAIL, also without a wire Response, is an empty AAAA answer.
+#[tokio::test]
+async fn an_unanswered_server_failure_is_synthesized() {
+    let asked = ask(
+        "dns64",
+        |name, qtype| match qtype {
+            Type::AAAA => (0, Reply::Unanswered(Rcode::SERVFAIL)),
+            _ => a_8888(name, qtype),
+        },
+        "a.example.",
+        Type::AAAA,
+    )
+    .await;
+    assert_eq!(asked.message().rcode(), Rcode::NOERROR);
+    assert_eq!(asked.message().flags() & 0x0480, 0x0080);
+    assert_eq!(asked.answers()[0].2, WKP_8888);
+}
+
+#[tokio::test]
+async fn a_local_refusal_or_bad_query_starts_no_a_lookup() {
+    for script in [
+        (|_, _| (0, Reply::Unanswered(Rcode::REFUSED))) as Script,
+        |_, _| (0, Reply::Unanswered(Rcode::FORMERR)),
+        |_, _| (0, Reply::Unanswered(Rcode::NOTIMP)),
+    ] {
+        let asked = ask("dns64", script, "a.example.", Type::AAAA).await;
+        assert_ne!(asked.message().rcode(), Rcode::NOERROR);
+        assert_eq!(asked.lookups.len(), 1);
+    }
+}
+
+// RFC 6147 §5.1.6: after a failed AAAA lookup an empty A answer is the basis of the Response.
+#[tokio::test]
+async fn an_empty_a_answer_replaces_a_failed_aaaa_answer() {
+    for script in [
+        (|_, qtype| match qtype {
+            Type::AAAA => (0, Reply::Unanswered(Rcode::SERVFAIL)),
+            _ => (0, Reply::Wire(0, vec![soa("example.")])),
+        }) as Script,
+        |_, qtype| match qtype {
+            Type::AAAA => (0, Reply::Wire(2, vec![])),
+            _ => (0, Reply::Wire(0, vec![soa("example.")])),
+        },
+    ] {
+        let asked = ask("dns64", script, "a.example.", Type::AAAA).await;
+        assert_eq!(asked.message().rcode(), Rcode::NOERROR);
+        assert_eq!(asked.message().answer_count(), 0);
+        assert_eq!(asked.message().authority_count(), 1);
+    }
+}
+
+// RFC 6147 §5.1.3: a timeout is a server failure; the A lookup gets only the time that is left.
+#[tokio::test(start_paused = true)]
+async fn a_failed_aaaa_lookup_and_its_a_lookup_stay_inside_five_seconds() {
+    for (script, lookups, seconds, rcode) in [
+        (
+            (|_, _| (5, Reply::Unanswered(Rcode::SERVFAIL))) as Script,
+            1,
+            5,
+            Rcode::SERVFAIL,
+        ),
+        (
+            |name, qtype| match qtype {
+                Type::AAAA => (1, Reply::Unanswered(Rcode::SERVFAIL)),
+                _ => (60, a_8888(name, qtype).1),
+            },
+            2,
+            5,
+            Rcode::SERVFAIL,
+        ),
+        (
+            |name, qtype| match qtype {
+                Type::AAAA => (4, Reply::Wire(2, vec![])),
+                _ => a_8888(name, qtype),
+            },
+            2,
+            4,
+            Rcode::NOERROR,
+        ),
+    ] {
+        let start = tokio::time::Instant::now();
+        let asked = ask("dns64", script, "a.example.", Type::AAAA).await;
+        assert_eq!(start.elapsed().as_secs(), seconds);
+        assert_eq!(asked.lookups.len(), lookups);
+        assert_eq!(asked.message().rcode(), rcode);
+    }
+}

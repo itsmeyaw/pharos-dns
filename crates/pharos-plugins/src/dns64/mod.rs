@@ -8,6 +8,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use pharos_corefile::{Cursor, Error};
@@ -15,6 +16,11 @@ use pharos_proto::{
     Class, Message, MessageBuilder, NameRef, Opcode, Rcode, Rdata, Record, Section, Type,
 };
 use pharos_server::{Context, Error as ServerError, Next, Outcome, Plugin, Protocol};
+use tokio::time::{Instant, timeout_at};
+
+// RFC 1034 §5.2.3: after a failed lookup, further ones end this long after it started; the failed
+// one is timed by its own Plugin, and five seconds is also the `forward` Query deadline.
+const FAILURE_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub struct Dns64 {
@@ -93,6 +99,15 @@ fn parse_prefix(cursor: &Cursor<'_>, value: &str) -> Result<([u8; 16], u8), Erro
             crate::rfc6052::PrefixError::ReservedOctet => "invalid dns64 reserved octet",
         })
     })
+}
+
+/// Runs a Self Lookup, or returns `None` when the deadline passes first.
+async fn within<T>(deadline: Option<Instant>, lookup: impl Future<Output = T>) -> Option<T> {
+    match deadline {
+        None => Some(lookup.await),
+        Some(deadline) if Instant::now() < deadline => timeout_at(deadline, lookup).await.ok(),
+        Some(_) => None,
+    }
 }
 
 // RFC 6147 §5.1.4: IPv4-mapped AAAA records do not suppress DNS64 synthesis.
@@ -241,22 +256,31 @@ impl Plugin for Dns64 {
             return next.run(cx).await;
         }
         // RFC 6147 §5.1: retrieve existing non-synthetic AAAA data before synthesis.
+        let start = Instant::now();
         let outcome = next.run(cx).await;
-        if outcome != Outcome::Response {
-            return outcome;
-        }
-        let original = match Message::parse(cx.response) {
-            Ok(message) => message,
-            Err(_) => return Outcome::Error(ServerError::InvalidQuery),
+        let original = match outcome {
+            Outcome::Response => match Message::parse(cx.response) {
+                Ok(message) => Some(message),
+                Err(_) => return Outcome::Error(ServerError::InvalidQuery),
+            },
+            // RFC 6147 §§5.1.2–5.1.3: SERVFAIL, from a timeout too, counts as an empty AAAA answer.
+            // A refusal or a rejected Query is a local verdict and starts no more work.
+            Outcome::Unanswered(Rcode::SERVFAIL) => None,
+            _ => return outcome,
         };
-        let original_flags = original.flags();
-        // RFC 6147 §5.1.1: return existing AAAA data without synthesis by default.
+        let original_flags = original.map(|message| message.flags());
+        let failed = original.is_none_or(|message| message.rcode() != Rcode::NOERROR);
         // RFC 6147 §5.1.2: NXDOMAIN remains a name error even when signatures are expired.
-        if original.rcode() == Rcode::NXDOMAIN {
+        if original.is_some_and(|message| message.rcode() == Rcode::NXDOMAIN) {
             return outcome;
         }
-        if !self.translate_all && has_usable_aaaa(&original) {
-            if has_excluded_aaaa(&original) {
+        // RFC 6147 §5.1.1: return existing AAAA data without synthesis by default.
+        if let Some(message) = original
+            && !failed
+            && !self.translate_all
+            && has_usable_aaaa(&message)
+        {
+            if has_excluded_aaaa(&message) {
                 // RFC 1035 §4.1.4: Snapshot this rare path before re-encoding compression pointers.
                 let original_wire = cx.response.clone();
                 return match filter_excluded_aaaa(cx, &original_wire) {
@@ -268,22 +292,29 @@ impl Plugin for Dns64 {
         }
         // RFC 6147 §5.1.7: cap synthesized TTL at the negative SOA TTL or 600 seconds.
         let soa_ttl = original
-            .authorities()
-            .filter(|rr| rr.rtype == Type::SOA)
-            .last()
+            .and_then(|message| {
+                message
+                    .authorities()
+                    .filter(|rr| rr.rtype == Type::SOA)
+                    .last()
+            })
             .map_or(600, |rr| rr.ttl);
+        let excluded = original.is_some_and(|message| has_excluded_aaaa(&message));
+        let deadline = failed.then(|| start + FAILURE_BUDGET);
         // RFC 6147 §5.1.6: Retrieve A records when the AAAA lookup provides no usable AAAA answer.
-        let mut lookup = match cx.self_lookup_ref(question.name, Type::A).await {
-            Ok(wire) => wire,
-            Err(error) => return Outcome::Error(error),
+        let mut lookup = match within(deadline, cx.self_lookup_ref(question.name, Type::A)).await {
+            Some(Ok(wire)) => wire,
+            Some(Err(error)) => return Outcome::Error(error),
+            None => return outcome,
         };
         let mut response = match Message::parse(&lookup) {
             Ok(message) => message,
             Err(_) => return Outcome::Error(ServerError::InvalidQuery),
         };
         // RFC 6147 §5.4: if the successful A lookup is empty, return the original AAAA response.
-        if response.rcode() == Rcode::NOERROR && response.answer_count() == 0 {
-            if has_excluded_aaaa(&original) {
+        // RFC 6147 §5.1.6: after a failed AAAA lookup the empty A answer is the basis instead.
+        if !failed && response.rcode() == Rcode::NOERROR && response.answer_count() == 0 {
+            if excluded {
                 // RFC 1035 §4.1.4: Snapshot this rare path before re-encoding compression pointers.
                 let original_wire = cx.response.clone();
                 return match filter_excluded_aaaa(cx, &original_wire) {
@@ -314,9 +345,10 @@ impl Plugin for Dns64 {
             cname_hops += 1;
             // RFC 6147 §5.1.5: Continue A lookup at the end of the chain until terminal data.
             // shortcut: following a CNAME allocates the chain Vec; skipped for direct A answers.
-            let next = match cx.self_lookup_ref(target, Type::A).await {
-                Ok(wire) => wire,
-                Err(error) => return Outcome::Error(error),
+            let next = match within(deadline, cx.self_lookup_ref(target, Type::A)).await {
+                Some(Ok(wire)) => wire,
+                Some(Err(error)) => return Outcome::Error(error),
+                None => return outcome,
             };
             lookup_chain.push(std::mem::replace(&mut lookup, next));
             response = match Message::parse(&lookup) {
@@ -343,9 +375,9 @@ impl Plugin for Dns64 {
                 } else {
                     0
                 }
-                // RFC 6147 §5.4: role flags come from the original AAAA response.
+                // RFC 6147 §5.4: role flags come from the original AAAA response, if there is one.
                 // RFC 6147 §5.4 and RFC 1035 §4.1.1: retain final RCODE and TC on truncation.
-                | (original_flags & 0x0480)
+                | (original_flags.unwrap_or(response.flags()) & 0x0480)
                 | (response.flags() & 0x020f);
             let mut builder = MessageBuilder::new(cx.response, max, cx.query.id(), flags)
                 .map_err(ServerError::Build)?;

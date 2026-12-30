@@ -6,8 +6,19 @@
 
 - Rejects non-/96 use of the RFC 6052 Well-Known Prefix and nonzero /96 reserved octets (RFC 6052 §2.1–2.2).
 - Synthesizes with the Well-Known Prefix only for globally reachable IPv4 addresses (RFC 6052 §3.1).
-- Synthesized responses use AA/RA from the initial AAAA response and TC/RCODE from the A lookup (RFC 6147 §5.4).
-- A successful empty A lookup leaves the original AAAA response unchanged unless it contains excluded IPv4-mapped AAAA (RFC 6147 §§5.1.4, 5.4).
+- Synthesized responses use AA/RA from the initial AAAA response (from the A lookup when there is none) and TC/RCODE from the A lookup (RFC 6147 §5.4). A records in a failed A lookup are not synthesized (RFC 6147 §5.1.6).
+- A server failure from the AAAA lookup, including a `forward` timeout with no
+  wire Response, is answered like an empty AAAA answer, and the A result is
+  then the basis of the Response even when it is empty or an error (RFC 6147
+  §§5.1.2, 5.1.3, 5.1.6). CoreDNS does not synthesize when `forward` fails.
+  This Plugin does not time the AAAA lookup: the Plugin that answers it sets
+  that limit (`forward` stops after five seconds). After a failed one, the A
+  lookups end five seconds after the AAAA lookup started, and none starts later,
+  so the client waits for the longer of the AAAA lookup and five seconds at
+  most, and then gets the failure. After a NOERROR AAAA answer this Plugin sets
+  no limit. A refusal (such as `max_concurrent`) or a rejected Query starts no
+  A lookup.
+- After a NOERROR AAAA answer, a successful empty A lookup leaves the original AAAA response unchanged unless it contains excluded IPv4-mapped AAAA (RFC 6147 §§5.1.4, 5.4).
 - Filtering IPv4-mapped AAAA rebuilds from a wire snapshot so compression pointers remain valid; only this exclusion path allocates.
 - An A lookup that ends in a CNAME is followed from the last link of its chain, at most eight times, using sequential Self Lookups; this adds tail latency. Exceeding the bound returns SERVFAIL, as does a loop or a badly shuffled chain that one Response does not resolve in 16 passes. A DNAME is followed through its synthesized CNAME; a DNAME without one is not chased (RFC 6147 §5.1.5).
 - AAAA synthesis through a direct A answer does not allocate once the Listener's
