@@ -108,6 +108,10 @@ fn lookup_chain(
         stream.read_exact(&mut frame_len)?;
         let response_len = usize::from(u16::from_be_bytes(frame_len));
         stream.read_exact(&mut wire[..response_len])?;
+        // RFC 2181 §9: Ignore a Response still truncated over TCP rather than use its partial data.
+        if response_len >= 4 && wire[2] & 0x02 != 0 {
+            return Err(io::Error::other("resolver response is truncated over TCP"));
+        }
         response_len
     } else {
         len

@@ -39,7 +39,7 @@
 
 - `max_connect_attempts` is per Upstream and transport. Default is two Queries; configured values clamp silently to 1–3, so zero means one Query. Unsigned ECS Queries reserve one slot for the mandatory REFUSED retry without ECS: even a configured value of three allows only two ECS-bearing Queries, then one no-ECS retry. A failed retry preserves REFUSED for normal failover and `next` handling.
 - Mismatched Upstream responses are discarded and retried; if no usable answer arrives, the client receives SERVFAIL, not FORMERR.
-- Configured resolver lookups follow CNAMEs up to 16 hops and retry TC responses over TCP.
+- Configured resolver lookups follow CNAMEs up to 16 hops and retry TC responses over TCP. A TCP Response still marked TC is ignored and its addresses are not used (RFC 2181 §9).
 - Verified TSIG is stripped before forwarding. The forwarder clears AD on the response before it is TSIG-signed for the client.
 - AD is cleared by default on unsigned Responses over plain UDP/TCP and TLS, QUIC and HTTPS Upstreams (RFC 4035 §4.6). This differs from CoreDNS, which preserves upstream AD; the trust-policy decision is tracked in [issue #110](https://github.com/itsmeyaw/pharos-dns/issues/110). TSIG Responses stay unchanged so their MAC remains valid.
 - ECS response FAMILY, SOURCE and ADDRESS must match when ECS is returned; mismatch discards the response and tries the next upstream. Longer SCOPE is accepted. ECS SCOPE is zeroed in upstream Queries. TSIG-signed Queries are not rewritten and do not get the ECS REFUSED retry, preserving their MAC; SIG(0)-signed Queries do not get that retry either (RFC 2931 §3.1).

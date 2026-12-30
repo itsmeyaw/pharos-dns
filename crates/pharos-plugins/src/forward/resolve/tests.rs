@@ -186,3 +186,32 @@ fn system_resolver_uses_absolute_hostname() {
             .any(IpAddr::is_loopback)
     );
 }
+
+#[test]
+fn ignores_a_tcp_answer_still_truncated() {
+    let (tcp, udp) = bind_pair_std(std::net::Ipv4Addr::LOCALHOST.into());
+    let address = tcp.local_addr().unwrap();
+    let thread = std::thread::spawn(move || {
+        let mut query = [0; 512];
+        let (len, peer) = udp.recv_from(&mut query).unwrap();
+        let mut truncated = query[..len].to_vec();
+        truncated[2..4].copy_from_slice(&0x8380_u16.to_be_bytes());
+        udp.send_to(&truncated, peer).unwrap();
+
+        let (mut stream, _) = tcp.accept().unwrap();
+        let mut frame_len = [0; 2];
+        stream.read_exact(&mut frame_len).unwrap();
+        let mut response = vec![0; usize::from(u16::from_be_bytes(frame_len))];
+        stream.read_exact(&mut response).unwrap();
+        // RFC 2181 §9: TC over TCP, with one of the records.
+        response[2..4].copy_from_slice(&0x8380_u16.to_be_bytes());
+        response[6..8].copy_from_slice(&1_u16.to_be_bytes());
+        response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 192, 0, 2, 99]);
+        stream
+            .write_all(&(response.len() as u16).to_be_bytes())
+            .unwrap();
+        stream.write_all(&response).unwrap();
+    });
+    assert!(lookup(&"host.example.".parse().unwrap(), address, Type::A).is_err());
+    thread.join().unwrap();
+}
