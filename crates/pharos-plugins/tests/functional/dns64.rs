@@ -1109,13 +1109,17 @@ impl Asked {
 }
 
 async fn ask(dns64: &str, script: Script, name: &str, qtype: Type) -> Asked {
-    ask_from("[::1]:1234", false, dns64, script, name, qtype).await
+    ask_from("[::1]:1234", NO_BITS, dns64, script, name, qtype).await
 }
 
-/// `checking` sets both DO and CD on the Query.
+/// The DO and CD bits of a Query.
+type Bits = (bool, bool);
+
+const NO_BITS: Bits = (false, false);
+
 async fn ask_from(
     client: &str,
-    checking: bool,
+    (dnssec_ok, checking_disabled): Bits,
     dns64: &str,
     script: Script,
     name: &str,
@@ -1142,22 +1146,16 @@ async fn ask_from(
     let server = pharos_server::Server::new(router, key);
     let name: Name = name.parse().unwrap();
     let mut wire = Vec::with_capacity(512);
-    let flags = if checking { 0x110 } else { 0x100 };
+    let flags = if checking_disabled { 0x110 } else { 0x100 };
     let mut builder = MessageBuilder::new(&mut wire, 512, 42, flags).unwrap();
     builder
         .question(name.as_name_ref(), qtype, Class::IN)
         .unwrap();
-    if checking {
+    if dnssec_ok || checking_disabled {
         let root = NameRef::parse(&[0], 0).unwrap();
+        let ttl = if dnssec_ok { 0x8000 } else { 0 };
         builder
-            .record(
-                Section::Additional,
-                root,
-                Type::OPT,
-                Class(1232),
-                0x8000,
-                &[],
-            )
+            .record(Section::Additional, root, Type::OPT, Class(1232), ttl, &[])
             .unwrap();
     }
     let _ = builder.finish();
@@ -1687,22 +1685,50 @@ async fn ptr_synthesis_applies_to_the_configured_and_the_well_known_prefix() {
 }
 
 #[tokio::test]
-async fn ptr_synthesis_leaves_ipv4_clients_and_validating_queries_alone() {
-    for (client, checking, lookups) in [
-        ("127.0.0.1:1234", false, 1),
-        // RFC 6147 §5.5: no synthesis when both DO and CD are set.
-        ("[::1]:1234", true, 1),
-        ("[::1]:1234", false, 2),
+async fn ptr_synthesis_leaves_ipv4_clients_alone() {
+    let asked = ask_from(
+        "127.0.0.1:1234",
+        NO_BITS,
+        "dns64",
+        nxdomain_then_ptr,
+        PTR_8888,
+        Type::PTR,
+    )
+    .await;
+    assert_eq!(asked.lookups.len(), 1);
+}
+
+// RFC 6147 §3 case 4 and §5.5 item 3: with DO and CD set the client validates, so nothing changes.
+#[tokio::test]
+async fn a_query_with_do_and_cd_gets_no_synthesis() {
+    const MAPPED: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 1];
+    // An IPv4-mapped address, which DNS64 would otherwise replace.
+    let script: Script = |name, qtype| match qtype {
+        Type::PTR => nxdomain_then_ptr(name, qtype),
+        Type::AAAA => (
+            0,
+            Reply::Wire(0, vec![an("a.example.", Type::AAAA, &MAPPED)]),
+        ),
+        _ => a_8888(name, qtype),
+    };
+    for (bits, synthesizes) in [
+        ((true, true), false),
+        ((true, false), true),
+        ((false, true), true),
     ] {
-        let asked = ask_from(
-            client,
-            checking,
+        let aaaa = ask_from(
+            "[::1]:1234",
+            bits,
             "dns64",
-            nxdomain_then_ptr,
-            PTR_8888,
-            Type::PTR,
+            script,
+            "a.example.",
+            Type::AAAA,
         )
         .await;
-        assert_eq!(asked.lookups.len(), lookups, "{client} {checking}");
+        let ptr = ask_from("[::1]:1234", bits, "dns64", script, PTR_8888, Type::PTR).await;
+        assert_eq!(aaaa.lookups.len(), 1 + usize::from(synthesizes), "{bits:?}");
+        assert_eq!(ptr.lookups.len(), 1 + usize::from(synthesizes), "{bits:?}");
+        let expected = if synthesizes { WKP_8888 } else { MAPPED };
+        assert_eq!(aaaa.answers()[0].2, expected, "{bits:?}");
     }
 }

@@ -85,13 +85,8 @@ impl Dns64 {
         next: N,
     ) -> Outcome {
         let query = cx.query;
-        // RFC 6147 §5.5: a Query with both DO and CD set gets no synthesis.
-        let validating =
-            query.flags() & 0x0010 != 0 && query.opt().is_some_and(|opt| opt.dnssec_ok());
         let ipv4 = match crate::reverse_address(name) {
-            Some(IpAddr::V6(ip)) if query.opcode() == Opcode::QUERY && !validating => {
-                self.embedded_ipv4(ip)
-            }
+            Some(IpAddr::V6(ip)) if query.opcode() == Opcode::QUERY => self.embedded_ipv4(ip),
             _ => None,
         };
         let Some(ipv4) = ipv4 else {
@@ -377,8 +372,13 @@ impl Plugin for Dns64 {
         let Some(question) = query.questions().next() else {
             return next.run(cx).await;
         };
+        // RFC 6147 §3 case 4 and §5.5 item 3: with DO and CD set the client validates the data
+        // itself, so it gets no synthesis and no other change.
+        let validating =
+            query.flags() & 0x0010 != 0 && query.opt().is_some_and(|opt| opt.dnssec_ok());
         // RFC 6147 §5.1: DNS64 applies to IN Queries from IPv6 clients.
         if question.qclass != Class::IN
+            || validating
             || (!self.allow_ipv4
                 && (cx.client.is_ipv4() || cx.client.ip().to_canonical().is_ipv4()))
         {
