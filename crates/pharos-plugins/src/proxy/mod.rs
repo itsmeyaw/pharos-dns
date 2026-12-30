@@ -1318,11 +1318,23 @@ impl Proxy {
         {
             return Err(Error::UnsupportedRequest);
         }
+        // RFC 8945 §4.2: TSIG carries the Original ID, so its MAC survives the zero ID but no other edit.
+        let tsig = request
+            .additionals()
+            .any(|record| record.rtype == Type::TSIG);
+        // RFC 9250 §5.5.2: DoQ forbids edns-tcp-keepalive, which a TSIG-signed Query cannot lose.
+        if tsig && has_keepalive(&request) {
+            return Err(Error::UnsupportedRequest);
+        }
         response[..query.len()].copy_from_slice(query);
         // RFC 9250 §4.2.1: the DoQ Message ID is zero.
         response[..2].fill(0);
-        let opt_range = opt_rdata_range(&request, query);
-        let outgoing_len = sanitize_edns(response, query.len(), Transport::Quic, false, opt_range);
+        let outgoing_len = if tsig {
+            query.len()
+        } else {
+            let opt_range = opt_rdata_range(&request, query);
+            sanitize_edns(response, query.len(), Transport::Quic, false, opt_range)
+        };
         let reply = doq.exchange(response, outgoing_len, None).await?;
         let (length, _) =
             self.finish_response(&request, query, response, reply.len, Transport::Quic, start)?;

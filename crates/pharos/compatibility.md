@@ -150,7 +150,8 @@
 - A `resolver` lookup whose TCP Response is still marked TC fails instead of using the partial addresses (RFC 2181 §9).
 - A Response to an unsigned forwarded Query that carries both a TSIG and AD reaches the client without either (RFC 4035 §4.6, RFC 8945 §5.3.1); CoreDNS relays both.
 - A signed (TSIG or SIG(0)) Query that carries edns-tcp-keepalive is never forwarded over UDP: it goes over TCP, byte-identical (RFC 7828 §3.2.1, RFC 8945 §5.5, RFC 2931 §3.1). CoreDNS does not change its transport.
-- `forward` removes the client's COOKIE option from unsigned Queries (RFC 7873 §4.1, RFC 6891 §6.2.6); CoreDNS forwards it. Signed (TSIG or SIG(0)) Queries keep it, except over `quic://`.
+- A TSIG-signed Query that carries edns-tcp-keepalive is answered NOTIMP instead of being sent to a `quic://` Upstream (RFC 9250 §5.5.2, RFC 8945 §5.5); CoreDNS strips the option and sends it.
+- `forward` removes the client's COOKIE option from unsigned Queries (RFC 7873 §4.1, RFC 6891 §6.2.6); CoreDNS forwards it. Signed (TSIG or SIG(0)) Queries keep it; over `quic://` only TSIG-signed ones do.
 - **Partial**: Without the optional `local` Plugin, cache/forward may send `localhost.` queries upstream rather than synthesize loopback/negative answers (RFC 6761 §6.3).
 
 ## header
@@ -625,6 +626,6 @@
 - Malformed multicluster names such as `bad..zone` are rejected; CoreDNS accepts and drops the malformed token (conf/k8s #103).
 - `forward` clamps `max_connect_attempts` to 1–3 per upstream/transport; zero means one. Unsigned ECS Queries reserve one attempt for the RFC 7871 §7.3 retry. Configured three therefore allows only two ECS-bearing attempts (RFC 9520 §3.1; CoreDNS default is `2n`).
 - Mismatched upstream responses are discarded; if no valid response arrives, clients receive SERVFAIL rather than FORMERR (RFC 1035 §4.1.1).
-- ECS response FAMILY/SOURCE/ADDRESS are validated, longer SCOPE is accepted, outgoing SCOPE is zero, and REFUSED retries without ECS. Signed (TSIG or SIG(0)) Queries are not rewritten, except over `quic://`, and do not receive the ECS retry (RFC 7871 §§6,7.1.3,7.3; RFC 7828 §3.2.1; RFC 2931 §3.1).
+- ECS response FAMILY/SOURCE/ADDRESS are validated, longer SCOPE is accepted, outgoing SCOPE is zero, and REFUSED retries without ECS. Signed (TSIG or SIG(0)) Queries are not rewritten (over `quic://` the Message ID is zeroed, and a SIG(0) Query is adapted like an unsigned one) and do not receive the ECS retry (RFC 7871 §§6,7.1.3,7.3; RFC 7828 §3.2.1; RFC 2931 §3.1).
 - Cross-section repeated RRsets are relayed unchanged because RFC 2181 §5.5 is SHOULD NOT. Mixed-TTL RRsets are normalized to their lowest TTL; RRSIGs group by the type they cover, with that RRset (RFC 4034 §3), and signed Responses keep their TTLs.
 - UDP source sockets remain pooled and reuse ports for warmed zero-allocation forwarding; unpredictable source-port rotation remains deferred to issue #109 (RFC 5452 §9.2).
