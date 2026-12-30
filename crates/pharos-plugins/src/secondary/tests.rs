@@ -1186,105 +1186,20 @@ fn zero_soa_timers_use_one_second_floor() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn failed_refresh_expires_the_zone() {
-    use pharos_proto::{Message, MessageBuilder, Section};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (release_recovery, wait_for_recovery) = tokio::sync::oneshot::channel();
-    let primary = tokio::spawn(async move {
-        let mut wait_for_recovery = Some(wait_for_recovery);
-        for attempt in 0..3 {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let len = socket.read_u16().await.unwrap();
-            let mut query = vec![0; usize::from(len)];
-            socket.read_exact(&mut query).await.unwrap();
-            let query = Message::parse(&query).unwrap();
-            let question = query.questions().next().unwrap();
-            let mut response = Vec::with_capacity(512);
-            let flags = if attempt == 1 { 0x8405 } else { 0x8400 };
-            let mut builder = MessageBuilder::new(&mut response, 512, query.id(), flags).unwrap();
-            builder
-                .question(question.name, question.qtype, question.qclass)
-                .unwrap();
-            if attempt != 1 {
-                if attempt == 2 {
-                    wait_for_recovery.take().unwrap().await.unwrap();
-                }
-                let mut soa = vec![0, 0];
-                for value in [1u32, 1, 3, 1, 0] {
-                    soa.extend_from_slice(&value.to_be_bytes());
-                }
-                let count = 2;
-                for index in 0..count {
-                    if index + 1 == count {
-                        builder
-                            .record(
-                                Section::Answer,
-                                question.name,
-                                Type::NS,
-                                Class::IN,
-                                60,
-                                "ns.example.org.".parse::<Name>().unwrap().as_wire(),
-                            )
-                            .unwrap();
-                    }
-                    builder
-                        .record(
-                            Section::Answer,
-                            question.name,
-                            Type::SOA,
-                            Class::IN,
-                            60,
-                            &soa,
-                        )
-                        .unwrap();
-                }
-            }
-            let _ = builder.finish();
-            socket.write_u16(response.len() as u16).await.unwrap();
-            socket.write_all(&response).await.unwrap();
-        }
-    });
-    let (shared, _, _) = catalog_shared();
-    let zone = Arc::new(SecondaryZone::new(ZoneConfig {
-        limits: Default::default(),
-        apex: "example.org.".parse().unwrap(),
-        from: vec![address.to_string()],
-        catalog: None,
-    }));
-    let task = tokio::spawn(update::run(shared, Arc::clone(&zone)));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while zone.current.load().is_none() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "initial transfer did not publish a zone"
-        );
-        tokio::task::yield_now().await;
-    }
-    while !zone.expired.load(Ordering::Relaxed) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "zone did not expire after a failed refresh"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    release_recovery.send(()).unwrap();
-    while zone.expired.load(Ordering::Relaxed) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "zone stayed expired after a successful unchanged SOA check"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    tokio::time::timeout(std::time::Duration::from_secs(2), primary)
-        .await
-        .expect("primary did not finish")
-        .unwrap();
-    assert!(zone.current.load().is_some());
+    let _clock = hold_clock();
+    let soa = [1, 1, 3, 1, 0];
+    let (listener, _, zone, task) = running_secondary(soa).await;
+    advance(1).await;
+    refuse(&listener, soa).await;
+    assert!(zone.expired.load(Ordering::Relaxed));
+    // RFC 1034 §4.3.5: a successful unchanged SOA check renews the copy.
+    advance(3).await;
+    answer_soa(&listener, soa).await;
+    assert_no_connection(&listener).await;
+    assert!(!zone.expired.load(Ordering::Relaxed));
     task.abort();
-    let _ = task.await;
 }
 
 fn catalog_shared() -> (Arc<Shared>, Arc<SecondaryZone>, Arc<SecondaryZone>) {
