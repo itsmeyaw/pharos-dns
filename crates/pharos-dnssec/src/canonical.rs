@@ -312,8 +312,37 @@ pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
             );
             out.extend_from_slice(other);
         }
-        // shortcut: A6 and legacy name-bearing types need typed proto support before signing.
-        // RFC 3597 §7: Reject legacy name-bearing RDATA with uncanonicalizable embedded names.
+        Rdata::Names {
+            rtype,
+            prefix,
+            names,
+            suffix,
+        } => {
+            // RFC 4034 §6.2 item 3, as corrected by RFC 6840 §5.1: only these types fold case.
+            let lowercase = matches!(
+                rtype,
+                Type::MD
+                    | Type::MF
+                    | Type::MB
+                    | Type::MG
+                    | Type::MR
+                    | Type::MINFO
+                    | Type::RP
+                    | Type::AFSDB
+                    | Type::RT
+                    | Type::SIG
+                    | Type::PX
+                    | Type::NXT
+                    | Type::KX
+            );
+            out.extend_from_slice(prefix);
+            for name in names.into_iter().flatten() {
+                write_name(&mut out, name, lowercase);
+            }
+            out.extend_from_slice(suffix);
+        }
+        // shortcut: A6 is not signed; add its typed format first.
+        // RFC 3597 §7: Reject name-bearing RDATA with uncanonicalizable embedded names.
         Rdata::Unknown(Type(38), _) => return Err(CanonicalError::Rdata),
         // RFC 3597 §7: Other RR types retain embedded-name case in canonical RDATA.
         Rdata::Unknown(_, bytes) => out.extend_from_slice(bytes),

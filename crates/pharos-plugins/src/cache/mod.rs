@@ -7,7 +7,7 @@ use std::{
     cmp::Ordering,
     net::SocketAddr,
     sync::{Arc, Mutex, OnceLock, Weak},
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use pharos_proto::{
@@ -43,6 +43,7 @@ struct Expected {
     denial: bool,
     key: u64,
     stored: Instant,
+    usable_until: Option<Instant>,
 }
 
 struct RefreshGuard {
@@ -247,25 +248,14 @@ impl Plugin for Cache {
             false,
             can_grow,
         ) {
-            if cx.response[3] & 15 == 2 {
-                if let Some(positive) =
-                    self.success
-                        .serve(keys, &query, cx.response, &self.config, false, can_grow)
-                {
-                    if let Some(stored) = denial.refresh {
-                        self.denial.finish_refresh(
-                            denial.key,
-                            stored,
-                            std::time::Duration::ZERO,
-                            true,
-                        );
-                    }
-                    Some((false, positive))
-                } else {
-                    Some((true, denial))
-                }
-            } else {
-                Some((true, denial))
+            // RFC 8767 §4: a SERVFAIL or REFUSED leaves the positive answer in place.
+            let positive = denial.failure.then(|| {
+                self.success
+                    .serve(keys, &query, cx.response, &self.config, false, can_grow)
+            });
+            match positive.flatten() {
+                Some(positive) => Some((false, positive)),
+                None => Some((true, denial)),
             }
         } else {
             self.success
@@ -280,7 +270,10 @@ impl Plugin for Cache {
             // RFC 8767 §4: an expired cache entry triggers a source refresh attempt.
             if let Some(stored) = hit.refresh {
                 let store = if denial { &self.denial } else { &self.success };
-                if !query.can_set_ad_in_wire() {
+                // RFC 9520 §3.2: send no outgoing Query while a matching failure is cached.
+                if let Some(remaining) = self.denial.failure_remaining(keys.exact) {
+                    store.finish_refresh(hit.key, stored, remaining, false);
+                } else if !query.can_set_ad_in_wire() {
                     store.finish_refresh(hit.key, stored, self.config.stale_recheck, false);
                 } else if let Some(chain) = self.chain.get().and_then(Weak::upgrade) {
                     if (!hit.stale || !self.config.verify)
@@ -341,6 +334,7 @@ impl Plugin for Cache {
                                 denial,
                                 key: hit.key,
                                 stored: hit.generation,
+                                usable_until: None,
                             }),
                         );
                     }
@@ -474,6 +468,11 @@ impl Cache {
             cx.max_response_size
         };
         let self_lookup = cx.self_lookup_handle();
+        // RFC 8767 §4: a positive answer stays usable until its TTL and stale window have passed.
+        let usable_until = Duration::from_secs(u64::from(hit.ttl))
+            .checked_add(self.config.stale)
+            .filter(|_| !denial)
+            .and_then(|lifetime| stored.checked_add(lifetime));
         let guard = RefreshGuard {
             chain,
             key: hit.key,
@@ -517,7 +516,20 @@ impl Cache {
             let outcome = guard.chain.cache_refresh_next(&mut context).await;
             let valid = outcome == Outcome::Response
                 && cache.accept_refresh(&context.query, context.response);
-            if valid
+            // RFC 9520 §§2.1–2.2: a SERVFAIL or REFUSED Response to a stale refresh is a failure too.
+            let failed = is_refresh_failure(&outcome)
+                || (stale
+                    && outcome == Outcome::Response
+                    && Message::parse(context.response)
+                        .is_ok_and(|message| is_resolution_failure(message.rcode())));
+            if failed && denial {
+                // RFC 9520 §3.2: hold off the next attempt without replacing the negative answer.
+                // shortcut: with no failure entry, a miss after the negative answer expires may
+                // query the Upstream once before the `servfail` TTL is over; store failures beside
+                // negative answers if that extra Query matters.
+                guard.recheck = guard.recheck.max(cache.config.fail_ttl);
+            } else if valid
+                || failed
                 || (!stale && outcome == Outcome::Response)
                 || (stale
                     && cache.config.prefer_positive
@@ -532,6 +544,7 @@ impl Cache {
                         denial,
                         key: hit.key,
                         stored: generation,
+                        usable_until,
                     }),
                 );
                 if valid
@@ -580,7 +593,10 @@ impl Cache {
         expected: Option<Expected>,
     ) -> Option<usize> {
         // RFC 2181 §5.4.1: prepare complete response data before synchronizing cache writes.
-        let item = store::Item::new(response, ttl)?;
+        let mut item = store::Item::new(response, ttl)?;
+        if let Some(until) = expected.and_then(|expected| expected.usable_until) {
+            item.cap_failure(until);
+        }
         let _write = self.lock_writes(key);
         if let Some(expected) = expected {
             // RFC 8767 §5: exact and NXDOMAIN keys share a shard for atomic refreshes.
@@ -683,8 +699,10 @@ impl Cache {
         if response.rcode() == Rcode::NXDOMAIN && has_soa {
             response_type = ResponseType::NxDomain;
         }
-        let incomplete = response_type == ResponseType::Positive
-            && response.answer_count() > 0
+        let incomplete = matches!(
+            response_type,
+            ResponseType::Positive | ResponseType::Referral
+        ) && response.answer_count() > 0
             && !answers_question(&response);
         // RFC 2308 §2.2: NODATA can include CNAMEs and an SOA in the authority section.
         if incomplete && has_soa {
@@ -1230,6 +1248,22 @@ fn signature_ttl(expiration: u32, now: u32) -> u32 {
 fn is_resolution_failure(rcode: Rcode) -> bool {
     // RFC 9520 §§2.1–2.2: SERVFAIL and REFUSED are resolution failures.
     matches!(rcode, Rcode::SERVFAIL | Rcode::REFUSED)
+}
+
+// RFC 9520 §§2 and 3.2: no usable Upstream Response (`Unanswered(SERVFAIL)`) and Plugin errors are
+// resolution failures. A local limit (`forward`'s `max_concurrent` REFUSED, the client's size limit
+// in a `verify` refresh) and a Server that is reloading or stopping (the Self Lookup errors) are not.
+fn is_refresh_failure(outcome: &Outcome) -> bool {
+    match outcome {
+        Outcome::Unanswered(rcode) => *rcode == Rcode::SERVFAIL,
+        Outcome::Error(error) => !matches!(
+            error,
+            pharos_server::Error::SelfLookupUnavailable
+                | pharos_server::Error::SelfLookupDropped
+                | pharos_server::Error::ResponseBufferTooSmall
+        ),
+        _ => false,
+    }
 }
 
 // RFC 8482 §4.2: decide cacheability from the answer records alone, with no HINFO-specific case.

@@ -1845,6 +1845,36 @@ async fn failure_backoff_and_stale_rejection_work_end_to_end() {
     assert_eq!(calls.load(Ordering::Relaxed), 3);
 }
 
+// A validating Upstream: SERVFAIL unless the Query has CD set.
+struct Validating<'a>(&'a AtomicUsize);
+impl Next for Validating<'_> {
+    async fn run(self, cx: &mut Context<'_, '_>) -> Outcome {
+        Backend {
+            calls: self.0,
+            rcode: if cx.query.cd() { 0 } else { 2 },
+            truncated: false,
+            cname: false,
+        }
+        .run(cx)
+        .await
+    }
+}
+
+// RFC 6840 §5.9: a SERVFAIL cached for CD=0 does not answer a CD=1 Query.
+#[tokio::test]
+async fn cached_servfail_does_not_answer_a_checking_disabled_query() {
+    let chain = cache();
+    let calls = AtomicUsize::new(0);
+    let checked = query_wire(Type::A, b"\x01x\0", false);
+    let mut unchecked = checked.clone();
+    unchecked[3] |= 0x10;
+    for (wire, rcode) in [(&checked, 2), (&unchecked, 0), (&checked, 2)] {
+        let (_, response) = query_with(&chain, wire, Validating(&calls)).await;
+        assert_eq!(Message::parse(&response).unwrap().rcode().0, rcode);
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
 #[tokio::test]
 async fn cached_response_ttl_ages() {
     let chain = cache();

@@ -1,5 +1,6 @@
 use pharos_proto::{
-    EdnsOptions, Message, MessageBuilder, NameRef, Opt, Rcode, Section, TsigKey, TsigRecord, Type,
+    EdnsOptions, Message, MessageBuilder, NameRef, Opt, Rcode, Record, Section, TsigKey,
+    TsigRecord, Type,
 };
 use std::{
     hash::{Hash, Hasher},
@@ -71,6 +72,7 @@ pub fn finish_outcome_signed(
                     Some(TsigSigning::Error { .. }) => return Action::Drop,
                     None => {}
                 }
+                stream.edns = query.opt().map(Opt::dnssec_ok);
                 return Action::Stream(stream);
             }
             let qtype = query.questions().next().map(|q| q.qtype);
@@ -291,8 +293,26 @@ fn scrub(
         counts[2] = authority_count;
         counts[3] = 0;
     }
+    let mut missing_glue = false;
+    if !required_truncated && counts[3] < original[3] {
+        // RFC 2181 §9: an optional Additional RRset split by the cutoff is omitted whole.
+        let start = message
+            .answers()
+            .chain(message.authorities())
+            .last()
+            .map_or(question_end, |record| {
+                record.rdata_offset + record.rdata.len()
+            });
+        end = contiguous_rrset_end(message.additionals(), start, end)
+            .unwrap_or_else(|| paired_rrset_end(message, start, end));
+        counts[3] = message
+            .additionals()
+            .take_while(|record| record.rdata_offset + record.rdata.len() <= end)
+            .count() as u16;
+        missing_glue = omits_in_domain_glue(message, counts[3]);
+    }
     // RFC 2181 §9 and RFC 4035 §3.1.1: optional Additional omissions alone do not set TC.
-    let truncated = counts[1..3] != original[1..3];
+    let truncated = missing_glue || counts[1..3] != original[1..3];
     let existing_options_len = existing.map(|opt| opt.options().as_bytes().len());
     if response_opt.is_some() {
         counts[3] += 1;
@@ -367,7 +387,8 @@ fn required_section_end(
     question_end: usize,
     end: usize,
 ) -> (usize, u16, u16) {
-    let end = contiguous_rrset_end(message, question_end, end)
+    let required = || message.answers().chain(message.authorities());
+    let end = contiguous_rrset_end(required(), question_end, end)
         .unwrap_or_else(|| spanning_rrset_end(message, question_end, end));
     let answer_count = message
         .answers()
@@ -385,18 +406,45 @@ fn rrset_key<'a>(record: &pharos_proto::Record<'a>) -> RrsetKey<'a> {
         name: record.name,
         rtype: record.rtype,
         class: record.class,
+        // RFC 4035 §2.2: RRSIG RRs form no RRset, so keep each covered type apart.
+        covered: match record.rdata {
+            [high, low, ..] if record.rtype == Type::RRSIG => u16::from_be_bytes([*high, *low]),
+            _ => 0,
+        },
     }
+}
+
+// RFC 9471 §3.1: a Referral must set TC when in-domain glue does not fit.
+fn omits_in_domain_glue(message: Message<'_>, kept: u16) -> bool {
+    // RFC 2181 §5.2: a Referral holds one NS RRset, so its first owner names the delegation.
+    let Some(delegation) = message.authorities().find(|rr| rr.rtype == Type::NS) else {
+        return false;
+    };
+    let qtype = message.questions().next().map(|question| question.qtype);
+    message.rcode() == Rcode::NOERROR
+        && message.answers().all(|rr| {
+            Some(rr.rtype) != qtype && matches!(rr.rtype, Type::CNAME | Type::DNAME | Type::RRSIG)
+        })
+        && !message.authorities().any(|rr| rr.rtype == Type::SOA)
+        && message
+            .additionals()
+            .skip(usize::from(kept))
+            .filter(|rr| matches!(rr.rtype, Type::A | Type::AAAA))
+            .any(|glue| glue.name.is_subdomain_of(delegation.name))
 }
 
 // RFC 2181 §9: Contiguous RRsets cannot overlap; only a key seen on both sides of the cutoff can
 // widen a span, and that case returns None for the exact analysis. Allocation-free.
-fn contiguous_rrset_end(message: Message<'_>, question_end: usize, cut: usize) -> Option<usize> {
+fn contiguous_rrset_end<'a>(
+    records: impl Iterator<Item = Record<'a>>,
+    mut start: usize,
+    cut: usize,
+) -> Option<usize> {
     const MAX_LEFT_RUNS: usize = 64;
     let mut left = [0u64; MAX_LEFT_RUNS];
     let mut left_runs = 0;
     let mut end = cut;
     let mut run: Option<(RrsetKey<'_>, usize, usize)> = None;
-    let mut start = question_end;
     let close = |run: Option<(RrsetKey<'_>, usize, usize)>, end: &mut usize| {
         if let Some((_, run_start, run_end)) = run
             && run_start < cut
@@ -405,7 +453,7 @@ fn contiguous_rrset_end(message: Message<'_>, question_end: usize, cut: usize) -
             *end = run_start;
         }
     };
-    for record in message.answers().chain(message.authorities()) {
+    for record in records {
         let key = rrset_key(&record);
         let record_end = record.rdata_offset + record.rdata.len();
         match run.as_mut() {
@@ -429,6 +477,39 @@ fn contiguous_rrset_end(message: Message<'_>, question_end: usize, cut: usize) -
     }
     close(run.take(), &mut end);
     Some(end)
+}
+
+// RFC 2181 §9: the cut for Additional data that `contiguous_rrset_end` cannot decide. Members are
+// compared in pairs up to a fixed count, so an Upstream cannot force an allocation or a long scan;
+// above it the whole Additional section goes, which always satisfies the rule. Equal fingerprints
+// of different RRsets only move the cut earlier.
+fn paired_rrset_end(message: Message<'_>, start: usize, cut: usize) -> usize {
+    const MAX_PAIRED: usize = 128;
+    if usize::from(message.additional_count()) > MAX_PAIRED {
+        return start;
+    }
+    let mut keys = [0u64; MAX_PAIRED];
+    let mut starts = [0usize; MAX_PAIRED];
+    let mut len = 0;
+    let mut offset = start;
+    for record in message.additionals() {
+        keys[len] = rrset_key(&record).fingerprint();
+        starts[len] = offset;
+        offset = record.rdata_offset + record.rdata.len();
+        len += 1;
+    }
+    let keys = &keys[..len];
+    let mut end = start;
+    // One past the last member of any RRset that starts before `index`.
+    let mut reach = 0;
+    for (index, key) in keys.iter().enumerate() {
+        if reach <= index && starts[index] <= cut {
+            end = starts[index];
+        }
+        let last = keys.iter().rposition(|other| other == key).unwrap_or(index);
+        reach = reach.max(last + 1);
+    }
+    if offset <= cut { offset } else { end }
 }
 
 // RFC 2181 §9: Interleaved RRsets span other records, so merge overlapping spans.
@@ -470,11 +551,15 @@ struct RrsetKey<'a> {
     name: NameRef<'a>,
     rtype: Type,
     class: pharos_proto::Class,
+    covered: u16,
 }
 
 impl PartialEq for RrsetKey<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.rtype == other.rtype && self.class == other.class
+        self.name == other.name
+            && self.rtype == other.rtype
+            && self.class == other.class
+            && self.covered == other.covered
     }
 }
 
@@ -484,8 +569,10 @@ impl RrsetKey<'_> {
     // RFC 4343 §3: Fold ASCII case so equal owner names share a fingerprint (FNV-1a over label bytes).
     fn fingerprint(&self) -> u64 {
         const PRIME: u64 = 0x0000_0100_0000_01b3;
-        let mut hash =
-            0xcbf2_9ce4_8422_2325 ^ (u64::from(self.rtype.0) << 16 | u64::from(self.class.0));
+        let mut hash = 0xcbf2_9ce4_8422_2325
+            ^ (u64::from(self.covered) << 32
+                | u64::from(self.rtype.0) << 16
+                | u64::from(self.class.0));
         for label in self.name.labels() {
             hash = (hash ^ label.len() as u64).wrapping_mul(PRIME);
             for byte in label {

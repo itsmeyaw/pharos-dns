@@ -10,7 +10,9 @@ use std::{
     sync::Arc,
 };
 
-use pharos_proto::{BuildError, Class, Message, MessageBuilder, Name, Section, Type};
+use pharos_proto::{
+    BuildError, Class, Message, MessageBuilder, Name, Rcode, Record as WireRecord, Section, Type,
+};
 use pharos_server::Context;
 
 use super::{
@@ -64,9 +66,10 @@ pub(super) enum Data {
         port: u16,
         target: Name,
     },
-    /// The `index`th answer of a Response to a Self Lookup.
+    /// The `index`th record of `from` in a Response to a Self Lookup.
     Foreign {
         wire: Arc<Vec<u8>>,
+        from: Section,
         index: usize,
         rtype: Type,
         class: Class,
@@ -142,6 +145,7 @@ impl Rr {
             }),
             Data::Foreign {
                 wire,
+                from,
                 index,
                 rtype,
                 class,
@@ -149,8 +153,11 @@ impl Rr {
                 let Ok(message) = Message::parse(wire) else {
                     return Ok(true);
                 };
-                let Some(Ok(data)) = message.answers().nth(*index).map(|record| record.data())
-                else {
+                let mut records = match from {
+                    Section::Authority => message.authorities(),
+                    _ => message.answers(),
+                };
+                let Some(Ok(data)) = records.nth(*index).map(|record| record.data()) else {
                     return Ok(true);
                 };
                 builder.record_with(section, owner, *rtype, *class, ttl, |w| data.write(w))
@@ -179,12 +186,38 @@ impl Query {
     }
 }
 
-/// The Records of a lookup that found some.
+/// What a lookup answers with.
 #[derive(Debug, Default)]
 pub(super) struct Answer {
     pub records: Vec<Rr>,
     pub extra: Vec<Rr>,
     pub truncated: bool,
+    pub end: End,
+    pub soa: Soa,
+}
+
+/// The SOA of a Response that names something missing or without the type.
+#[derive(Debug, Default)]
+pub(super) enum Soa {
+    /// The SOA of the zone.
+    #[default]
+    Zone,
+    /// The CNAME chain left the zone: the SOA its Self Lookup had in Authority, if any.
+    Target(Option<Rr>),
+}
+
+/// RFC 6604 §3: what the last query cycle of a lookup found, which gives the RCODE.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) enum End {
+    /// NOERROR; without records, NODATA.
+    #[default]
+    Answered,
+    /// The CNAME chain ends at a name without the type: NOERROR with a SOA.
+    NoData,
+    /// NXDOMAIN with a SOA.
+    NameError,
+    /// SERVFAIL.
+    Failed,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -198,6 +231,8 @@ enum Kind {
 struct Foreign {
     answers: Vec<Rr>,
     truncated: bool,
+    rcode: Rcode,
+    soa: Option<Rr>,
 }
 
 /// The services at one name that a lookup works with, borrowed from the view.
@@ -301,8 +336,7 @@ impl Lookup<'_, '_, '_> {
                     Type::AAAA => Kind::Aaaa,
                     _ => Kind::Txt,
                 };
-                (answer.records, answer.truncated) =
-                    self.address(kind, q, &[], Some(services)).await?;
+                answer = self.address(kind, q, &[], Some(services)).await?;
             }
             Type::CNAME => answer.records = self.cname(q, &services),
             Type::PTR => answer.records = self.ptr(q, &services),
@@ -360,25 +394,33 @@ impl Lookup<'_, '_, '_> {
         }
     }
 
-    // RFC 1034 §4.3.2: chase an in-zone CNAME target and include the successful chain in Answer.
-    /// The A, AAAA or TXT records at `q`, with the CNAMEs chased to them, and whether one is truncated.
+    // RFC 1034 §4.3.2: copy a CNAME into Answer and restart the lookup at its target.
+    /// The A, AAAA or TXT records at `q`, with the CNAMEs chased to them.
     ///
     /// CoreDNS v1.15.0 plugin/backend_lookup.go `A`, `AAAA` and `TXT`, which differ in what they keep.
-    /// `previous` holds the targets of the CNAMEs followed so far; `preloaded` the services at `q`
-    /// when they were read already.
+    /// `visited` holds the owners of the CNAMEs followed to reach `q`; `preloaded` the services at
+    /// `q` when they were read already.
     async fn address(
         &self,
         kind: Kind,
         q: &Query,
-        previous: &[Name],
+        visited: &[Name],
         preloaded: Option<Services>,
-    ) -> Found<(Vec<Rr>, bool)> {
+    ) -> Found<Answer> {
         let services = match preloaded {
             Some(services) => services,
             None if kind == Kind::Txt => self.services_at(&q.key, q.qtype, false).await?,
             None => self.apex_services(&q.key, q.qtype).await?,
         };
-        let (mut records, mut truncated) = (Vec::new(), false);
+        // RFC 1034 §3.6.2: an alias holds nothing but its CNAME; the apex holds the SOA and NS too.
+        let alias = q.key != self.zone_key
+            && services
+                .iter()
+                .all(|service| service.host_type() == HostType::Cname);
+        let mut answer = Answer::default();
+        // The first CNAME whose chain found nothing, kept for a name that answers nothing else.
+        let mut dead = None;
+        let mut failed = false;
         let mut dup = HashSet::new();
         for service in services.iter() {
             match (service.host_type(), kind) {
@@ -386,50 +428,40 @@ impl Lookup<'_, '_, '_> {
                     let Some(target) = fqdn_name(&service.host) else {
                         continue;
                     };
-                    // CoreDNS v1.15.0 plugin/backend_lookup.go: a CNAME to the name itself or below it is a direct loop.
-                    if target.is_subdomain_of(&q.owner) {
+                    // CoreDNS v1.15.0 plugin/backend_lookup.go: the read of a name takes every key under it, so such a target is answered already.
+                    if target != q.owner
+                        && target.is_subdomain_of(&q.owner)
+                        && holds(&services, &target)
+                    {
                         continue;
                     }
-                    // CoreDNS v1.15.0 plugin/backend_lookup.go: a chain is at most `maxCnameChainLength` long and never repeats.
-                    if previous.len() > MAX_CNAME_CHAIN_LENGTH || previous.contains(&target) {
-                        continue;
-                    }
-                    // RFC 1034 §4.3.2: Restart lookup at a CNAME target when QTYPE is not CNAME.
-                    let cname = Rr::new(&q.owner, service.ttl, Data::Cname(target.clone()));
-                    if target.is_subdomain_of(self.zone) {
-                        // CoreDNS v1.15.0 plugin/backend_lookup.go: a target in the zone is looked up here.
-                        let next = Query::new(target.clone(), q.qtype);
-                        let chain = [previous, std::slice::from_ref(&target)].concat();
-                        if let Ok((found, tc)) =
-                            Box::pin(self.address(kind, &next, &chain, None)).await
-                        {
-                            truncated |= tc;
-                            if !found.is_empty() {
-                                records.push(cname);
-                                records.extend(found);
-                            }
-                        }
-                        continue;
-                    }
-                    // CoreDNS v1.15.0 plugin/backend_lookup.go: a target elsewhere is looked up through the Server.
-                    let Some(found) = self.foreign(&target, q.qtype).await else {
+                    let Ok(found) = self.follow(kind, q, &target, visited).await else {
+                        failed = true;
                         continue;
                     };
-                    // CoreDNS v1.15.0 plugin/backend_lookup.go `TXT`: only `A` and `AAAA` carry TC over.
-                    truncated |= found.truncated && kind != Kind::Txt;
-                    records.push(cname);
-                    records.extend(found.answers);
+                    let cname = Rr::new(&q.owner, service.ttl, Data::Cname(target));
+                    if found.records.iter().any(|record| !record.is_cname()) {
+                        answer.truncated |= found.truncated;
+                        answer.records.push(cname);
+                        answer.records.extend(found.records);
+                    } else if dead.is_none() {
+                        dead = Some((cname, found));
+                    }
                 }
                 // CoreDNS v1.15.0 plugin/backend_lookup.go: one record per distinct host.
                 (HostType::A(ip), Kind::A) if dup.insert(service.host.as_str()) => {
-                    records.push(Rr::new(&q.owner, service.ttl, Data::A(ip)));
+                    answer
+                        .records
+                        .push(Rr::new(&q.owner, service.ttl, Data::A(ip)));
                 }
                 (HostType::Aaaa(ip), Kind::Aaaa) if dup.insert(service.host.as_str()) => {
-                    records.push(Rr::new(&q.owner, service.ttl, Data::Aaaa(ip)));
+                    answer
+                        .records
+                        .push(Rr::new(&q.owner, service.ttl, Data::Aaaa(ip)));
                 }
                 // CoreDNS v1.15.0 plugin/backend_lookup.go `TXT`: one record per distinct text.
                 (HostType::Txt, Kind::Txt) if dup.insert(service.text.as_str()) => {
-                    records.push(Rr::new(
+                    answer.records.push(Rr::new(
                         &q.owner,
                         service.ttl,
                         Data::Txt(txt_rdata(&service.text)),
@@ -438,7 +470,69 @@ impl Lookup<'_, '_, '_> {
                 _ => {}
             }
         }
-        Ok((records, truncated))
+        if answer.records.is_empty() {
+            // RFC 1034 §4.3.2: the CNAME of an alias stays in Answer when its chain finds nothing.
+            match dead.filter(|_| alias) {
+                Some((cname, found)) => {
+                    answer = found;
+                    answer.records.insert(0, cname);
+                }
+                None if failed && alias => return Err(Failure::Other),
+                None => answer.end = End::NoData,
+            }
+        }
+        Ok(answer)
+    }
+
+    /// RFC 1034 §4.3.2: restart the lookup of `q` at `target`, its canonical name.
+    async fn follow(
+        &self,
+        kind: Kind,
+        q: &Query,
+        target: &Name,
+        visited: &[Name],
+    ) -> Found<Answer> {
+        // RFC 9520 §2.5 and RFC 1034 §3.6.2: a CNAME loop is an error.
+        if *target == q.owner || visited.contains(target) {
+            return Err(Failure::Other);
+        }
+        // CoreDNS v1.15.0 plugin/backend_lookup.go `maxCnameChainLength`: the resolver restarts at the last target.
+        if visited.len() > MAX_CNAME_CHAIN_LENGTH {
+            return Ok(Answer::default());
+        }
+        let mut answer = Answer::default();
+        if target.is_subdomain_of(self.zone) {
+            // CoreDNS v1.15.0 plugin/backend_lookup.go: a target in the zone is looked up here.
+            let next = Query::new(target.clone(), q.qtype);
+            let visited = [visited, std::slice::from_ref(&q.owner)].concat();
+            match Box::pin(self.address(kind, &next, &visited, None)).await {
+                // RFC 6604 §3: a target that does not exist makes the Response NXDOMAIN.
+                Err(Failure::NameError) => answer.end = End::NameError,
+                found => return found,
+            }
+            return Ok(answer);
+        }
+        // CoreDNS v1.15.0 plugin/backend_lookup.go: a target elsewhere is looked up through the Server.
+        let Some(found) = self.foreign(target, q.qtype).await else {
+            // RFC 1035 §4.1.1: a lookup that cannot be made is a server failure.
+            answer.end = End::Failed;
+            return Ok(answer);
+        };
+        // RFC 6604 §3: the RCODE is that of the last query cycle.
+        answer.end = match found.rcode {
+            Rcode::NXDOMAIN => End::NameError,
+            Rcode::SERVFAIL => End::Failed,
+            // RFC 2308 §2.2: NOERROR with at most CNAMEs in Answer is NODATA.
+            Rcode::NOERROR if found.answers.iter().all(Rr::is_cname) => End::NoData,
+            // RFC 1034 §4.3.2: REFUSED means this server does not serve the target, so the chain ends without error and the resolver restarts there.
+            _ => End::Answered,
+        };
+        // RFC 2308 §2.1 and §2.2: the SOA beside the CNAME is that of the target's zone.
+        answer.soa = Soa::Target(found.soa);
+        // CoreDNS v1.15.0 plugin/backend_lookup.go `TXT`: only `A` and `AAAA` carry TC over.
+        answer.truncated = found.truncated && kind != Kind::Txt;
+        answer.records = found.answers;
+        Ok(answer)
     }
 
     /// CoreDNS v1.15.0 plugin/backend_lookup.go `CNAME`.
@@ -608,8 +702,9 @@ impl Lookup<'_, '_, '_> {
         // CoreDNS v1.15.0 plugin/backend_lookup.go `SRV`: a target in the zone has A records here.
         let query = Query::new(target.clone(), Type::A);
         match self.address(Kind::A, &query, &[], None).await {
-            Ok((found, _)) => found,
-            Err(_) => Vec::new(),
+            // Only a chain that reaches an address is of use in Additional.
+            Ok(found) if found.records.iter().any(|record| !record.is_cname()) => found.records,
+            _ => Vec::new(),
         }
     }
 
@@ -618,33 +713,50 @@ impl Lookup<'_, '_, '_> {
         // Rr values outlive the Lookup, so take the buffer out of the pool.
         let wire = Arc::new(self.cx.self_lookup(name, qtype).await.ok()?.into_vec());
         let message = Message::parse(&wire).ok()?;
+        let rr = |from, (index, record): (usize, WireRecord<'_>)| Rr {
+            name: record.name.to_name(),
+            ttl: record.ttl,
+            data: Data::Foreign {
+                wire: Arc::clone(&wire),
+                from,
+                index,
+                rtype: record.rtype,
+                class: record.class,
+            },
+        };
         let answers = message
             .answers()
             .enumerate()
-            .map(|(index, record)| Rr {
-                name: record.name.to_name(),
-                ttl: record.ttl,
-                data: Data::Foreign {
-                    wire: Arc::clone(&wire),
-                    index,
-                    rtype: record.rtype,
-                    class: record.class,
-                },
-            })
+            .map(|record| rr(Section::Answer, record))
             .collect();
+        let soa = message
+            .authorities()
+            .enumerate()
+            .find(|(_, record)| record.rtype == Type::SOA)
+            .map(|record| rr(Section::Authority, record));
         Some(Foreign {
             answers,
             truncated: message.tc(),
+            rcode: message.rcode(),
+            soa,
         })
     }
 }
 
+// RFC 4592 §2.3: an asterisk in QNAME is not special; etcd keeps the SkyDNS wildcard queries clients use (ADR 0002).
 /// CoreDNS v1.15.0 plugin/etcd/etcd.go `loopNodes`: `*` and `any` in the name match any element of the key.
 fn wildcard_matches(key: &str, name_path: &str) -> bool {
     let mut key = key.split('/');
     name_path.split('/').all(|part| {
         key.next()
             .is_some_and(|element| matches!(part, "*" | "any") || element == part)
+    })
+}
+
+/// Whether a service of `services` is at or below `name`.
+fn holds(services: &Services, name: &Name) -> bool {
+    services.iter().any(|service| {
+        fqdn_name(&msg::domain(&service.key)).is_some_and(|key| key.is_subdomain_of(name))
     })
 }
 

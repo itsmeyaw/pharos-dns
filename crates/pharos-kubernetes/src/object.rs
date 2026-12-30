@@ -1,8 +1,16 @@
 //! Compact Kubernetes objects retained by the DNS store.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, net::Ipv6Addr, sync::Arc};
 
 use k8s_openapi::api::{core::v1, discovery::v1::EndpointSlice};
+
+// RFC 5952 §4: keep the one text form of an IPv6 address, which reverse names also decode to.
+fn canonical_ip(ip: String) -> String {
+    match ip.parse::<Ipv6Addr>() {
+        Ok(address) => address.to_string(),
+        Err(_) => ip,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Port {
@@ -16,6 +24,17 @@ impl Port {
     // KEP-1645 MCS DNS spec §§2.3.2, 2.4.2: Unnamed ports do not generate SRV records.
     pub fn has_srv(&self) -> bool {
         !self.name.is_empty() && self.port >= 0
+    }
+
+    // Kubernetes DNS spec 1.1.0 §2.4.2: a slice port without a number takes the named Service port's.
+    pub fn or_service_port<'a>(&'a self, service: &'a [Port]) -> &'a Port {
+        if self.port >= 0 {
+            return self;
+        }
+        service
+            .iter()
+            .find(|port| port.name == self.name && port.protocol == self.protocol)
+            .unwrap_or(self)
     }
 
     fn sentinel() -> Self {
@@ -76,10 +95,14 @@ impl From<v1::Service> for Service {
             }));
         }
         // KEP-563 §Proposal > CoreDNS Operation: Retain every Service IP for A and AAAA.
+        // Kubernetes DNS spec 1.1.0 §2.3.3: PTR lookup finds a ClusterIP however it is spelled.
         let cluster_ips = spec
             .cluster_ips
             .filter(|ips| !ips.is_empty())
-            .unwrap_or_else(|| vec![spec.cluster_ip.unwrap_or_default()]);
+            .unwrap_or_else(|| vec![spec.cluster_ip.unwrap_or_default()])
+            .into_iter()
+            .map(canonical_ip)
+            .collect();
         let mut ports: Vec<_> = spec
             .ports
             .unwrap_or_default()
@@ -246,7 +269,8 @@ impl Endpoints {
                 .into_boxed_str();
             // KEP-563 §Proposal: Retain every address of a dual-stack backend endpoint.
             // KEP-752 §Proposal > EndpointSlice API: Retain every address of each endpoint.
-            for ip in endpoint.addresses {
+            // Kubernetes DNS spec 1.1.0 §2.4.3: PTR lookup finds an address however it is spelled.
+            for ip in endpoint.addresses.into_iter().map(canonical_ip) {
                 // KEP-752 §Proposal > Zone (Per Endpoint): Retain endpoint zones.
                 if let Some(zone) = endpoint.zone.as_ref().filter(|_| with_zones) {
                     zones

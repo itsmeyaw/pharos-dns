@@ -135,6 +135,8 @@ pub struct MessageBuilder<'a, B: MessageBuffer = Vec<u8>> {
     counts: [u16; 4],
     section: usize,
     stopped: bool,
+    atomic: bool,
+    additional_start: usize,
     has_opt: bool,
     offsets: [u16; COMPRESSION_SLOTS],
     offset_count: usize,
@@ -167,6 +169,8 @@ impl<'a, B: MessageBuffer> MessageBuilder<'a, B> {
             counts: [0; 4],
             section: 0,
             stopped: false,
+            atomic: false,
+            additional_start: 0,
             has_opt: false,
             offsets: [0; COMPRESSION_SLOTS],
             offset_count: 0,
@@ -201,7 +205,9 @@ impl<'a, B: MessageBuffer> MessageBuilder<'a, B> {
         let section = self.section;
         let stopped = self.stopped;
         let offset_count = self.offset_count;
+        let atomic = std::mem::replace(&mut self.atomic, true);
         let result = write(self);
+        self.atomic = atomic;
         if !matches!(&result, Ok(Some(_))) {
             self.wire.truncate_buffer(length);
             self.wire[2..4].copy_from_slice(&flags);
@@ -212,6 +218,12 @@ impl<'a, B: MessageBuffer> MessageBuilder<'a, B> {
             self.offset_count = offset_count;
         }
         result
+    }
+
+    /// Returns whether the size limit was reached, after which nothing more is written.
+    #[must_use]
+    pub const fn is_stopped(&self) -> bool {
+        self.stopped
     }
 
     /// Adds a Question. If it cannot fit, it is rolled back, TC is set, and writing stops.
@@ -268,7 +280,8 @@ impl<'a, B: MessageBuffer> MessageBuilder<'a, B> {
     }
 
     /// Adds a record whose RDATA is written through a bounded, compression-aware hook.
-    /// A hook error rolls back the whole record. `SizeLimit` instead reports `Ok(false)`.
+    /// A hook error rolls back the whole record. `SizeLimit` instead reports `Ok(false)`, and
+    /// outside [`Self::try_optional`] also removes the earlier members of an Additional RRset.
     pub fn record_with(
         &mut self,
         section: Section,
@@ -293,6 +306,9 @@ impl<'a, B: MessageBuffer> MessageBuilder<'a, B> {
         self.check_count(index)?;
         let start = self.wire.len();
         let slots = self.offset_count;
+        if index == 3 && self.counts[3] == 0 {
+            self.additional_start = start;
+        }
         // RFC 1035 §3.2.1: Each RR carries NAME, TYPE, CLASS, TTL, RDLENGTH, and RDATA.
         let result = (|| {
             self.write_name(name)?;
@@ -318,7 +334,39 @@ impl<'a, B: MessageBuffer> MessageBuilder<'a, B> {
         let added = self.finish_entry(index, start, slots, result)?;
         // RFC 6891 §6.1.1: Track OPT uniqueness only after the complete record was added.
         self.has_opt |= added && rtype == Type::OPT;
+        // RFC 4035 §2.2: RRSIG RRs form no RRset, so earlier signatures stay.
+        if !added && index == 3 && !self.atomic && rtype != Type::RRSIG {
+            self.omit_rrset(name, rtype, class);
+        }
         Ok(added)
+    }
+
+    // RFC 2181 §9: omit an Additional RRset that does not fit as a whole; anything after its first
+    // member is optional too and goes with it, which keeps compression offsets valid.
+    fn omit_rrset(&mut self, name: NameRef<'_>, rtype: Type, class: Class) {
+        let mut start = self.additional_start;
+        let mut has_opt = false;
+        for index in 0..self.counts[3] {
+            let Some((owner, fixed)) = NameRef::from_validated(self.wire, start) else {
+                return;
+            };
+            let header = &self.wire[fixed..fixed + 10];
+            let member = Type(u16::from_be_bytes([header[0], header[1]]));
+            let next = fixed + 10 + usize::from(u16::from_be_bytes([header[8], header[9]]));
+            if member == rtype && header[2..4] == class.0.to_be_bytes() && owner == name {
+                self.wire.truncate_buffer(start);
+                self.counts[3] = index;
+                self.has_opt = has_opt;
+                while self.offset_count > 0
+                    && usize::from(self.offsets[self.offset_count - 1]) >= start
+                {
+                    self.offset_count -= 1;
+                }
+                return;
+            }
+            has_opt |= member == Type::OPT;
+            start = next;
+        }
     }
 
     /// Appends one pre-encoded OPT record from the reserved space and finishes.

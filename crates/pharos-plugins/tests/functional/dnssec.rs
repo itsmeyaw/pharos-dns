@@ -569,6 +569,73 @@ impl Next for Referral {
     }
 }
 
+struct Minfo;
+impl Next for Minfo {
+    async fn run(self, cx: &mut Context<'_, '_>) -> Outcome {
+        let q = cx.query.questions().next().unwrap();
+        let mut builder =
+            MessageBuilder::new(cx.response, cx.max_response_size, cx.query.id(), 0x8400).unwrap();
+        builder.question(q.name, q.qtype, q.qclass).unwrap();
+        builder
+            .record(
+                Section::Answer,
+                q.name,
+                Type::MINFO,
+                Class::IN,
+                60,
+                b"\x05Admin\x04MIEK\x02nl\0\x06Errors\x04miek\x02NL\0",
+            )
+            .unwrap();
+        let _ = builder.finish();
+        Outcome::Response
+    }
+}
+
+// RFC 4034 §6.2: the online signer signs legacy name-bearing types.
+#[tokio::test]
+async fn do_query_signs_minfo_with_uppercase_names() {
+    let base = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/dnssec/Kmiek.nl.+013+59725"
+    );
+    let text = format!("miek.nl {{\n dnssec {{\n key file {base}\n }}\n}}");
+    let chain = configure::<Chain>(&parse("Corefile", &text).unwrap(), directives()).unwrap();
+    let domain: Name = "miek.nl.".parse().unwrap();
+    let mut wire = Vec::with_capacity(1232);
+    let mut builder = MessageBuilder::new(&mut wire, 1232, 1, 0x100).unwrap();
+    builder
+        .question(domain.as_name_ref(), Type::MINFO, Class::IN)
+        .unwrap();
+    builder
+        .record(
+            Section::Additional,
+            NameRef::parse(&[0], 0).unwrap(),
+            Type::OPT,
+            Class(1232),
+            0x8000,
+            &[],
+        )
+        .unwrap();
+    let _ = builder.finish();
+    let mut response = Vec::with_capacity(1232);
+    let mut slots = [];
+    let mut cx = Context {
+        query: Message::parse(&wire).unwrap(),
+        client: "127.0.0.1:1".parse().unwrap(),
+        local: "127.0.0.1:53".parse().unwrap(),
+        transport: Transport::Dns,
+        protocol: Protocol::Udp,
+        domain: &domain,
+        metadata: Metadata::new(&mut slots),
+        response: &mut response,
+        max_response_size: 1232,
+    };
+    let dnssec = chain[0].config.dnssec.as_ref().unwrap();
+    assert_eq!(dnssec.serve(&mut cx, Minfo).await, Outcome::Response);
+    let reply = Message::parse(cx.response).unwrap();
+    verify_signatures(&reply.answers().collect::<Vec<_>>());
+}
+
 struct Unsupported;
 impl Next for Unsupported {
     async fn run(self, cx: &mut Context<'_, '_>) -> Outcome {

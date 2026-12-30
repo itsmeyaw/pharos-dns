@@ -10,7 +10,7 @@
 - AAAA Self Lookup does not allocate once the Listener's Self Lookup pools are
   warm (#86). Queries that do not need it do not allocate in this Plugin.
 - Self Lookup uses Listener size and EDNS handling, which can truncate the
-  intermediate Response. Unsupported name-bearing or malformed records in a
+  intermediate Response. Malformed records in a
   synthesized or error Response produce SERVFAIL rather than being copied.
 
 ## Differential scenarios

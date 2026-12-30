@@ -118,6 +118,8 @@ pub enum Protocol {
 pub struct Stream {
     producer: Arc<std::sync::Mutex<StreamProducer>>,
     signing: Option<StreamSigning>,
+    /// DO bit of the Query's OPT, when it had one.
+    edns: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -134,6 +136,7 @@ impl Stream {
         Self {
             producer: Arc::new(std::sync::Mutex::new(produce)),
             signing: None,
+            edns: None,
         }
     }
 

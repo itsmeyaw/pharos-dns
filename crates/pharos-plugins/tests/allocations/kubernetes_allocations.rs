@@ -198,9 +198,9 @@ async fn routed_kubernetes_cluster_ip_queries() {
             .unwrap()
             .unwrap();
         let after = GLOBAL.stats();
-        // One snapshot, one sorted Service list per encoding pass, and one shared Stream
-        // handle, independent of record count.
-        assert_eq!(after.allocations - before.allocations, 4);
+        // One snapshot, one set of sent records, one sorted Service list per encoding pass, and
+        // one shared Stream handle, independent of record count.
+        assert_eq!(after.allocations - before.allocations, 5);
         assert_eq!(after.reallocations - before.reallocations, 0);
         let mut wire = Vec::with_capacity(65535);
         let before = GLOBAL.stats();

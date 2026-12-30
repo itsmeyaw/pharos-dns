@@ -121,16 +121,12 @@ fn wire_parse_ignores_type0_bitmap_bits() {
     );
 }
 
+// RFC 5155 §4.1.2: nonzero Flags stay visible, so a consumer can ignore the RR; RFC 3597 §3: a
+// relayed RR is not rewritten.
 #[test]
-fn wire_parse_ignores_nsec3param_flags_and_writer_clears_them() {
+fn nsec3param_flags_survive_parse_and_write() {
     let parsed = Rdata::parse(Type::NSEC3PARAM, &[1, 0xff, 0, 1, 0]).unwrap();
-    assert!(matches!(parsed, Rdata::Nsec3param { flags: 0, .. }));
-    let data = Rdata::Nsec3param {
-        hash_algorithm: 1,
-        flags: 0xff,
-        iterations: 1,
-        salt: &[],
-    };
+    assert!(matches!(parsed, Rdata::Nsec3param { flags: 0xff, .. }));
     let root: Name = ".".parse().unwrap();
     let root = NameRef::parse(root.as_wire(), 0).unwrap();
     let mut wire = Vec::new();
@@ -142,11 +138,11 @@ fn wire_parse_ignores_nsec3param_flags_and_writer_clears_them() {
             Type::NSEC3PARAM,
             Class::IN,
             0,
-            |writer| data.write(writer),
+            |writer| parsed.write(writer),
         )
         .unwrap();
     let _ = builder.finish();
-    assert_eq!(&wire[23..], &[1, 0, 0, 1, 0]);
+    assert_eq!(&wire[23..], &[1, 0xff, 0, 1, 0]);
 }
 
 #[test]

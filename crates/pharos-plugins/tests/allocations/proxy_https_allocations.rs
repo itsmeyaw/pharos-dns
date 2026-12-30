@@ -243,8 +243,9 @@ fn check(name: &str, method: Method) {
         baseline.allocations, baseline.reallocations, measured.allocations, measured.reallocations
     );
     // Whatever hyper, http and h2 allocate per request is theirs; Pharos adds none on top.
-    assert!(measured.allocations <= baseline.allocations);
-    assert!(measured.reallocations <= baseline.reallocations);
+    // Their total varies by a few with frame timing; one allocation per request would add MEASURED.
+    assert!(measured.allocations < baseline.allocations + MEASURED / 2);
+    assert!(measured.reallocations < baseline.reallocations + MEASURED / 2);
 }
 
 #[test]

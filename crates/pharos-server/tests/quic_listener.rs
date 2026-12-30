@@ -4,7 +4,10 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -15,9 +18,10 @@ use pharos_server::{
     tls::{ClientAuth, ClientOptions, ServerOptions, ServerTls, client_config},
 };
 use quinn::{
-    ClientConfig, Connection, ConnectionError, Endpoint, VarInt, crypto::rustls::QuicClientConfig,
+    ClientConfig, Connection, ConnectionError, Endpoint, RecvStream, SendStream,
+    TransportErrorCode, VarInt, crypto::rustls::QuicClientConfig,
 };
-use tokio::{sync::Notify, time::timeout};
+use tokio::{net::UdpSocket, sync::Notify, time::timeout};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER: &str = "quic://127.0.0.1:0";
@@ -47,7 +51,7 @@ struct Doq {
     metrics: Option<QuicMetrics>,
     gate: Option<Arc<Notify>>,
     delay: Duration,
-    calls: Arc<std::sync::atomic::AtomicUsize>,
+    calls: Arc<AtomicUsize>,
 }
 
 impl Doq {
@@ -337,6 +341,172 @@ async fn stream_limit_blocks_extra_streams() {
     listeners.shutdown().await.unwrap();
 }
 
+/// A handshake that never completes: the relay passes the client's datagrams on and holds back the
+/// server's, except a Retry when `validate` lets the client prove its address. Also returns whether
+/// the server's last word was a Retry.
+async fn half_open(server: SocketAddr, validate: bool) -> (Endpoint, bool) {
+    let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    back.connect(server).await.unwrap();
+    let endpoint = client_endpoint(b"doq");
+    let connecting = endpoint
+        .connect(front.local_addr().unwrap(), "localhost")
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = connecting.await;
+    });
+    let mut datagram = [0; 65535];
+    let mut reply = [0; 65535];
+    let retried = timeout(TEST_TIMEOUT, async {
+        let mut client = None;
+        loop {
+            tokio::select! {
+                received = front.recv_from(&mut datagram) => {
+                    let (length, from) = received.unwrap();
+                    client = Some(from);
+                    back.send(&datagram[..length]).await.unwrap();
+                }
+                length = back.recv(&mut reply) => {
+                    let length = length.unwrap();
+                    // RFC 9000 §17.2.5: a Retry is a long header packet of type 3.
+                    let retry = reply[0] & 0xf0 == 0xf0;
+                    if !(validate && retry) {
+                        break retry;
+                    }
+                    front.send_to(&reply[..length], client.unwrap()).await.unwrap();
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    (endpoint, retried)
+}
+
+// RFC 9250 §5.5.2: at the limit one more handshake may learn why it is closed; others are refused.
+// RFC 9000 §5.2.2: a server refuses a connection with CONNECTION_REFUSED.
+#[tokio::test]
+async fn handshakes_count_against_the_limit_with_active_connections() {
+    let mut handler = Doq::new(&Registry::default());
+    handler.quic.max_connections = 2;
+    let (listeners, address) = listening(handler).await;
+    let (_first_endpoint, first) = connect(address).await;
+    let (_second_endpoint, second) = connect(address).await;
+    let ok = query(0, &[]);
+    assert_eq!(exchange(&first, &ok).await, ok);
+    assert_eq!(exchange(&second, &ok).await, ok);
+    let _held = half_open(address, true).await;
+    let endpoint = client_endpoint(b"doq");
+    let refused = timeout(
+        TEST_TIMEOUT,
+        endpoint.connect(address, "localhost").unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            &refused,
+            Err(ConnectionError::ConnectionClosed(close))
+                if close.error_code == TransportErrorCode::CONNECTION_REFUSED
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(exchange(&first, &ok).await, ok);
+    listeners.shutdown().await.unwrap();
+}
+
+// RFC 9000 §8.1.2: from half the limit a Retry keeps unproven addresses from holding a slot.
+#[tokio::test]
+async fn unvalidated_handshakes_do_not_lock_out_real_clients() {
+    let mut handler = Doq::new(&Registry::default());
+    handler.quic.max_connections = 4;
+    let (listeners, address) = listening(handler).await;
+    let mut held = Vec::new();
+    let mut retried = Vec::new();
+    for _ in 0..4 {
+        let (endpoint, retry) = half_open(address, false).await;
+        held.push(endpoint);
+        retried.push(retry);
+    }
+    let (_endpoint, connection) = connect(address).await;
+    let ok = query(0, &[]);
+    assert_eq!(exchange(&connection, &ok).await, ok);
+    // Below half the limit a handshake costs no extra round trip.
+    assert_eq!(retried, [false, false, true, true]);
+    listeners.shutdown().await.unwrap();
+}
+
+/// A Listener whose one worker is held by a Query the Chain never finishes.
+async fn holding_one_query(
+    registry: &Registry,
+) -> (
+    ListenerRegistry,
+    SocketAddr,
+    Arc<Notify>,
+    Arc<AtomicUsize>,
+    (Endpoint, Connection),
+    (SendStream, RecvStream),
+) {
+    let mut handler = Doq::new(registry);
+    handler.quic.worker_pool_size = 1;
+    let gate = Arc::new(Notify::new());
+    handler.gate = Some(Arc::clone(&gate));
+    let calls = Arc::clone(&handler.calls);
+    let (listeners, address) = listening(handler).await;
+    let client = connect(address).await;
+    let (mut send, recv) = client.1.open_bi().await.unwrap();
+    send.write_all(&frame(&query(0, &[]))).await.unwrap();
+    send.finish().unwrap();
+    called(&calls, 1).await;
+    (listeners, address, gate, calls, client, (send, recv))
+}
+
+async fn called(calls: &AtomicUsize, count: usize) {
+    timeout(TEST_TIMEOUT, async {
+        while calls.load(Ordering::Relaxed) < count {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the worker is still held");
+}
+
+// RFC 9250 §4.4: the transactions of a failed connection are abandoned, which frees their workers.
+#[tokio::test]
+async fn closing_the_connection_abandons_the_running_query() {
+    let (listeners, address, gate, calls, (_endpoint, connection), _stream) =
+        holding_one_query(&Registry::default()).await;
+    connection.close(VarInt::from_u32(0), b"");
+    let (_next_endpoint, next) = connect(address).await;
+    let ok = query(0, &[]);
+    let answered = tokio::spawn(async move { exchange(&next, &ok).await });
+    called(&calls, 2).await;
+    gate.notify_one();
+    answered.await.unwrap();
+    listeners.shutdown().await.unwrap();
+}
+
+// RFC 9250 §4.3.1: a cancelled transaction's Response is not sent and the connection goes on.
+// Known limit: STOP_SENDING is noticed only then, so the Query keeps its worker until the Chain ends.
+#[tokio::test]
+async fn stop_sending_resets_the_stream_once_the_chain_ends() {
+    let registry = Registry::default();
+    let (listeners, _, gate, calls, (_endpoint, connection), (_send, mut recv)) =
+        holding_one_query(&registry).await;
+    recv.stop(VarInt::from_u32(3)).unwrap();
+    let ok = query(0, &[]);
+    let answered = tokio::spawn(async move { exchange(&connection, &ok).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    gate.notify_one();
+    called(&calls, 2).await;
+    // The worker was freed only after the first stream was reset with DOQ_INTERNAL_ERROR.
+    assert_eq!(counter(&registry, "0x1"), "1");
+    gate.notify_one();
+    answered.await.unwrap();
+    listeners.shutdown().await.unwrap();
+}
+
 // CoreDNS v1.15.0 TestServerQUICServeQUICDefaultMaxConnections.
 #[tokio::test]
 async fn connection_limit_closes_extra_connections() {
@@ -377,6 +547,67 @@ async fn oversized_worker_pool_is_clamped_instead_of_panicking() {
     let (_endpoint, connection) = connect(address).await;
     let ok = query(0, &[]);
     assert_eq!(exchange(&connection, &ok).await, ok);
+    listeners.shutdown().await.unwrap();
+}
+
+// quic { max_streams N }: a value past the Listener's cap is clamped to 65535, not overflowed.
+// RFC 9000 §4.6: MAX_STREAMS credit is the number of streams the peer may open.
+#[tokio::test]
+async fn oversized_max_streams_is_clamped_instead_of_panicking() {
+    let mut handler = Doq::new(&Registry::default());
+    handler.quic.max_streams = usize::MAX;
+    let (listeners, address) = listening(handler).await;
+    let (_endpoint, connection) = connect(address).await;
+    // The initial credit is 65535 streams; the next one waits.
+    let mut held = Vec::new();
+    for _ in 0..u16::MAX {
+        let stream = timeout(TEST_TIMEOUT, connection.open_bi()).await;
+        held.push(stream.expect("stream within the cap").unwrap());
+    }
+    assert!(
+        timeout(Duration::from_millis(300), connection.open_bi())
+            .await
+            .is_err()
+    );
+    // Writing on the first stream opens no other one on the server.
+    let (mut send, mut recv) = held.swap_remove(0);
+    let ok = query(0, &[]);
+    send.write_all(&frame(&ok)).await.unwrap();
+    send.finish().unwrap();
+    let response = timeout(TEST_TIMEOUT, recv.read_to_end(70_000))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response, frame(&ok));
+    listeners.shutdown().await.unwrap();
+}
+
+// RFC 9250 §5.8: whatever `max_streams`, unread data stops at 256 streams' worth of credit.
+// RFC 9000 §4.1: MAX_DATA limits the data of all streams together.
+#[tokio::test]
+async fn unread_data_is_bounded_whatever_max_streams_is() {
+    let mut handler = Doq::new(&Registry::default());
+    handler.quic.max_streams = 1000;
+    handler.quic.worker_pool_size = 1;
+    handler.gate = Some(Arc::new(Notify::new()));
+    let (listeners, address) = listening(handler).await;
+    let (_endpoint, connection) = connect(address).await;
+    // The one worker takes the first Query, so no later stream is read.
+    let (mut first, _first) = connection.open_bi().await.unwrap();
+    first.write_all(&frame(&query(0, &[]))).await.unwrap();
+    first.finish().unwrap();
+    let chunk = vec![0; 65_000];
+    let mut held = Vec::new();
+    while held.len() < 300 {
+        let (mut send, recv) = connection.open_bi().await.unwrap();
+        let written = timeout(Duration::from_secs(1), send.write_all(&chunk)).await;
+        if written.is_err() {
+            break;
+        }
+        held.push((send, recv));
+    }
+    // 256 * 66 KiB is 266 such writes.
+    assert!((200..300).contains(&held.len()), "{} writes", held.len());
     listeners.shutdown().await.unwrap();
 }
 

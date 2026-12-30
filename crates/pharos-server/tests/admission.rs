@@ -49,6 +49,21 @@ fn rejects_invalid_queries_and_honors_class_flag() {
     ));
 }
 
+// RFC 5936 §2.1.1: an AXFR Query has one Question; more than one never reaches a Plugin.
+#[test]
+fn axfr_query_with_two_questions_is_formerr_before_chain() {
+    let mut wire = valid();
+    wire[5] = 2;
+    wire[16] = 252;
+    wire.extend_from_slice(&[1, b'a', 0, 0, 252, 0, 1]);
+    let mut response = Vec::with_capacity(512);
+    assert!(matches!(
+        admit(&wire, false, &mut response),
+        Admission::Respond
+    ));
+    assert_eq!(Message::parse(&response).unwrap().rcode(), Rcode::FORMERR);
+}
+
 #[test]
 fn bad_edns_version_is_answered_before_chain() {
     let mut wire = valid();
@@ -170,6 +185,25 @@ fn notify_ignores_valid_authority_and_additional_records() {
     assert_eq!(query.additional_count(), 0);
     assert_eq!(query.authorities().count(), 0);
     assert_eq!(query.additionals().count(), 0);
+}
+
+// RFC 6891 §6.1.1: more than one OPT is FORMERR; RFC 1996 §3.9 does not exempt NOTIFY.
+#[test]
+fn notify_with_two_opt_records_is_a_format_error() {
+    let mut wire = valid();
+    wire[2..4].copy_from_slice(&0x2000_u16.to_be_bytes());
+    wire[11] = 2;
+    for _ in 0..2 {
+        wire.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0]);
+    }
+    let mut response = Vec::with_capacity(512);
+    assert!(matches!(
+        admit(&wire, false, &mut response),
+        Admission::Respond
+    ));
+    let message = Message::parse(&response).unwrap();
+    assert_eq!(message.rcode(), Rcode::FORMERR);
+    assert!(message.opt().is_some());
 }
 
 #[test]

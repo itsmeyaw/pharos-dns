@@ -31,11 +31,8 @@ proptest! {
             prop_assert_eq!(record.name, name.clone());
             prop_assert_eq!(record.rtype, Type(*kind));
             prop_assert_eq!(record.class, Class(*class));
-            // RFC 2181 §8: high-bit TTL values are exposed as zero on receipt.
-            prop_assert_eq!(
-                record.ttl,
-                if *ttl & 0x8000_0000 != 0 { 0 } else { *ttl }
-            );
+            // RFC 8767 §4: every 32-bit TTL value is exposed unchanged.
+            prop_assert_eq!(record.ttl, *ttl);
             prop_assert_eq!(record.rdata, rdata.as_slice());
         }
     }

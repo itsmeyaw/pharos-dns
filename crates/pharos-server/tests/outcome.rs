@@ -557,3 +557,94 @@ fn unsigned_finalization_still_removes_tsig_following_opt() {
     assert_eq!(message.additional_count(), 1);
     assert!(message.opt().is_some());
 }
+
+/// A 512-octet overflow: NS `ns.<server_zone>` in Authority when `referral`, else an Answer TXT,
+/// followed by one A RRset at `first` and a second, oversized one at `ns.<server_zone>`.
+fn response_with_glue(referral: bool, server_zone: &str) -> Vec<u8> {
+    let name = |text: &str| text.parse::<pharos_proto::Name>().unwrap();
+    let (question, cut) = (name("www.child.example."), name("child.example."));
+    let first = name(&format!("ns1.{server_zone}"));
+    let second = name(&format!("ns2.{server_zone}"));
+    let mut wire = Vec::with_capacity(65535);
+    let mut builder = MessageBuilder::new(&mut wire, 65535, 0x1234, 0x8000).unwrap();
+    builder
+        .question(question.as_name_ref(), Type::A, Class::IN)
+        .unwrap();
+    if referral {
+        for server in [&first, &second] {
+            builder
+                .record_with(
+                    Section::Authority,
+                    cut.as_name_ref(),
+                    Type::NS,
+                    Class::IN,
+                    10,
+                    |writer| writer.write_name(server.as_name_ref()),
+                )
+                .unwrap();
+        }
+    } else {
+        builder
+            .record(
+                Section::Answer,
+                question.as_name_ref(),
+                Type::TXT,
+                Class::IN,
+                10,
+                &[1; 10],
+            )
+            .unwrap();
+    }
+    for (server, count) in [(&first, 2), (&second, 40)] {
+        for octet in 0..count {
+            builder
+                .record(
+                    Section::Additional,
+                    server.as_name_ref(),
+                    Type::A,
+                    Class::IN,
+                    10,
+                    &[192, 0, 2, octet],
+                )
+                .unwrap();
+        }
+    }
+    let _ = builder.finish();
+    wire
+}
+
+fn scrubbed(mut response: Vec<u8>) -> Vec<u8> {
+    let wire = query(false);
+    let query = Message::parse(&wire).unwrap();
+    finish_outcome(
+        query,
+        Protocol::Udp,
+        Outcome::Response,
+        &mut response,
+        |_| panic!(),
+    );
+    assert!(response.len() <= 512);
+    response
+}
+
+// RFC 2181 §9: an optional Additional RRset is omitted whole, without TC.
+// RFC 9471 §3.1: a Referral sets TC when in-domain glue does not fit; sibling glue is optional.
+#[test]
+fn truncation_omits_whole_additional_rrsets_and_flags_missing_in_domain_glue() {
+    for (referral, server_zone, tc) in [
+        (false, "child.example.", false),
+        (true, "child.example.", true),
+        (true, "sibling.example.", false),
+    ] {
+        let response = scrubbed(response_with_glue(referral, server_zone));
+        let message = Message::parse(&response).unwrap();
+        assert_eq!(message.tc(), tc, "{referral} {server_zone}");
+        assert_eq!(message.additional_count(), 2, "{referral} {server_zone}");
+        assert!(
+            message
+                .additionals()
+                .all(|rr| rr.name.to_string().starts_with("ns1.")),
+            "{referral} {server_zone}"
+        );
+    }
+}

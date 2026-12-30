@@ -838,6 +838,64 @@ async fn referral_includes_available_sibling_nameserver_glue() {
     );
 }
 
+/// The referral for `www.child.example.org.` in a Zone delegating `child` to `servers`,
+/// each with `addresses` glue A records.
+async fn glue_referral(servers: &[(String, u8)]) -> Vec<u8> {
+    let apex: Name = "example.org.".parse().unwrap();
+    let mut text = String::from(
+        "@ 60 IN SOA ns.example.org. hostmaster.example.org. 1 2 3 4 5\n@ 60 IN NS ns.example.org.\n",
+    );
+    for (server, addresses) in servers {
+        text += &format!("child 60 IN NS {server}\n");
+        for octet in 0..*addresses {
+            text += &format!("{server} 60 IN A 192.0.2.{octet}\n");
+        }
+    }
+    let records = ZoneParser::new(text.as_bytes(), apex.clone(), "glue.zone")
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let zone = Zone::from_records(apex, records).unwrap();
+    let query: Name = "www.child.example.org.".parse().unwrap();
+    let (outcome, response) = zone_response(&zone, &query, Type::A, Class::IN, false).await;
+    assert_eq!(outcome, Outcome::Response);
+    response
+}
+
+fn glue_counts(response: &[u8]) -> std::collections::BTreeMap<String, u8> {
+    let mut counts = std::collections::BTreeMap::new();
+    for rr in Message::parse(response).unwrap().additionals() {
+        *counts.entry(rr.name.to_string()).or_insert(0) += 1;
+    }
+    counts
+}
+
+// RFC 9471 §3.1: in-domain glue that does not fit sets TC; no RRset is cut short (RFC 2181 §9).
+#[tokio::test]
+async fn referral_sets_tc_when_in_domain_glue_does_not_fit() {
+    let servers: Vec<_> = (0..30)
+        .map(|index| (format!("ns{index:02}.child.example.org."), 3))
+        .collect();
+    let response = glue_referral(&servers).await;
+    assert!(Message::parse(&response).unwrap().tc());
+    let counts = glue_counts(&response);
+    assert!(!counts.is_empty());
+    assert!(counts.values().all(|&count| count == 3), "{counts:?}");
+}
+
+// RFC 9471 §3.2: sibling glue is optional, and never crowds out in-domain glue.
+#[tokio::test]
+async fn referral_omits_sibling_glue_without_tc_and_writes_in_domain_glue_first() {
+    let mut servers: Vec<_> = (0..24)
+        .map(|index| (format!("ns{index:02}.sibling.example.org."), 3))
+        .collect();
+    servers.push(("zz.child.example.org.".to_owned(), 3));
+    let response = glue_referral(&servers).await;
+    assert!(!Message::parse(&response).unwrap().tc());
+    let counts = glue_counts(&response);
+    assert_eq!(counts.get("zz.child.example.org."), Some(&3));
+    assert!(counts.values().all(|&count| count == 3), "{counts:?}");
+}
+
 #[tokio::test]
 async fn overlong_dname_substitution_returns_yxdomain_with_dname() {
     let apex: Name = "example.org.".parse().unwrap();
