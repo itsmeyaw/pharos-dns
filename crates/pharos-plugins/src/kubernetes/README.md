@@ -37,7 +37,8 @@
 - An ExternalName name returns its CNAME for every query type (RFC 1034 §4.3.2 step 3a). CoreDNS returns it only for CNAME, A and AAAA queries and answers NODATA for other types such as TXT, SRV, MX and HTTPS (`kubernetes.go:116-121,168-185`). A/AAAA responses use the target lookup's final RCODE and carry its Authority records on negative answers.
 - ExternalName A and AAAA Self Lookups use pooled buffers and futures (#86) but still allocate per Query: the result is copied out of the pool and the target Name is copied.
 - Shared with CoreDNS v1.15.0: names with no records of their own (`dns.<zone>`, `_tcp.<service>.<namespace>.svc.<zone>`, and TXT at the zone, `svc.<zone>` and `<namespace>.svc.<zone>`) get NXDOMAIN instead of NODATA (RFC 8020; kept for CoreDNS parity, #43).
-- Shared with CoreDNS v1.15.0: `dns-version.<zone>` A and non-PTR queries for existing reverse names get NXDOMAIN instead of NODATA (RFC 2308 §2.2; kept for CoreDNS parity, #43).
+- Shared with CoreDNS v1.15.0: `dns-version.<zone>` A gets NXDOMAIN instead of NODATA (RFC 2308 §2.2; kept for CoreDNS parity, #43).
+- A reverse name of a known address gets NODATA for QTYPEs other than PTR and ANY, where CoreDNS v1.15.0 gives NXDOMAIN (RFC 2308 §2.2). With `fallthrough` they pass to the next Plugin, as in CoreDNS, so it keeps serving its records there (ADR 0003); ANY gets the PTR.
 - Shared with CoreDNS v1.15.0: a SOA query for a name that does not exist gets NOERROR instead of NXDOMAIN (RFC 2308; kept for CoreDNS parity, #43).
 - Shared with CoreDNS v1.15.0: `dns-version` in a multicluster zone returns `1.1.0`; the multicluster DNS specification 1.0.0 (KEP-1645) says `1.0.0`.
 - Shared with CoreDNS v1.15.0: a ServiceImport without ports gets NXDOMAIN for A/AAAA, and a ServiceImport port without a protocol never matches `_tcp`; the MCS API defaults the protocol to TCP only in its documentation.

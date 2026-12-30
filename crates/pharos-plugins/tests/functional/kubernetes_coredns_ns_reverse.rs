@@ -601,3 +601,80 @@ async fn reverse_filtering_and_explicit_fallthrough() {
     chain.lifecycle.run(Phase::Shutdown).await.unwrap();
     task.abort();
 }
+
+// RFC 2308 §2.2: a name that exists without the queried type gets NODATA, not NXDOMAIN.
+// ADR 0003: with `fallthrough` the next Plugin still serves its records at that name.
+#[tokio::test]
+async fn known_reverse_owner_is_nodata_or_falls_through() {
+    let (endpoint, task) = api("192.0.2.200".parse().unwrap()).await;
+    let zone = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        zone.path(),
+        "@ 5 IN SOA ns.example. host.example. 0 7200 1800 86400 5\n@ 5 IN NS ns.example.\n100.0 5 IN A 192.0.2.250\n",
+    )
+    .unwrap();
+    let name = "100.0.0.10.in-addr.arpa.";
+    for option in ["", "fallthrough"] {
+        let text = format!(
+            ".:53 {{\n kubernetes {ZONES} {{\n  endpoint {endpoint}\n  startup_timeout 3s\n  {option}\n }}\n file {} 0.10.in-addr.arpa\n}}",
+            zone.path().display()
+        );
+        let chain = configure::<Chain>(&parse("Corefile", &text).unwrap(), directives())
+            .unwrap()
+            .remove(0)
+            .config;
+        chain.lifecycle.run(Phase::Startup).await.unwrap();
+        let own_soa = soa("0.10.in-addr.arpa.");
+        let file_soa =
+            "0.10.in-addr.arpa. SOA ns.example. host.example. 7200 1800 86400 5".to_string();
+        for kind in [Type::AAAA, Type::TXT, Type::SRV, Type::SOA] {
+            let (outcome, wire) = query_chain(&chain, name, kind).await;
+            assert_eq!(outcome, Outcome::Response, "{kind:?} {option}");
+            // `kubernetes` never passed an SOA Query at a reverse name on.
+            let authority = if option.is_empty() || kind == Type::SOA {
+                &own_soa
+            } else {
+                &file_soa
+            };
+            check(
+                &wire,
+                Rcode::NOERROR,
+                &[],
+                std::slice::from_ref(authority),
+                &[],
+                option,
+            );
+        }
+        let (_, wire) = query_chain(&chain, name, Type::A).await;
+        let answers: Vec<_> = Message::parse(&wire)
+            .unwrap()
+            .answers()
+            .map(record)
+            .collect();
+        if option.is_empty() {
+            check(
+                &wire,
+                Rcode::NOERROR,
+                &[],
+                std::slice::from_ref(&own_soa),
+                &[],
+                option,
+            );
+        } else {
+            assert_eq!(answers, [format!("{name} A 192.0.2.250")]);
+        }
+        for kind in [Type::PTR, Type::ANY] {
+            let (_, wire) = query_chain(&chain, name, kind).await;
+            check(
+                &wire,
+                Rcode::NOERROR,
+                &[format!("{name} PTR ep1a.svc1.testns.svc.cluster.local.")],
+                &[],
+                &[],
+                option,
+            );
+        }
+        chain.lifecycle.run(Phase::Shutdown).await.unwrap();
+    }
+    task.abort();
+}

@@ -599,6 +599,7 @@
 - k8s_external AXFR gives the SRV records and weights that Queries give at Service, port and headless endpoint names; CoreDNS v1.15.0 transfers one bare SRV per Service name for external addresses and weight 100 at endpoint names (RFC 5936 §3).
 - k8s_external AXFR leaves out Services under the apex label (`dns`), which Queries never answer; CoreDNS v1.15.0 includes them (RFC 5936 §3).
 - `kubernetes` and `k8s_external` keep one canonical form of each Service external IP, so PTR finds any spelling, an IPv4-mapped address counts as IPv4 and repeats are answered once (RFC 5952 §4, RFC 4291 §2.5.5.2).
+- Without `fallthrough`, `kubernetes` answers NODATA for QTYPEs other than PTR and ANY at the reverse name of a known address; CoreDNS v1.15.0 answers NXDOMAIN (RFC 2308 §2.2). With `fallthrough` both pass them to the next Plugin, except ANY, which Pharos answers with the PTR (RFC 1035 §3.2.3).
 - Multicluster accepts only `clusterset.local`; two-label source-cluster IDs are encoded as separate DNS labels, while CoreDNS v1.15.0 parses one cluster label (`plugin/kubernetes/parse.go`; KEP-1645 §§2.1,2.4.1–2.4.2).
 - `ignore empty_service` is accepted but does not suppress ClusterIP/ClusterSetIP records. `key!=value` selectors and repeated-key conjunctions are supported (conf/k8s #103).
 - Chased A/AAAA RCODE is NOERROR if any target answers; otherwise the final failed cycle determines RCODE (RFC 6604 §3; conf/k8s #103).
