@@ -810,18 +810,24 @@ fn generic_rdata(rtype: Type, data: &[u8]) -> Result<Vec<u8>, String> {
                     pos += 4 + len;
                 }
             }
-            b'g' if !missing => match out[1] {
-                1 | 2 => {
-                    let n = if out[1] == 1 { 4 } else { 16 };
-                    out.extend_from_slice(remaining.get(..n).ok_or("truncated generic gateway")?);
-                    pos += n;
+            // RFC 4025 §2.5 and RFC 8777 §4.2.4: types 1–3 require a gateway, even at the end.
+            b'g' => {
+                // RFC 8777 §§4.2.2–4.2.3: AMTRELAY's D bit shares the octet with the relay type.
+                let mask = if rtype == Type::AMTRELAY { 0x7f } else { 0xff };
+                match out[1] & mask {
+                    kind @ (1 | 2) => {
+                        let n = if kind == 1 { 4 } else { 16 };
+                        out.extend_from_slice(
+                            remaining.get(..n).ok_or("truncated generic gateway")?,
+                        );
+                        pos += n;
+                    }
+                    3 => {
+                        pos = generic_name(data, pos, &mut out)?;
+                    }
+                    _ => {}
                 }
-                3 => {
-                    pos = generic_name(data, pos, &mut out)?;
-                }
-                _ => {}
-            },
-            b'g' => {}
+            }
             // RFC 8005 §5: Generic HIP RDATA is 4-octet header, HIT, public key, then RVS names.
             b'h' if !missing => {
                 let hit = usize::from(out[0]);

@@ -424,3 +424,43 @@ fn generic_dnskey_data_follows_the_creation_rules() {
         }
     }
 }
+
+// RFC 8777 §4.2.2: the D bit shares the relay type octet and does not change the relay.
+#[test]
+fn generic_amtrelay_accepts_the_discovery_optional_bit() {
+    for wire in [
+        "0a80",
+        "0a81c0000201",
+        "0a8220010db8000000000000000000000001",
+        "0a830572656c617900",
+    ] {
+        let size = (wire.len() / 2).to_string();
+        assert!(
+            parse(Type::AMTRELAY, &[r"\#", &size, wire]).is_ok(),
+            "{wire}"
+        );
+    }
+    assert!(parse(Type::AMTRELAY, &[r"\#", "5", "0a81c00002"]).is_err());
+}
+
+// RFC 4025 §2.5 and RFC 8777 §§4.2.3–4.2.4: a gateway or relay type above 0 needs its field.
+#[test]
+fn generic_gateway_types_require_the_gateway() {
+    for kind in ["01", "02", "03", "81", "82", "83"] {
+        let data = format!("0a{kind}");
+        assert!(
+            parse(Type::AMTRELAY, &[r"\#", "2", &data]).is_err(),
+            "{data}"
+        );
+    }
+    for data in ["0a0102", "0a0202", "0a0302"] {
+        assert!(
+            parse(Type::IPSECKEY, &[r"\#", "3", data]).is_err(),
+            "{data}"
+        );
+    }
+    for data in ["0a00", "0a80"] {
+        assert!(parse(Type::AMTRELAY, &[r"\#", "2", data]).is_ok(), "{data}");
+    }
+    assert!(parse(Type::IPSECKEY, &[r"\#", "3", "0a0002"]).is_ok());
+}
