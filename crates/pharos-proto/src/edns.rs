@@ -281,6 +281,18 @@ impl ResponseOpt<'_, '_> {
             None
         })
     }
+    /// The CLASS and TTL to write over an OPT whose `rdata` already holds these options.
+    #[must_use]
+    pub fn header_for(&self, rdata: &[u8]) -> Option<(u16, u32)> {
+        let mut rest = rdata;
+        for option in self.selected() {
+            rest = rest.strip_prefix(option)?;
+        }
+        // RFC 7871 §6: an echo with a non-zero SCOPE is rewritten, so it is not unchanged.
+        let unchanged = rest.is_empty() && self.query_ecs.is_none_or(|ecs| ecs[7] == 0);
+        unchanged.then_some((self.source.size, self.source.ttl))
+    }
+
     /// Number of wire octets needed for this OPT.
     #[must_use]
     pub fn wire_len(&self) -> usize {

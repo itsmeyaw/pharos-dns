@@ -282,30 +282,27 @@ fn errors_are_logged_and_answered_and_other_codes_are_dropped() {
     );
 }
 
+// RFC 6891 §6.1.1: OPT may precede other Additional records. They stay while only the OPT's CLASS
+// and TTL change; a change of its options would move the compression targets behind it.
 #[test]
-fn nonfinal_opt_keeps_its_options_and_discards_following_records() {
-    let wire = query(true);
-    let query = Message::parse(&wire).unwrap();
-    let mut response = response(1);
-    response[11] = 2;
-    response.extend_from_slice(&[0, 0, 41, 2, 0, 0, 0, 0, 0, 0, 5, 0, 3, 0, 1, b'x']);
-    response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 127, 0, 0, 1]);
-    assert_eq!(
-        finish_outcome(
-            query,
-            Protocol::Udp,
-            Outcome::Response,
-            &mut response,
-            |_| panic!()
-        ),
-        Action::Respond
-    );
-    let message = Message::parse(&response).unwrap();
-    assert!(!message.tc());
-    assert_eq!(message.additional_count(), 1);
-    let opt = message.opt().unwrap();
-    assert_eq!(opt.udp_payload_size(), 4096);
-    assert_eq!(opt.options().as_bytes(), &[0, 3, 0, 1, b'x']);
+fn nonfinal_opt_keeps_following_records_unless_its_options_change() {
+    let kept = [0, 3, 0, 1, b'x'];
+    let keepalive = [0, 3, 0, 1, b'x', 0, 11, 0, 2, 0, 100];
+    let glue = [0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 127, 0, 0, 1];
+    for (options, additionals) in [(&kept[..], 2), (&keepalive, 1)] {
+        let mut upstream = response_with_options(1, options);
+        upstream[11] += 1;
+        upstream.extend_from_slice(&glue);
+        let response = finished(&query(true), Protocol::Udp, upstream);
+        let message = Message::parse(&response).unwrap();
+        assert!(!message.tc());
+        assert_eq!(message.additional_count(), additionals);
+        assert_eq!(response.ends_with(&glue), additionals == 2);
+        let opt = message.opt().unwrap();
+        assert_eq!(opt.udp_payload_size(), 4096);
+        assert!(opt.dnssec_ok());
+        assert_eq!(opt.options().as_bytes(), &kept);
+    }
 }
 
 #[test]

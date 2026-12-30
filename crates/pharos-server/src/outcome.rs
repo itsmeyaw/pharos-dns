@@ -341,6 +341,7 @@ fn scrub(
     ];
     let mut stopped = false;
     let mut required_truncated = false;
+    let mut patch = None;
     for (section, records) in [
         (1, message.answers()),
         (2, message.authorities()),
@@ -348,7 +349,19 @@ fn scrub(
     ] {
         for record in records {
             if record.rtype == Type::OPT {
-                // shortcut: records following OPT are dropped to preserve compression offsets.
+                // RFC 6891 §6.1.1: OPT need not be last; the records after it stay when only its
+                // CLASS and TTL change. A signature among them covers more than this Query asked for.
+                if counts[3] + 1 < message.additional_count()
+                    && wire.len() <= limit
+                    && let Some((size, ttl)) =
+                        response_opt.and_then(|opt| opt.header_for(record.rdata))
+                    && !has_final_signature(message)
+                {
+                    patch = Some((record.ttl_offset - 2, size, ttl));
+                    stopped = true;
+                    break;
+                }
+                // shortcut: records following a changed OPT are dropped to preserve compression offsets.
                 stopped = true;
                 break;
             }
@@ -364,6 +377,12 @@ fn scrub(
         if stopped {
             break;
         }
+    }
+    // RFC 1035 §4.1.3: CLASS then TTL; the RDATA and every offset stay where they are.
+    if let Some((class, size, ttl)) = patch {
+        wire[class..class + 2].copy_from_slice(&u16::to_be_bytes(size));
+        wire[class + 2..class + 6].copy_from_slice(&u32::to_be_bytes(ttl));
+        return Ok(());
     }
     if required_truncated {
         // RFC 2181 §9: Keep earlier complete RRsets and drop any group split by the cutoff.
