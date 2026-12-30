@@ -34,6 +34,12 @@ use tokio::{
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/tls");
 
+// RFC 2931 §3.1: a SIG(0) is a SIG RR with Type Covered 0, here a root signer and four signature octets.
+const SIG0: [u8; 34] = [
+    0, 0, 24, 0, 255, 0, 0, 0, 0, 0, 23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1,
+];
+
 /// What the stub answers a call with.
 #[derive(Clone)]
 enum Reply {
@@ -878,6 +884,63 @@ async fn a_signed_query_is_not_altered() {
     key.sign(&mut wire, now, 300, None).unwrap();
     assert_eq!(rcode(&ask_wire(&server, &wire).await), 5);
     assert_eq!(*queries.lock().unwrap(), [wire]);
+}
+
+// RFC 7873 §4.1: a Client Cookie differs per server address, so it stays on the client's hop.
+#[tokio::test]
+async fn a_client_cookie_does_not_reach_the_upstream() {
+    let (upstream, queries) = recording(echo).await;
+    let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
+    let cookie = [0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8];
+    assert_eq!(rcode(&ask_wire(&server, &with_options(&cookie)).await), 0);
+    assert_eq!(queries.lock().unwrap()[0], with_options(&[]));
+}
+
+// RFC 8945 §5.5, RFC 2931 §3.1: the signature covers AD, so a signed exchange is relayed unchanged.
+#[tokio::test]
+async fn a_reply_to_a_signed_query_keeps_its_signature_and_ad() {
+    // Without OPT, which the Listener would re-encode after the signature.
+    let mut tsig = query("www.example.org.", Type::A);
+    let key = TsigKey::new(
+        "key.example.".parse().unwrap(),
+        TsigAlgorithm::Sha256,
+        b"secret",
+    );
+    key.sign(&mut tsig, 1_700_000_000, 300, None).unwrap();
+    let mut sig0 = query("www.example.org.", Type::A);
+    sig0[11] = 1;
+    sig0.extend_from_slice(&SIG0);
+    for wire in [tsig, sig0] {
+        let upstream = stub(echo).await;
+        let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
+        let Reply::Message(reply) = echo(&wire) else {
+            unreachable!("echo replies with a Message");
+        };
+        assert_eq!(ask_wire(&server, &wire).await, reply);
+    }
+}
+
+// RFC 8945 §5.3.1: clearing AD breaks the MAC, so a TSIG the client never asked for goes with it.
+#[tokio::test]
+async fn a_reply_to_an_unsigned_query_loses_ad_and_tsig_together() {
+    let upstream = stub(|query| {
+        let mut wire = query.to_vec();
+        let key = TsigKey::new(
+            "spoof.example.".parse().unwrap(),
+            TsigAlgorithm::Sha256,
+            b"secret",
+        );
+        key.sign(&mut wire, 1_700_000_000, 300, None).unwrap();
+        wire[2] |= 0x80;
+        wire[3] |= 0x20;
+        Reply::Message(wire)
+    })
+    .await;
+    let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
+    let response = ask(&server, "www.example.org.").await;
+    let message = Message::parse(&response).unwrap();
+    assert!(!message.ad());
+    assert_eq!(message.additional_count(), 0);
 }
 
 // RFC 7871 §7.3: retry a REFUSED ECS Query without ECS.

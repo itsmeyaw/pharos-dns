@@ -219,6 +219,19 @@ impl Grpc {
     }
 }
 
+/// Clear AD as `forward` does, leaving a signed exchange as the Upstream signed it.
+fn clear_untrusted_ad(query: &Message<'_>, wire: &mut Vec<u8>) {
+    let response = Message::parse(wire).expect("call validated the Response");
+    if proxy::should_preserve_signed_response(proxy::has_transaction_security(query), &response) {
+        return;
+    }
+    let tsig = response
+        .ad()
+        .then(|| proxy::final_tsig(&response))
+        .flatten();
+    proxy::clear_ad(wire, tsig);
+}
+
 /// Adapt the OPT of the outgoing Query to this hop.
 fn sanitize(wire: &mut Vec<u8>) {
     // RFC 6891 §6.1.1: the OPT is an additional record, so ARCOUNT zero means none.
@@ -334,7 +347,7 @@ impl Plugin for Grpc {
                 cx.response.extend_from_slice(saved.contents());
             }
             // RFC 4035 §4.6: AD from an Upstream over a channel Pharos cannot vouch for is not trusted.
-            cx.response[3] &= !0x20;
+            clear_untrusted_ad(&cx.query, cx.response);
             // RFC 8945 §5.5: Listener clears AD if it re-signs this forwarded Response.
             cx.metadata.mark_forwarded_response();
             return Outcome::Response;
