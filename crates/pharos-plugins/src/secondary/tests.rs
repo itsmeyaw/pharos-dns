@@ -2038,3 +2038,41 @@ fn snapshot(apex: &Name, soa: &str) -> Arc<crate::zone::Zone> {
         .unwrap();
     Arc::new(crate::zone::Zone::from_records(apex.clone(), records).unwrap())
 }
+
+// RFC 1034 §4.3.5: migration copies the Zone, its deadline and expiry as one state.
+#[test]
+fn preserved_copy_is_consistent_while_the_source_is_refreshed() {
+    let old = plain_zone("127.0.0.1:53".parse().unwrap());
+    let short = snapshot(&old.config.apex, "1 10 10 1000 60");
+    let long = snapshot(&old.config.apex, "2 10 10 1000000 60");
+    update::confirm(&old, Some(Arc::clone(&short)));
+    let done = AtomicBool::new(false);
+    let start = tokio::time::Instant::now();
+    let started = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            started.wait();
+            while !done.load(Ordering::Relaxed) {
+                for next in [&long, &short] {
+                    update::confirm(&old, Some(Arc::clone(next)));
+                    // Without a pause outside the lock the writer starves the copier.
+                    for _ in 0..1_000 {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        });
+        let mut torn = 0;
+        started.wait();
+        for _ in 0..2_000 {
+            let new = plain_zone("127.0.0.1:53".parse().unwrap());
+            update::preserve(&old, &new);
+            let serial = new.current.load().as_ref().unwrap().serial();
+            let far =
+                *new.expire_at.lock().unwrap() - start > std::time::Duration::from_secs(500_000);
+            torn += usize::from((serial == Some(2)) != far);
+        }
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(torn, 0);
+    });
+}

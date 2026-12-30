@@ -215,11 +215,7 @@ pub(super) fn apply(shared: &Arc<Shared>, source: &SecondaryZone, catalog: Catal
             limits: source.config.limits,
         }));
         if let Some(old) = preserve {
-            zone.current.store(old.current.load_full());
-            // RFC 1034 §4.3.5: the preserved copy keeps its expiry deadline.
-            *zone.expire_at.lock().unwrap() = *old.expire_at.lock().unwrap();
-            zone.expired
-                .store(old.expired.load(Ordering::Relaxed), Ordering::Relaxed);
+            update::preserve(&old, &zone);
         }
         state
             .dynamic

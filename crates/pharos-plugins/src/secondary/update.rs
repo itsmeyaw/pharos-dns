@@ -297,7 +297,7 @@ async fn transfer_inner(
                     && serial_at_least(local, fetched)
                     && !zone.expired.load(Ordering::Relaxed)
                 {
-                    confirm(zone);
+                    confirm(zone, None);
                     return Ok(());
                 }
                 let apex = zone.config.apex.clone();
@@ -322,9 +322,7 @@ async fn transfer_inner(
                         continue;
                     }
                 };
-                // RFC 1035 §6.1.2: Publish a complete refreshed Zone snapshot atomically.
-                zone.current.store(Some(Arc::new(next)));
-                confirm(zone);
+                confirm(zone, Some(Arc::new(next)));
                 if let Some(catalog) = catalog {
                     super::catalog::apply(shared, zone, catalog);
                 }
@@ -439,7 +437,7 @@ async fn should_transfer_at(
                 // RFC 1034 §4.3.5: A successful unchanged SOA check renews this secondary copy.
                 // A newer serial does not: RFC 1035 §3.3.13 makes EXPIRE an upper limit until the transfer completes.
                 if !changed {
-                    confirm(zone);
+                    confirm(zone, None);
                 }
                 return Ok((changed, socket));
             }
@@ -477,11 +475,25 @@ pub(super) fn timers(zone: &SecondaryZone) -> (Duration, Duration, Duration) {
 }
 
 // RFC 1034 §4.3.5; RFC 1996 §3.11: a check or transfer confirming the copy restarts EXPIRE, NOTIFY ones too.
-fn confirm(zone: &SecondaryZone) {
-    let expire = timers(zone).2;
+// The `expire_at` lock keeps the copy, its deadline and `expired` one state.
+pub(super) fn confirm(zone: &SecondaryZone, next: Option<Arc<crate::zone::Zone>>) {
     let mut expire_at = zone.expire_at.lock().unwrap();
+    if let Some(next) = next {
+        // RFC 1035 §6.1.2: Publish a complete refreshed Zone snapshot atomically.
+        zone.current.store(Some(next));
+    }
+    let expire = timers(zone).2;
     *expire_at = tokio::time::Instant::now() + expire;
     zone.expired.store(false, Ordering::Relaxed);
+}
+
+// RFC 1034 §4.3.5: a migrated copy keeps its deadline and expiry.
+pub(super) fn preserve(old: &SecondaryZone, new: &SecondaryZone) {
+    let expire_at = old.expire_at.lock().unwrap();
+    new.current.store(old.current.load_full());
+    new.expired
+        .store(old.expired.load(Ordering::Relaxed), Ordering::Relaxed);
+    *new.expire_at.lock().unwrap() = *expire_at;
 }
 
 pub(super) fn expire_if_due(zone: &SecondaryZone) {
