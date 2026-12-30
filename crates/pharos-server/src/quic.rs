@@ -60,11 +60,17 @@ pub(crate) enum Kind {
 const MAX_POOLED: usize = 64;
 const MAX_POOLED_BYTES: usize = MAX_POOLED * 16 * 1024;
 
+/// quinn reserves state for every stream a peer may open when it accepts a connection.
+const MAX_STREAMS: u64 = u16::MAX as u64;
+
 /// RFC 9114 §6.2.1, RFC 9204 §4.2: the control stream and the QPACK encoder and decoder streams.
 const MIN_UNI_STREAMS: u64 = 3;
 
 /// One DoQ Message is at most 65535 octets plus its two-octet length (RFC 9250 §4.2).
 pub(crate) const STREAM_WINDOW: u32 = 66 * 1024;
+
+/// The most data one connection's streams may hold together: what the default `max_streams` of 256 gets.
+const MAX_WINDOW: u64 = 256 * STREAM_WINDOW as u64;
 
 /// Resource limits of a `quic://` Listener; defaults match CoreDNS v1.15.0.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -167,12 +173,13 @@ fn server_config(
     let streams = if options.max_streams == 0 {
         100
     } else {
-        options.max_streams as u64
+        // RFC 9000 §4.6: the MAX_STREAMS credit is the server's to choose; bound what one connection costs.
+        (options.max_streams as u64).min(MAX_STREAMS)
     };
     // RFC 9114 §10.5: bound the state a connection commits with stream credit and flow control.
     // RFC 9250 §5.8: bound what a connection can make the server buffer to its stream credit times one Message.
     // RFC 9000 §4.1: advertise stream and connection receive limits (MAX_STREAM_DATA, MAX_DATA).
-    let window = u64::from(STREAM_WINDOW) * streams;
+    let window = (u64::from(STREAM_WINDOW) * streams).min(MAX_WINDOW);
     // RFC 9000 §21.7: cap stream and aggregate receive credit at one 66 KiB Message per stream.
     transport.stream_receive_window(VarInt::from_u32(STREAM_WINDOW));
     // RFC 9000 §16: VarInt tops out at 2^62-1; larger values fall back to VarInt::MAX.

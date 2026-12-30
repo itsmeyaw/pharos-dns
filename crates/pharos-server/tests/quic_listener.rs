@@ -380,6 +380,67 @@ async fn oversized_worker_pool_is_clamped_instead_of_panicking() {
     listeners.shutdown().await.unwrap();
 }
 
+// quic { max_streams N }: a value past the Listener's cap is clamped to 65535, not overflowed.
+// RFC 9000 §4.6: MAX_STREAMS credit is the number of streams the peer may open.
+#[tokio::test]
+async fn oversized_max_streams_is_clamped_instead_of_panicking() {
+    let mut handler = Doq::new(&Registry::default());
+    handler.quic.max_streams = usize::MAX;
+    let (listeners, address) = listening(handler).await;
+    let (_endpoint, connection) = connect(address).await;
+    // The initial credit is 65535 streams; the next one waits.
+    let mut held = Vec::new();
+    for _ in 0..u16::MAX {
+        let stream = timeout(TEST_TIMEOUT, connection.open_bi()).await;
+        held.push(stream.expect("stream within the cap").unwrap());
+    }
+    assert!(
+        timeout(Duration::from_millis(300), connection.open_bi())
+            .await
+            .is_err()
+    );
+    // Writing on the first stream opens no other one on the server.
+    let (mut send, mut recv) = held.swap_remove(0);
+    let ok = query(0, &[]);
+    send.write_all(&frame(&ok)).await.unwrap();
+    send.finish().unwrap();
+    let response = timeout(TEST_TIMEOUT, recv.read_to_end(70_000))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response, frame(&ok));
+    listeners.shutdown().await.unwrap();
+}
+
+// RFC 9250 §5.8: whatever `max_streams`, unread data stops at 256 streams' worth of credit.
+// RFC 9000 §4.1: MAX_DATA limits the data of all streams together.
+#[tokio::test]
+async fn unread_data_is_bounded_whatever_max_streams_is() {
+    let mut handler = Doq::new(&Registry::default());
+    handler.quic.max_streams = 1000;
+    handler.quic.worker_pool_size = 1;
+    handler.gate = Some(Arc::new(Notify::new()));
+    let (listeners, address) = listening(handler).await;
+    let (_endpoint, connection) = connect(address).await;
+    // The one worker takes the first Query, so no later stream is read.
+    let (mut first, _first) = connection.open_bi().await.unwrap();
+    first.write_all(&frame(&query(0, &[]))).await.unwrap();
+    first.finish().unwrap();
+    let chunk = vec![0; 65_000];
+    let mut held = Vec::new();
+    while held.len() < 300 {
+        let (mut send, recv) = connection.open_bi().await.unwrap();
+        let written = timeout(Duration::from_secs(1), send.write_all(&chunk)).await;
+        if written.is_err() {
+            break;
+        }
+        held.push((send, recv));
+    }
+    // 256 * 66 KiB is 266 such writes.
+    assert!((200..300).contains(&held.len()), "{} writes", held.len());
+    listeners.shutdown().await.unwrap();
+}
+
 // CoreDNS v1.15.0 TestServerQUIC_ServeQUIC_StalledStreamDoesNotStarveWorkerPool.
 #[tokio::test]
 async fn worker_pool_exhaustion_delays_later_streams_until_a_worker_frees() {
