@@ -150,6 +150,7 @@
 - A `resolver` lookup whose TCP Response is still marked TC fails instead of using the partial addresses (RFC 2181 §9).
 - A Response to an unsigned forwarded Query that carries both a TSIG and AD reaches the client without either (RFC 4035 §4.6, RFC 8945 §5.3.1); CoreDNS relays both.
 - A TSIG-signed Query that carries edns-tcp-keepalive is never forwarded over UDP: it goes over TCP, byte-identical (RFC 7828 §3.2.1, RFC 8945 §5.5). CoreDNS does not change its transport.
+- `forward` removes the client's COOKIE option from unsigned Queries (RFC 7873 §4.1, RFC 6891 §6.2.6); CoreDNS forwards it. TSIG-signed Queries keep it.
 - **Partial**: Without the optional `local` Plugin, cache/forward may send `localhost.` queries upstream rather than synthesize loopback/negative answers (RFC 6761 §6.3).
 
 ## header

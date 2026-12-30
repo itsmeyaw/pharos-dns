@@ -544,6 +544,11 @@ pub(crate) fn sanitize_edns(
             read += option_len;
             continue;
         }
+        if code == 10 {
+            // RFC 7873 §4.1: A Client Cookie differs per server address, so the client's stays on its own hop.
+            read += option_len;
+            continue;
+        }
         if code == 8 && remove_ecs {
             // RFC 7871 §7.1.3: Retry REFUSED Queries without ECS.
             read += option_len;

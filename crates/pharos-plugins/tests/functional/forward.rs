@@ -692,6 +692,40 @@ async fn tsig_responses_pass_through_unchanged() {
 }
 
 #[tokio::test]
+async fn client_cookie_is_not_forwarded_to_upstreams() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = upstream.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut wire = [0; 512];
+        let (len, peer) = upstream.recv_from(&mut wire).await.unwrap();
+        let options: Vec<_> = Message::parse(&wire[..len])
+            .unwrap()
+            .opt()
+            .unwrap()
+            .options()
+            .iter()
+            .map(|option| option.code())
+            .collect();
+        wire[2] |= 0x80;
+        upstream.send_to(&wire[..len], peer).await.unwrap();
+        options
+    });
+    let chain = chain(&format!(".:0 {{\n forward . {address}\n}}"));
+    let mut query = QUERY.to_vec();
+    query[11] = 1;
+    // OPT with an 8-octet COOKIE (10) and an empty NSID (3).
+    query.extend_from_slice(&[
+        0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 16, 0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0, 3, 0, 0,
+    ]);
+
+    let (outcome, _, _) = run_query(&chain, &query).await;
+
+    assert_eq!(outcome, Outcome::Response);
+    // RFC 7873 §4.1: a Client Cookie is never shared between server addresses.
+    assert_eq!(task.await.unwrap(), [3]);
+}
+
+#[tokio::test]
 async fn refused_ecs_query_retries_without_ecs() {
     let (address, upstream) = ecs_refused_upstream(false).await;
     let chain = chain(&format!(".:0 {{\n forward . {address}\n}}"));
