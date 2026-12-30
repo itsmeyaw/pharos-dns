@@ -187,14 +187,17 @@ fn header_error(wire: &[u8], response: &mut Vec<u8>, rcode: Rcode) {
         response.extend_from_slice(&[0; 8]);
         return;
     };
-    // RFC 1035 §4.1.1: copy validated Questions into the Response.
-    if let Some(query) = &query {
-        for question in query.questions() {
-            let _ = builder.question(question.name, question.qtype, question.qclass);
+    // RFC 9619 §4: an over-count Query gets no Question back, so a Response never holds two.
+    if wire[4..6] == [0, 1] {
+        // RFC 1035 §4.1.1: copy the validated Question into the Response.
+        if let Some(query) = &query {
+            for question in query.questions() {
+                let _ = builder.question(question.name, question.qtype, question.qclass);
+            }
+        } else if let Some((name, qtype, qclass)) = raw_question(wire, &mut pointer_budget) {
+            // RFC 1035 §4.1.2: recover the Question from an otherwise malformed Message.
+            let _ = builder.question(name, qtype, qclass);
         }
-    } else if let Some((name, qtype, qclass)) = raw_question(wire, &mut pointer_budget) {
-        // RFC 1035 §4.1.2: recover the first Question from an otherwise malformed Message.
-        let _ = builder.question(name, qtype, qclass);
     }
     // RFC 6891 §7: include an OPT Response when a valid Query contained OPT.
     if let Some(opt) = query.as_ref().and_then(Message::opt) {
@@ -226,7 +229,7 @@ fn raw_question<'a>(
     wire: &'a [u8],
     pointer_budget: &mut usize,
 ) -> Option<(NameRef<'a>, Type, Class)> {
-    if wire.len() < 12 || u16::from_be_bytes([wire[4], wire[5]]) == 0 {
+    if wire.len() < 12 {
         return None;
     }
     let name = NameRef::parse_with_budget(wire, 12, pointer_budget).ok()?;

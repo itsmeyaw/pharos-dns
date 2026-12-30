@@ -393,3 +393,17 @@ fn malformed_opt_is_formerr_with_opt_for_every_opcode() {
         }
     }
 }
+
+// RFC 9619 §4: QDCOUNT above one is FORMERR; no Question is echoed, as in BIND and CoreDNS.
+#[test]
+fn over_count_query_is_formerr_without_a_question() {
+    let mut wire = valid();
+    wire[5] = 2;
+    wire.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1]);
+    for wire in [wire, edns_query(0, 1, 1, 2, 0)] {
+        let response = rejection(&wire);
+        let message = Message::parse(&response).unwrap();
+        assert_eq!(message.rcode(), Rcode::FORMERR);
+        assert_eq!(message.question_count(), 0);
+    }
+}
