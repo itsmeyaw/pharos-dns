@@ -1203,9 +1203,12 @@ impl Zone {
         } else if let Some(response) = external {
             // RFC 1034 §5.2.2: Preserve an error response when an alias target does not exist.
             match response.rcode() {
-                Rcode::SERVFAIL => Rcode::SERVFAIL,
-                Rcode::NXDOMAIN => Rcode::NXDOMAIN,
-                _ => Rcode::NOERROR,
+                // RFC 1034 §4.3.2: this server does not serve the target; the alias is the answer.
+                Rcode::REFUSED => Rcode::NOERROR,
+                // RFC 6891 §6.1.3: an extended RCODE concerns that lookup, not this Response.
+                rcode if rcode.0 > 15 => Rcode::SERVFAIL,
+                // RFC 6604 §3: the last query cycle sets the chain's RCODE.
+                rcode => rcode,
             }
         // RFC 8659 §6.2: An unknown RR type at an existing name returns RCODE 0.
         // RFC 8020 §3.1: An empty non-terminal returns NOERROR with an empty Answer as NODATA.

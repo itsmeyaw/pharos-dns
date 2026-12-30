@@ -545,7 +545,7 @@ async fn dnssec_ok_serves_rrsigs_and_nsec_denial() {
 
 #[tokio::test]
 async fn external_alias_preserves_target_rcode_and_truncation() {
-    let wire = external_alias_test(false).await;
+    let wire = external_alias_test(Some(Rcode::SERVFAIL)).await;
     let response = Message::parse(&wire).unwrap();
     assert_eq!(response.rcode(), Rcode::SERVFAIL);
     assert!(response.tc());
@@ -555,7 +555,7 @@ async fn external_alias_preserves_target_rcode_and_truncation() {
 // RFC 2308 §2.2: a CNAME into a Referral keeps the delegation and claims no NODATA.
 #[tokio::test]
 async fn external_alias_to_a_referral_keeps_the_delegation() {
-    let wire = external_alias_test(true).await;
+    let wire = external_alias_test(None).await;
     let response = Message::parse(&wire).unwrap();
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert_eq!(response.answer_count(), 1);
@@ -712,27 +712,42 @@ async fn axfr_class_mismatch_returns_notauth_on_wire() {
     assert_eq!(Message::parse(&response).unwrap().rcode(), Rcode::NOTAUTH);
 }
 
-/// Resolves `external.example.org.` with its CNAME target answered by a stub Server Block.
-async fn external_alias_test(referral: bool) -> Vec<u8> {
+/// Resolves `external.example.org.` with its CNAME target answered by a stub Server Block: a
+/// truncated reply with `target`'s RCODE, or a Referral for `None`.
+async fn external_alias_test(target: Option<Rcode>) -> Vec<u8> {
     use pharos_proto::Section;
     use pharos_server::{Action, Handler, ListenerKey, Router, Server};
     use std::sync::Arc;
     enum Route {
         File(Box<Chain>),
-        Target,
+        Target(Rcode),
         Referral,
     }
     impl pharos_server::Chain for Route {
         async fn serve(&self, cx: &mut Context<'_, '_>) -> Outcome {
             match self {
                 Self::File(chain) => chain.serve(cx).await,
-                Self::Target => {
+                Self::Target(rcode) => {
                     let question = cx.query.questions().next().unwrap();
+                    let flags = 0x8200 | (rcode.0 & 15);
                     let mut builder =
-                        MessageBuilder::new(cx.response, 512, cx.query.id(), 0x8202).unwrap();
+                        MessageBuilder::new(cx.response, 512, cx.query.id(), flags).unwrap();
                     builder
                         .question(question.name, question.qtype, question.qclass)
                         .unwrap();
+                    // RFC 6891 §6.1.3: the OPT TTL holds the upper bits of an extended RCODE.
+                    if rcode.0 > 15 {
+                        builder
+                            .record(
+                                Section::Additional,
+                                NameRef::parse(&[0], 0).unwrap(),
+                                Type::OPT,
+                                Class(1232),
+                                u32::from(rcode.0 >> 4) << 24,
+                                &[],
+                            )
+                            .unwrap();
+                    }
                     let _ = builder.finish();
                     Outcome::Response
                 }
@@ -797,11 +812,7 @@ async fn external_alias_test(referral: bool) -> Vec<u8> {
     router.add(
         key,
         "outside.test.".parse().unwrap(),
-        Some(if referral {
-            Route::Referral
-        } else {
-            Route::Target
-        }),
+        Some(target.map_or(Route::Referral, Route::Target)),
         vec![],
     );
     let server = Arc::new(Server::new(router, key));
@@ -815,6 +826,19 @@ async fn external_alias_test(referral: bool) -> Vec<u8> {
             Class::IN,
         )
         .unwrap();
+    // An extended RCODE needs a Query with OPT to travel back.
+    if target.is_some_and(|rcode| rcode.0 > 15) {
+        builder
+            .record(
+                pharos_proto::Section::Additional,
+                NameRef::parse(&[0], 0).unwrap(),
+                Type::OPT,
+                Class(1232),
+                0,
+                &[],
+            )
+            .unwrap();
+    }
     let _ = builder.finish();
     let mut wire = Vec::with_capacity(65535);
     assert_eq!(
@@ -1248,6 +1272,27 @@ async fn duplicate_zone_entries_notify_each_configured_name() {
     lifecycle.run(Phase::Shutdown).await.unwrap();
 }
 
+// RFC 6604 §3: the chain takes the RCODE of its last query cycle. A REFUSED Self Lookup is no
+// cycle: this server does not serve the target (RFC 1034 §4.3.2).
+#[tokio::test]
+async fn external_alias_takes_the_rcode_of_the_target() {
+    for (target, expected) in [
+        (Rcode::NXDOMAIN, Rcode::NXDOMAIN),
+        (Rcode::YXDOMAIN, Rcode::YXDOMAIN),
+        (Rcode::NOTIMP, Rcode::NOTIMP),
+        (Rcode::FORMERR, Rcode::FORMERR),
+        (Rcode::REFUSED, Rcode::NOERROR),
+        // RFC 6891 §6.1.3: an extended RCODE belongs to the lookup, not to this Response.
+        (Rcode(23), Rcode::SERVFAIL),
+    ] {
+        let wire = external_alias_test(Some(target)).await;
+        let response = Message::parse(&wire).unwrap();
+        assert_eq!(response.rcode(), expected, "{target:?}");
+        assert_eq!(response.flags() & 0x00f0, 0, "{target:?}");
+        assert_eq!(response.answer_count(), 1, "{target:?}");
+    }
+}
+
 /// A stored-signed Zone: SOA TTL 3600 and MINIMUM 120, NSEC records stored with TTL 3600.
 /// Canonical order: apex, alias, child, dangling, far, ns, *.wild, www.
 const SIGNED_ZONE: &str = "$TTL 3600
@@ -1429,5 +1474,22 @@ async fn wildcard_answer_proves_there_is_no_closer_name() {
             ("example.org.", Type::NS),
             ("*.wild.example.org.", Type::NSEC),
         ])
+    );
+}
+
+// RFC 6672 §2.2, RFC 6604 §3: a chased DNAME that overflows makes the whole chain YXDOMAIN.
+#[tokio::test]
+async fn alias_into_an_overflowing_dname_is_yxdomain() {
+    let label = "a".repeat(63);
+    let long = "t".repeat(63);
+    let zone = format!(
+        "@ 60 IN SOA ns.example.org. hostmaster.example.org. 1 2 3 4 5\n@ 60 IN NS ns.example.org.\nalias 60 IN CNAME {label}.{label}.{label}.d\nd 60 IN DNAME {long}.{long}.\n"
+    );
+    let wire = ask_zones(&[("example.org", &zone)], "alias.example.org.", Type::A).await;
+    let response = Message::parse(&wire).unwrap();
+    assert_eq!(response.rcode(), Rcode::YXDOMAIN);
+    assert_eq!(
+        response.answers().map(|rr| rr.rtype).collect::<Vec<_>>(),
+        [Type::CNAME, Type::DNAME]
     );
 }
