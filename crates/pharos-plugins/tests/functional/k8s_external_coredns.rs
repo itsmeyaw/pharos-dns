@@ -606,6 +606,8 @@ async fn several_hostnames_publish_one_alias() {
         ),
         case!("aliases.testns.example.com.", SRV, NOERROR, [CNAME], [], []),
         case!("aliases.testns.example.com.", TXT, NOERROR, [CNAME], [], []),
+        case!("aliases.testns.example.com.", NS, NOERROR, [CNAME], [], []),
+        case!("aliases.testns.example.com.", SOA, NOERROR, [CNAME], [], []),
         case!(
             "aliases.testns.example.com.",
             CNAME,
