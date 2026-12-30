@@ -162,6 +162,13 @@ impl Grpc {
         if !matched {
             return Call::OtherQuestion;
         }
+        // RFC 7871 §§7.3, 11.2: discard a Response whose ECS does not match the Query sent.
+        if proxy::has_ecs(&response)
+            && !Message::parse(sent.chunk()).is_ok_and(|sent| proxy::same_ecs(&sent, &response))
+        {
+            out.clear();
+            return Call::Failed;
+        }
         Call::Answered(response.rcode())
     }
 

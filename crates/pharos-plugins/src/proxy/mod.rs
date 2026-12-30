@@ -295,7 +295,7 @@ fn keepalive_zero(message: &Message<'_>) -> bool {
         .any(|option| matches!(option, EdnsOption::TcpKeepalive(Some(0))))
 }
 
-fn same_ecs(request: &Message<'_>, response: &Message<'_>) -> bool {
+pub(crate) fn same_ecs(request: &Message<'_>, response: &Message<'_>) -> bool {
     if request.opt().is_none() {
         return !has_ecs(response);
     }

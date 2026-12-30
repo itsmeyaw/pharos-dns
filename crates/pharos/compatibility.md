@@ -143,7 +143,7 @@
 
 - [grpc Plugin notes](../crates/pharos-plugins/src/grpc/README.md)
 - `grpc` TOs follow CoreDNS `HostPortOrFile`, including schemes and file nameservers that only fail at the first Query. A service-name port such as `:domain` fails the call, where grpc-go dials it. AD is cleared on replies (RFC 4035 §4.6), CoreDNS preserves it.
-- `grpc` handles EDNS Client Subnet where CoreDNS passes it through: unsigned Queries are sent with SCOPE PREFIX-LENGTH 0 and without edns-tcp-keepalive, and REFUSED ECS Queries are retried without ECS (RFC 7871 §§6, 7.3). An IPv6 zone is not sent in `:authority` (RFC 9844 §6).
+- `grpc` handles EDNS Client Subnet where CoreDNS passes it through: unsigned Queries are sent with SCOPE PREFIX-LENGTH 0 and without edns-tcp-keepalive, REFUSED ECS Queries are retried without ECS, and replies with mismatched ECS are discarded (RFC 7871 §§6, 7.3, 11.2). An IPv6 zone is not sent in `:authority` (RFC 9844 §6).
 
 ## grpc_server
 

@@ -935,6 +935,75 @@ async fn a_failed_ecs_retry_keeps_the_refused_reply() {
     assert_eq!(upstream.calls(), 2);
 }
 
+// RFC 7871 §§7.3, 11.2: a Response whose FAMILY, SOURCE PREFIX-LENGTH or ADDRESS differ is discarded.
+#[tokio::test]
+async fn a_reply_with_another_ecs_is_discarded() {
+    // Offsets from the end of the echoed Query: FAMILY, SOURCE PREFIX-LENGTH, ADDRESS.
+    for (from_end, value) in [(6, 2), (5, 16), (1, 3)] {
+        let other = stub(move |query| {
+            let mut wire = query.to_vec();
+            wire[2] |= 0x80;
+            let at = wire.len() - from_end;
+            wire[at] = value;
+            if from_end == 6 {
+                // FAMILY 2 keeps the ADDRESS octets valid.
+                assert_eq!(wire[at - 1], 0);
+            }
+            Reply::Message(wire)
+        })
+        .await;
+        let good = stub(echo).await;
+        let (server, _, _) = front(&grpc_block(
+            &format!("{} {}", other.address, good.address),
+            " policy sequential",
+        ));
+        let response = ask_wire(&server, &with_options(ECS)).await;
+        assert_eq!(rcode(&response), 0, "{from_end}");
+        assert_eq!((other.calls(), good.calls()), (1, 1), "{from_end}");
+        let (server, _, _) = front(&grpc_block(&other.address.to_string(), ""));
+        let response = ask_wire(&server, &with_options(ECS)).await;
+        assert_eq!(rcode(&response), 2, "{from_end}");
+    }
+}
+
+// RFC 7871 §11.2: ECS in a Response to a Query without it matches nothing.
+#[tokio::test]
+async fn unsolicited_ecs_is_discarded() {
+    let upstream = stub(|_| {
+        let mut wire = with_options(ECS);
+        wire[2] |= 0x80;
+        Reply::Message(wire)
+    })
+    .await;
+    let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
+    assert_eq!(rcode(&ask(&server, "www.example.org.").await), 2);
+    let response = ask_wire(&server, &with_options(&[])).await;
+    assert_eq!(rcode(&response), 2);
+}
+
+// RFC 7871 §§7.2.2, 7.3: a SCOPE longer than SOURCE, or no ECS at all, is relayed.
+#[tokio::test]
+async fn a_matching_or_absent_ecs_reply_is_the_answer() {
+    let scoped = stub(|query| {
+        let mut wire = query.to_vec();
+        wire[2] |= 0x80;
+        let at = wire.len() - 4;
+        wire[at] = 32;
+        Reply::Message(wire)
+    })
+    .await;
+    let bare = stub(|_| {
+        let mut wire = with_options(&[]);
+        wire[2] |= 0x80;
+        Reply::Message(wire)
+    })
+    .await;
+    for upstream in [&scoped, &bare] {
+        let (server, _, _) = front(&grpc_block(&upstream.address.to_string(), ""));
+        assert_eq!(rcode(&ask_wire(&server, &with_options(ECS)).await), 0);
+    }
+}
+
 // RFC 9844 §6, RFC 4007 §11.2: the zone identifier is local and is not sent in `:authority`.
 #[tokio::test]
 async fn the_authority_omits_the_zone_id() {
