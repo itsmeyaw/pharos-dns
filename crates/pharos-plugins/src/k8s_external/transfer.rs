@@ -302,12 +302,16 @@ fn entries<'a>(
 ) -> impl Iterator<Item = (&'a EndpointAddress, &'a pharos_kubernetes::object::Port)> {
     index
         .endpoints_unfiltered(&service.namespace, &service.name)
-        .flat_map(|ep| {
+        .flat_map(move |ep| {
             ep.addresses
                 .iter()
                 // Kubernetes DNS spec 1.1.0 §2.1: only DNS-eligible endpoints are transferred.
-                .filter(|address| address.dns_eligible(service.tolerate_unready_endpoints))
-                .flat_map(|address| ep.ports.iter().map(move |port| (address, port)))
+                .filter(move |address| address.dns_eligible(service.tolerate_unready_endpoints))
+                .flat_map(move |address| {
+                    ep.ports
+                        .iter()
+                        .map(move |port| (address, port.or_service_port(&service.ports)))
+                })
         })
 }
 
@@ -624,7 +628,7 @@ fn generate<'a>(
     index: &'a Index,
     seen: &mut HashMap<Seen<'a>, usize>,
 ) -> Result<(), Error> {
-    let current = index.external_serial();
+    let current = index.transfer_external_serial();
     // RFC 1995 §2: a current IXFR is a single SOA; UDP IXFR returns the current SOA.
     if snapshot.request.qtype == Type::IXFR
         && serial_at_least(snapshot.request.serial, current)

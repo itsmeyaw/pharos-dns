@@ -68,6 +68,8 @@ pub(super) struct Item {
     wire: Box<[u8]>,
     ttl_offsets: Box<[u32]>,
     ttl: u32,
+    // RFC 9520 §3.2: a failure's backoff step, which `cap_failure` leaves alone.
+    backoff: u32,
     // RFC 1035 §6.1.3: Track cached TTL age from an absolute monotonic insertion time.
     stored: Instant,
     hits: i64,
@@ -82,6 +84,8 @@ pub(super) struct Item {
 pub(super) struct Hit {
     pub key: u64,
     pub stale: bool,
+    pub failure: bool,
+    pub ttl: u32,
     pub refresh: Option<Instant>,
     pub generation: Instant,
 }
@@ -118,14 +122,50 @@ impl Store {
             .is_some_and(|item| item.stored == stored)
     }
 
+    /// How long the resolution failure cached at `key` still suppresses upstream Queries.
+    pub(super) fn failure_remaining(&self, key: u64) -> Option<Duration> {
+        let shard = self.shards[key as usize & 255].lock().unwrap();
+        let item = shard.items.get(&key).filter(|item| item.failure)?;
+        Duration::from_secs(u64::from(item.ttl))
+            .checked_sub(item.stored.elapsed())
+            .filter(|remaining| !remaining.is_zero())
+    }
+
+    /// Whether any entry's refresh is still in flight.
+    #[cfg(test)]
+    pub(super) fn refreshing(&self) -> bool {
+        self.shards.iter().any(|shard| {
+            shard.lock().unwrap().items.values().any(|item| {
+                item.refreshing
+                    || item
+                        .last_known_good
+                        .as_ref()
+                        .is_some_and(|old| old.refreshing)
+            })
+        })
+    }
+
+    /// Moves every entry `by` into the past, so tests need not sleep until it expires.
+    #[cfg(test)]
+    pub(super) fn age(&self, by: Duration) {
+        for shard in &self.shards {
+            shard
+                .lock()
+                .unwrap()
+                .items
+                .values_mut()
+                .for_each(|item| item.age(by));
+        }
+    }
+
     pub(super) fn next_failure_ttl(&self, key: u64, base: u32) -> u32 {
         let shard = self.shards[key as usize & 255].lock().unwrap();
         let previous = shard.items.get(&key).filter(|item| item.failure);
         // RFC 9520 §3.2: Exponentially increase repeated failure caching, capped at 5 minutes.
         previous
             // RFC 9520 §3.2: Treat failures within two TTLs as persistent; reset after that local window.
-            .filter(|item| item.stored.elapsed() < Duration::from_secs(u64::from(item.ttl) * 2))
-            .map_or(base, |item| item.ttl.saturating_mul(2).max(base))
+            .filter(|item| item.stored.elapsed() < Duration::from_secs(u64::from(item.backoff) * 2))
+            .map_or(base, |item| item.backoff.saturating_mul(2).max(base))
             .min(300)
     }
 
@@ -351,8 +391,10 @@ impl Store {
             item.last_hit = Some(now);
         }
         let threshold = (u64::from(item.ttl) * config.prefetch_percentage as u64).div_ceil(100);
+        // RFC 9520 §3.2: never prefetch a cached resolution failure before it expires.
         let wanted = stale
-            || (config.prefetch_amount > 0
+            || (!item.failure
+                && config.prefetch_amount > 0
                 && item.hits >= config.prefetch_amount
                 && u64::from(item.ttl) - elapsed <= threshold);
         let refresh =
@@ -365,6 +407,8 @@ impl Store {
         Some(Hit {
             key: item_key,
             stale,
+            failure: item.failure,
+            ttl: item.ttl,
             refresh,
             generation,
         })
@@ -416,6 +460,15 @@ impl Store {
 }
 
 impl Item {
+    #[cfg(test)]
+    fn age(&mut self, by: Duration) {
+        self.stored -= by;
+        self.retry_after = self.retry_after.map(|at| at - by);
+        if let Some(old) = &mut self.last_known_good {
+            old.age(by);
+        }
+    }
+
     fn wire_bytes(&self) -> usize {
         // CoreDNS cache: retained positive Responses consume the same wire budget.
         self.wire.len()
@@ -423,6 +476,17 @@ impl Item {
                 .last_known_good
                 .as_ref()
                 .map_or(0, |good| good.wire.len())
+    }
+
+    /// Ends a failed refresh's entry when the answer it was refreshing stops being usable.
+    pub(super) fn cap_failure(&mut self, usable_until: Instant) {
+        let left = usable_until.saturating_duration_since(self.stored);
+        if self.failure && !left.is_zero() {
+            // RFC 9520 §3.2: cache a failure for at least 1 second; rounding up to whole seconds
+            // keeps that minimum and allows one refresh per cached answer.
+            let left = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+            self.ttl = self.ttl.min(u32::try_from(left).unwrap_or(u32::MAX));
+        }
     }
 
     // RFC 2181 §5.4.1: Preserve sections so additional data cannot become an answer.
@@ -474,6 +538,7 @@ impl Item {
             wire: wire.into_boxed_slice(),
             ttl_offsets,
             ttl,
+            backoff: ttl,
             stored: Instant::now(),
             hits: 0,
             last_hit: None,
