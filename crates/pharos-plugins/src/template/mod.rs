@@ -715,6 +715,7 @@ impl Plugin for Template {
             });
         // RFC 2308 §§2.2, 3: An authoritative NOERROR response without matching answers is NODATA.
         let nodata = hit.rule.rcode == Rcode::NOERROR && !has_qtype_answer;
+        let negative = hit.rule.rcode == Rcode::NXDOMAIN || nodata;
         let max = cx.max_response_size.max(512);
         if cx.response.capacity() < max {
             if cx.protocol == Protocol::Tcp {
@@ -771,24 +772,18 @@ impl Plugin for Template {
                     let owner =
                         NameRef::parse(rr.owner.as_wire(), 0).map_err(|_| Error::InvalidQuery)?;
                     // RFC 1035 §4.1.3: Encode owner, type, class, TTL, and RDATA.
-                    let response_section = if (hit.rule.rcode == Rcode::NXDOMAIN || nodata)
-                        && section == Section::Answer
-                        && rr.rtype == Type::SOA
-                    {
+                    let mut response_section = section;
+                    let mut ttl = rr.ttl;
+                    if negative && rr.rtype == Type::SOA && section != Section::Additional {
                         // RFC 2308 §3: Authoritative negative SOAs belong in Authority.
-                        Section::Authority
-                    } else {
-                        section
-                    };
+                        response_section = Section::Authority;
+                        // RFC 2308 §3: the negative SOA TTL is min(SOA TTL, SOA.MINIMUM).
+                        if let Some(minimum) = rr.rdata.last_chunk() {
+                            ttl = ttl.min(u32::from_be_bytes(*minimum));
+                        }
+                    }
                     builder
-                        .record(
-                            response_section,
-                            owner,
-                            rr.rtype,
-                            rr.class,
-                            rr.ttl,
-                            &rr.rdata,
-                        )
+                        .record(response_section, owner, rr.rtype, rr.class, ttl, &rr.rdata)
                         .map_err(Error::Build)?;
                     for (_, wire) in lookups
                         .iter()
