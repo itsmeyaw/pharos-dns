@@ -1195,6 +1195,25 @@ impl Zone {
         {
             return next.run(cx).await;
         }
+        // RFC 2308 §2.1–2.2: a looked-up chain that ends in a denial brings its Zone's SOA and proof.
+        let denial = external.filter(|response| {
+            matches!(response.rcode(), Rcode::NOERROR | Rcode::NXDOMAIN)
+                && !response
+                    .answers()
+                    .any(|rr| rr.rtype == question.qtype || question.qtype == Type::ANY)
+                && response.authorities().any(|rr| rr.rtype == Type::SOA)
+        });
+        // RFC 2308 §2.2: a chain ending at a name of this Zone without QTYPE data is NODATA.
+        let chain_nodata = (count > 0 || dname.is_some())
+            && cut.is_none()
+            && !chain_limited
+            && !empty_alias
+            && !yxdomain
+            && lookup.is_none()
+            && !lookup_failed
+            && !matches!(question.qtype, Type::CNAME | Type::ANY)
+            && zone.records_at(target, question.qtype).next().is_none()
+            && zone.records_at(target, Type::CNAME).next().is_none();
         // RFC 6604 §3: The xNAME-chain response RCODE reflects the final query cycle.
         let rcode = if yxdomain {
             Rcode::YXDOMAIN
@@ -1373,6 +1392,7 @@ impl Zone {
             // RFC 2181 §7.1: Place an SOA added to an authoritative answer in Authority.
             // RFC 2308 §3: Authoritative NODATA responses include the zone SOA in Authority.
             let authority_type = if rcode == Rcode::NXDOMAIN
+                || chain_nodata
                 || external.is_some_and(|response| {
                     response.rcode() == Rcode::NOERROR && response.answer_count() == 0
                 }) {
@@ -1388,6 +1408,19 @@ impl Zone {
                 // RFC 1034 §4.3.2: pass on the alias target's delegation.
                 for rr in response.authorities() {
                     copy_record(&mut builder, Section::Authority, rr)?;
+                }
+            } else if let Some(response) = denial {
+                // RFC 2308 §2.1.1: a denial carries its SOA and DNSSEC proof, without NS records.
+                for rr in response.authorities() {
+                    let kind = match rr.rdata.get(..2) {
+                        Some(&[high, low]) if rr.rtype == Type::RRSIG => {
+                            Type(u16::from_be_bytes([high, low]))
+                        }
+                        _ => rr.rtype,
+                    };
+                    if matches!(kind, Type::SOA | Type::NSEC | Type::NSEC3) {
+                        copy_record(&mut builder, Section::Authority, rr)?;
+                    }
                 }
             } else if !(cut.is_none()
                 && name.eq_ignore_ascii_case(zone.apex.as_wire())
@@ -1408,13 +1441,18 @@ impl Zone {
                 )?;
             }
             // RFC 4035 §3.1.3.1: authenticated NODATA includes the owner's NSEC proof.
-            if dnssec && !found && cut.is_none() && (exact || synthesized) {
+            let nodata_at = if chain_nodata {
+                Some(target)
+            } else {
+                (!found && cut.is_none() && (exact || synthesized)).then_some(source)
+            };
+            if dnssec && let Some(nodata_at) = nodata_at {
                 let owner =
-                    NameRef::parse(source, 0).map_err(|_| pharos_server::Error::InvalidQuery)?;
+                    NameRef::parse(nodata_at, 0).map_err(|_| pharos_server::Error::InvalidQuery)?;
                 write_set(
                     &mut builder,
                     zone,
-                    source,
+                    nodata_at,
                     owner,
                     Type::NSEC,
                     Section::Authority,
@@ -1494,6 +1532,15 @@ impl Zone {
                 // RFC 4035 §3.1.3.4: Include a shared wildcard NSEC proof only once.
                 // RFC 4035 §3.1.3.3: a wildcard answer has no NODATA NSEC to share it with.
                 && (found || !source.eq_ignore_ascii_case(rr.owner.as_wire()))
+                // RFC 4035 §3.1.3.4: nor when the end of the chain has sent the same NSEC.
+                && !(chain_nodata && target.eq_ignore_ascii_case(rr.owner.as_wire()))
+                && !denial.is_some_and(|response| {
+                    response.authorities().any(|sent| {
+                        sent.rtype == Type::NSEC
+                            && NameRef::parse(rr.owner.as_wire(), 0)
+                                .is_ok_and(|owner| sent.name == owner)
+                    })
+                })
             {
                 // RFC 4035 §3.1.3.4: Keep denial NSEC and RRSIG owner names literal in Authority.
                 let owner = NameRef::parse(rr.owner.as_wire(), 0)

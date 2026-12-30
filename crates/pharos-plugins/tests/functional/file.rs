@@ -1477,6 +1477,66 @@ async fn wildcard_answer_proves_there_is_no_closer_name() {
     );
 }
 
+// RFC 2308 §2.2, RFC 4035 §3.1.3.1: NODATA after a CNAME carries the SOA and the target's NSEC.
+#[tokio::test]
+async fn alias_to_a_name_without_the_type_carries_nodata_proof() {
+    let wire = ask_signed("alias.example.org.", Type::AAAA).await;
+    let response = Message::parse(&wire).unwrap();
+    assert_eq!(response.rcode(), Rcode::NOERROR);
+    assert_eq!(response.answer_count(), 1);
+    assert_eq!(
+        authority(&response),
+        expected(&[
+            ("example.org.", Type::SOA),
+            ("www.example.org.", Type::NSEC),
+            ("www.example.org.", Type::RRSIG),
+        ])
+    );
+}
+
+// RFC 2308 §2.1, RFC 6604 §3: an NXDOMAIN chain carries the SOA and proof of its last name.
+#[tokio::test]
+async fn alias_to_a_missing_name_carries_the_proof_of_the_target() {
+    for (name, denial) in [
+        (
+            "dangling.example.org.",
+            vec![
+                ("example.org.", Type::SOA),
+                ("far.example.org.", Type::NSEC),
+                ("example.org.", Type::NSEC),
+            ],
+        ),
+        // The target is in another Zone, whose one NSEC covers the name and the wildcard.
+        (
+            "far.example.org.",
+            vec![("other.test.", Type::SOA), ("other.test.", Type::NSEC)],
+        ),
+    ] {
+        let wire = ask_signed(name, Type::A).await;
+        let response = Message::parse(&wire).unwrap();
+        assert_eq!(response.rcode(), Rcode::NXDOMAIN, "{name}");
+        assert_eq!(authority(&response), expected(&denial), "{name}");
+    }
+}
+
+// RFC 4035 §3.1.3.4: one NSEC that proves both denials is sent once.
+#[tokio::test]
+async fn wildcard_alias_to_a_missing_name_sends_a_shared_nsec_once() {
+    // `wm` sorts between `*.wild` and `www`, like every name the wildcard stands for.
+    let zone = SIGNED_ZONE.replace("*.wild IN A 192.0.2.4", "*.wild IN CNAME wm.example.org.");
+    let wire = ask_zones(&[("example.org", &zone)], "x.wild.example.org.", Type::A).await;
+    let response = Message::parse(&wire).unwrap();
+    assert_eq!(response.rcode(), Rcode::NXDOMAIN);
+    assert_eq!(
+        authority(&response),
+        expected(&[
+            ("example.org.", Type::SOA),
+            ("*.wild.example.org.", Type::NSEC),
+            ("example.org.", Type::NSEC),
+        ])
+    );
+}
+
 // RFC 6672 §2.2, RFC 6604 §3: a chased DNAME that overflows makes the whole chain YXDOMAIN.
 #[tokio::test]
 async fn alias_into_an_overflowing_dname_is_yxdomain() {
