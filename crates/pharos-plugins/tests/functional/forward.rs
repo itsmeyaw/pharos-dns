@@ -533,6 +533,35 @@ async fn forward_alone_allows_non_in_queries_through_listener_admission() {
     upstream.await.unwrap();
 }
 
+// RFC 5625 §4.3: TKEY is proxied; RFC 2930 §3: it keeps NOTIMP where no forwarder serves the name.
+#[tokio::test]
+async fn tkey_queries_reach_the_forwarder() {
+    for (from, expected) in [(".", Rcode::NOERROR), ("other.example.", Rcode::NOTIMP)] {
+        let (address, upstream) = fake(0, false).await;
+        let text = format!(".:0 {{\n forward {from} {address}\n}}");
+        let blocks = configure::<Chain>(&parse("Corefile", &text).unwrap(), directives()).unwrap();
+        let (mut listeners, _) = servers(blocks).unwrap();
+        let (_, server) = listeners.drain().next().unwrap();
+        let mut query = QUERY.to_vec();
+        let end = query.len();
+        query[end - 4..].copy_from_slice(&[0, 249, 0, 255]);
+        let mut response = Vec::with_capacity(65535);
+        assert_eq!(
+            server
+                .handle(
+                    &query,
+                    "127.0.0.1:1000".parse().unwrap(),
+                    Protocol::Udp,
+                    &mut response,
+                )
+                .await,
+            Action::Respond
+        );
+        assert_eq!(Message::parse(&response).unwrap().rcode(), expected);
+        upstream.abort();
+    }
+}
+
 #[tokio::test]
 async fn forwards_query_and_restores_client_id() {
     let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();

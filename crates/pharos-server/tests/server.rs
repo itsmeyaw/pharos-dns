@@ -113,6 +113,72 @@ impl Chain for TkeyProbe {
     }
 }
 
+/// A Chain with a forwarder; `relays` says whether its Response came from the Upstream.
+struct TkeyForwarder {
+    relays: bool,
+}
+impl Chain for TkeyForwarder {
+    async fn serve(&self, context: &mut Context<'_, '_>) -> Outcome {
+        let mut response = context.query.as_wire().to_vec();
+        response[2] |= 0x80;
+        context.response.clear();
+        context.response.extend_from_slice(&response);
+        if self.relays {
+            context.metadata.mark_forwarded_response();
+        }
+        Outcome::Response
+    }
+    fn is_empty(&self) -> bool {
+        false
+    }
+    fn forwards_queries(&self) -> bool {
+        true
+    }
+}
+
+// RFC 5625 §4.3: TKEY reaches a forwarder; RFC 2930 §3: Pharos itself has no TKEY service.
+#[tokio::test]
+async fn tkey_query_is_answered_by_a_forwarder_only() {
+    let key = ListenerKey {
+        transport: Transport::Dns,
+        address: "127.0.0.1:53".parse().unwrap(),
+    };
+    for (relays, expected) in [(true, Rcode::NOERROR), (false, Rcode::NOTIMP)] {
+        let mut router = Router::default();
+        router.add(
+            key,
+            ".".parse().unwrap(),
+            Some(TkeyForwarder { relays }),
+            vec![],
+        );
+        let server = Server::new(router, key);
+        let name: Name = "example.".parse().unwrap();
+        let mut wire = Vec::with_capacity(512);
+        let mut builder = MessageBuilder::new(&mut wire, 512, 1, 0x0100).unwrap();
+        builder
+            .question(
+                NameRef::parse(name.as_wire(), 0).unwrap(),
+                Type::TKEY,
+                Class::ANY,
+            )
+            .unwrap();
+        let _ = builder.finish();
+        let mut response = Vec::with_capacity(512);
+        assert_eq!(
+            server
+                .handle(
+                    &wire,
+                    "127.0.0.1:1234".parse().unwrap(),
+                    Protocol::Udp,
+                    &mut response,
+                )
+                .await,
+            Action::Respond
+        );
+        assert_eq!(Message::parse(&response).unwrap().rcode(), expected);
+    }
+}
+
 const NOW: u64 = 1_000;
 
 fn tsig_key() -> pharos_proto::TsigKey {

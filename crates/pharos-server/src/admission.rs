@@ -111,24 +111,16 @@ pub fn admit_with_update<'a>(
         header_error(wire, response, Rcode::FORMERR);
         return Admission::Respond;
     }
-    // RFC 2930 §3: A server without TKEY service returns NOTIMP (or REFUSED); Pharos returns NOTIMP.
-    if query.opcode() == Opcode::QUERY
-        && query
-            .questions()
-            .any(|question| question.qtype == Type::TKEY)
-    {
-        write_error(query, response, Rcode::NOTIMP);
-        return Admission::Respond;
-    }
     // RFC 1996 §3.9: hide ignored Authority and Additional records from handlers.
     let query = query.ignore_notify_sections();
     // RFC 1035 §4.1.1: RCODE 5 refuses an operation for policy reasons.
     // RFC 5625 §4.3: Allow non-IN QCLASS queries when forwarding is enabled.
+    // RFC 2930 §2: TKEY carries class ANY; the Server forwards it or answers NOTIMP.
     if !allow_non_in
         && query
             .questions()
             .next()
-            .is_some_and(|q| q.qclass != Class::IN)
+            .is_some_and(|q| q.qclass != Class::IN && q.qtype != Type::TKEY)
     {
         write_error(query, response, Rcode::REFUSED);
         return Admission::Respond;
