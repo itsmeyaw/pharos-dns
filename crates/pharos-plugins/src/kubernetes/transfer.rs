@@ -364,15 +364,21 @@ impl Snapshot<'_> {
             let root = NameRef::parse(&[0], 0).map_err(|_| Error::InvalidQuery)?;
             self.ports(base, if valid { base } else { root }, ports, &[], 100, true)?;
         } else if multi {
-            for ep in index.multicluster_endpoints(namespace, name) {
-                self.endpoints(
-                    base,
-                    &ep.endpoints,
-                    ports,
-                    self.pod_names,
-                    false,
-                    Some(&ep.cluster_id),
-                )?;
+            // KEP-1645 MCS DNS spec §2.3.4: only a Headless import has per-cluster records.
+            if index
+                .service_import(namespace, name)
+                .is_some_and(|import| import.headless())
+            {
+                for ep in index.multicluster_endpoints(namespace, name) {
+                    self.endpoints(
+                        base,
+                        &ep.endpoints,
+                        ports,
+                        self.pod_names,
+                        false,
+                        Some(&ep.cluster_id),
+                    )?;
+                }
             }
         } else {
             let tolerate_unready = index

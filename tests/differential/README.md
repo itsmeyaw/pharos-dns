@@ -125,6 +125,10 @@ other fields; TSIG timestamps and MAC bytes are not compared between servers.
 The `tsig-forward` README example replaces its unreachable external Upstream
 with a local deterministic fixture.
 
+`kubernetes-multicluster` does not query per-cluster endpoint names of a
+ClusterSetIP Service: CoreDNS answers them, Pharos returns NXDOMAIN because the
+multicluster DNS specification defines them for headless Services only.
+
 The literal `k8s_external` fallthrough example forwards to 8.8.8.8 and is
 skipped because the differential suite must not depend on an external network.
 `k8s-external-fallthrough` uses `whoami` as a deterministic Next instead.

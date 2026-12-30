@@ -575,7 +575,7 @@ fn visit(
         // KEP-1645 MCS DNS spec §2.4.1: headless records use ready endpoint addresses.
         // KEP-1645 §2.4.1: Headless names include hostname and source-cluster ID.
         // KEP-1645 §ClusterSet Service Types: Headless imports resolve via endpoints, not VIP.
-        if svc.headless() || !req.endpoint.is_empty() {
+        if svc.headless() {
             let mut found = false;
             // KEP-1645 MCS DNS spec §2.4.2: SRV answers include ready endpoints across clusters.
             // KEP-1645 §Motivation > Goals: Combine clusters' endpoints under one ServiceImport.
@@ -611,6 +611,10 @@ fn visit(
             }
             // KEP-1645 MCS DNS §2.4.1: No ready endpoints means NXDOMAIN.
             return found;
+        }
+        // KEP-1645 MCS DNS spec §2.3.4: a ClusterSetIP has no name that selects one cluster.
+        if !req.endpoint.is_empty() {
+            return false;
         }
         let mut found = false;
         // KEP-1645 §ClusterSet Service Types: ClusterSetIP imports publish configured IPs.

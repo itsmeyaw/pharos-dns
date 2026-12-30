@@ -267,3 +267,36 @@ async fn reverse_lookup_finds_non_canonical_ipv6_addresses() {
     }
     stop(chain, server).await;
 }
+
+// KEP-1645 MCS DNS §2.3.4: a ClusterSetIP Service has no record that selects one cluster.
+#[tokio::test]
+async fn cluster_set_ip_has_no_per_cluster_records() {
+    let (chain, server) = chain(Objects {
+        imports: r#"{"apiVersion":"multicluster.x-k8s.io/v1alpha1","kind":"ServiceImport","metadata":{"name":"web","namespace":"prod"},"spec":{"type":"ClusterSetIP","ips":["10.0.0.1"],"ports":[{"name":"http","protocol":"TCP","port":80}]}},{"apiVersion":"multicluster.x-k8s.io/v1alpha1","kind":"ServiceImport","metadata":{"name":"pending","namespace":"prod"},"spec":{"type":"ClusterSetIP","ports":[{"name":"http","protocol":"TCP","port":80}]}}"#,
+        multicluster_slices: r#"{"metadata":{"name":"mc","namespace":"prod","labels":{"multicluster.kubernetes.io/service-name":"web","multicluster.kubernetes.io/source-cluster":"east"}},"addressType":"IPv4","ports":[{"name":"http","protocol":"TCP","port":80}],"endpoints":[{"addresses":["10.2.0.1"],"hostname":"a"}]},{"metadata":{"name":"mc-pending","namespace":"prod","labels":{"multicluster.kubernetes.io/service-name":"pending","multicluster.kubernetes.io/source-cluster":"east"}},"addressType":"IPv4","ports":[{"name":"http","protocol":"TCP","port":80}],"endpoints":[{"addresses":["10.2.0.2"],"hostname":"a"}]}"#,
+        ..Objects::default()
+    })
+    .await;
+    for name in [
+        "a.east.web.prod.svc.clusterset.local.",
+        "east.web.prod.svc.clusterset.local.",
+    ] {
+        assert_eq!(
+            answers(&chain, name, Type::A).await,
+            (Rcode::NXDOMAIN, Vec::new()),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        answers(&chain, "web.prod.svc.clusterset.local.", Type::A)
+            .await
+            .1,
+        ["web.prod.svc.clusterset.local. A 10.0.0.1"]
+    );
+    let records = transfer(&chain, "clusterset.local.");
+    assert!(
+        !records.iter().any(|record| record.contains("east")),
+        "{records:#?}"
+    );
+    stop(chain, server).await;
+}
