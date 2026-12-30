@@ -250,10 +250,12 @@ impl Snapshot<'_> {
         base: NameRef<'_>,
         target: NameRef<'_>,
         ports: &[Port],
+        service_ports: &[Port],
         weight: u16,
         base_srv: bool,
     ) -> Result<(), Error> {
         for port in ports {
+            let port = port.or_service_port(service_ports);
             // Kubernetes DNS spec 1.1.0 §2.3.2 and KEP-752: unnamed and nil ports have no SRV.
             if !port.has_srv() {
                 continue;
@@ -296,6 +298,7 @@ impl Snapshot<'_> {
         &mut self,
         base: NameRef<'_>,
         endpoints: &Endpoints,
+        service_ports: &[Port],
         pod_names: bool,
         tolerate_unready: bool,
         cluster_id: Option<&str>,
@@ -325,6 +328,7 @@ impl Snapshot<'_> {
                     base,
                     if valid { target } else { root },
                     &endpoints.ports,
+                    service_ports,
                     weight,
                     false,
                 )?;
@@ -358,12 +362,13 @@ impl Snapshot<'_> {
                 valid = self.address(base, ip)?;
             }
             let root = NameRef::parse(&[0], 0).map_err(|_| Error::InvalidQuery)?;
-            self.ports(base, if valid { base } else { root }, ports, 100, true)?;
+            self.ports(base, if valid { base } else { root }, ports, &[], 100, true)?;
         } else if multi {
             for ep in index.multicluster_endpoints(namespace, name) {
                 self.endpoints(
                     base,
                     &ep.endpoints,
+                    ports,
                     self.pod_names,
                     false,
                     Some(&ep.cluster_id),
@@ -374,7 +379,7 @@ impl Snapshot<'_> {
                 .service(namespace, name)
                 .is_some_and(|service| service.tolerate_unready_endpoints);
             for ep in index.endpoints(namespace, name) {
-                self.endpoints(base, ep, self.pod_names, tolerate_unready, None)?;
+                self.endpoints(base, ep, ports, self.pod_names, tolerate_unready, None)?;
             }
         }
         Ok(())

@@ -306,7 +306,7 @@ fn nil_endpoint_port_does_not_transfer_srv_port_65535() {
     };
     let mut snapshot = snapshot(&zone);
     snapshot
-        .endpoints(base, &endpoints, false, false, None)
+        .endpoints(base, &endpoints, &[], false, false, None)
         .unwrap();
     let records: Vec<_> = messages(&snapshot.bytes.unwrap())
         .into_iter()
@@ -348,14 +348,14 @@ fn transfer_includes_unready_endpoint_only_when_service_allows_it() {
     };
     let mut transfer = snapshot(&zone);
     transfer
-        .endpoints(base, &endpoints, false, false, None)
+        .endpoints(base, &endpoints, &[], false, false, None)
         .unwrap();
     assert_eq!(transfer.size, 0);
 
     // Kubernetes DNS spec 1.1.0 §2.1: the Service annotation opts into unready endpoints.
     let mut tolerated = snapshot(&zone);
     tolerated
-        .endpoints(base, &endpoints, false, true, None)
+        .endpoints(base, &endpoints, &[], false, true, None)
         .unwrap();
     let bytes = tolerated.bytes.unwrap();
     let mut srv = Vec::new();
@@ -407,7 +407,7 @@ fn headless_endpoints_transfer_hostnames_and_weighted_srv() {
         zones: None,
     };
     snapshot
-        .endpoints(base, &endpoints, false, false, None)
+        .endpoints(base, &endpoints, &[], false, false, None)
         .unwrap();
     let bytes = snapshot.bytes.unwrap();
     let messages = messages(&bytes);
@@ -454,7 +454,7 @@ fn multicluster_transfer_includes_source_cluster_in_endpoint_name() {
     };
     let mut snapshot = snapshot(&zone);
     snapshot
-        .endpoints(base, &endpoints, false, false, Some("west.east"))
+        .endpoints(base, &endpoints, &[], false, false, Some("west.east"))
         .unwrap();
     let bytes = snapshot.bytes.unwrap();
     let records: Vec<_> = messages(&bytes)

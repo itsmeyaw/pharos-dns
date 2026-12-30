@@ -9,6 +9,7 @@
 - Unlike CoreDNS v1.15.0, unnamed Service ports do not create SRV records in queries or AXFR (Kubernetes DNS spec 1.1.0 §2.3.2; CoreDNS `plugin/kubernetes/kubernetes.go` and `plugin/kubernetes/transfer.go`).
 - Pharos accepts one- or two-label source-cluster IDs and encodes each as a separate DNS label; CoreDNS v1.15.0 parses only one cluster label (`plugin/kubernetes/parse.go`; KEP-1645 §§2.4.1–2.4.2).
 - Shared with CoreDNS v1.15.0 and kube-dns: a headless Service's SRV records carry the EndpointSlice port (the `targetPort`), not the Service `port` that Kubernetes DNS spec 1.1.0 §2.4.2 names. The client connects straight to the Pod, so RFC 2782 ("the port on this target host") and the Kubernetes documentation ("the port number and the domain name of the Pod") call for the Pod's port.
+- A named EndpointSlice port without a number takes the number of the Service port of the same name and protocol, in queries and AXFR, also for `k8s_external` (Kubernetes DNS spec 1.1.0 §2.4.2). CoreDNS v1.15.0 sends port 65535.
 - `service.alpha.kubernetes.io/tolerate-unready-endpoints=true` makes unready EndpointSlice addresses eligible for DNS answers and transfers.
 - Multicluster ServiceImport endpoints ignore this annotation and include only ready endpoints.
 - With `namespace_labels` and `multicluster`, Pharos watches all ServiceImports and exposes those in matching Namespaces; CoreDNS matches the ServiceImports' own labels against `namespace_labels`, hiding imports in exposed Namespaces.

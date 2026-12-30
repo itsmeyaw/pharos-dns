@@ -121,7 +121,7 @@ async fn query(chain: &Chain, name: &str, kind: Type) -> Vec<u8> {
     response
 }
 
-fn kind(rtype: Type) -> &'static str {
+fn type_name(rtype: Type) -> &'static str {
     match rtype {
         Type::A => "A",
         Type::AAAA => "AAAA",
@@ -157,7 +157,7 @@ async fn answers(chain: &Chain, name: &str, kind: Type) -> (Rcode, Vec<String>) 
             format!(
                 "{} {} {}",
                 rr.name,
-                kind(rr.rtype),
+                type_name(rr.rtype),
                 text(rr.data().unwrap())
             )
         })
@@ -190,7 +190,7 @@ fn transfer(chain: &Chain, zone: &str) -> Vec<String> {
             records.push(format!(
                 "{} {} {}",
                 rr.name,
-                kind(rr.rtype),
+                type_name(rr.rtype),
                 text(rr.data().unwrap())
             ));
         }
@@ -203,7 +203,7 @@ async fn stop(chain: Chain, server: tokio::task::JoinHandle<()>) {
     server.abort();
 }
 
-const HEADLESS: &str = r#"{"metadata":{"name":"web","namespace":"prod"},"spec":{"clusterIP":"None","ports":[{"name":"http","protocol":"TCP","port":80,"targetPort":8080}]}}"#;
+const HEADLESS: &str = r#"{"metadata":{"name":"web","namespace":"prod"},"spec":{"type":"ClusterIP","clusterIP":"None","ports":[{"name":"http","protocol":"TCP","port":80,"targetPort":8080}]}}"#;
 
 // Kubernetes DNS spec 1.1.0 §2.4.2 and RFC 2782: the client connects to the Pod, on the slice port.
 #[tokio::test]
@@ -219,5 +219,31 @@ async fn headless_srv_port_is_the_endpoint_port() {
         records,
         ["_http._tcp.web.prod.svc.cluster.local. SRV 8080 a.web.prod.svc.cluster.local."]
     );
+    stop(chain, server).await;
+}
+
+// Kubernetes DNS spec 1.1.0 §2.4.2: every ready endpoint and named Service port has an SRV record.
+#[tokio::test]
+async fn headless_srv_uses_service_port_when_slice_port_has_no_number() {
+    let (chain, server) = chain(Objects {
+        services: HEADLESS,
+        slices: r#"{"metadata":{"name":"web","namespace":"prod","labels":{"kubernetes.io/service-name":"web"}},"addressType":"IPv4","ports":[{"name":"http","protocol":"TCP"}],"endpoints":[{"addresses":["10.1.0.1"],"hostname":"a"}]}"#,
+        imports: r#"{"apiVersion":"multicluster.x-k8s.io/v1alpha1","kind":"ServiceImport","metadata":{"name":"web","namespace":"prod"},"spec":{"type":"Headless","ports":[{"name":"http","protocol":"TCP","port":81}]}}"#,
+        multicluster_slices: r#"{"metadata":{"name":"mc","namespace":"prod","labels":{"multicluster.kubernetes.io/service-name":"web","multicluster.kubernetes.io/source-cluster":"east"}},"addressType":"IPv4","ports":[{"name":"http","protocol":"TCP"}],"endpoints":[{"addresses":["10.2.0.1"],"hostname":"a"}]}"#,
+    })
+    .await;
+    for (zone, expected) in [
+        ("cluster.local.", "80 a.web.prod.svc.cluster.local."),
+        (
+            "clusterset.local.",
+            "81 a.east.web.prod.svc.clusterset.local.",
+        ),
+    ] {
+        let name = format!("_http._tcp.web.prod.svc.{zone}");
+        let expected = format!("{name} SRV {expected}");
+        let (_, records) = answers(&chain, &name, Type::SRV).await;
+        assert_eq!(records, std::slice::from_ref(&expected), "query {zone}");
+        assert!(transfer(&chain, zone).contains(&expected), "AXFR {zone}");
+    }
     stop(chain, server).await;
 }

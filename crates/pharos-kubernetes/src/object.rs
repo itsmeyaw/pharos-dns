@@ -18,6 +18,17 @@ impl Port {
         !self.name.is_empty() && self.port >= 0
     }
 
+    // Kubernetes DNS spec 1.1.0 §2.4.2: a slice port without a number takes the named Service port's.
+    pub fn or_service_port<'a>(&'a self, service: &'a [Port]) -> &'a Port {
+        if self.port >= 0 {
+            return self;
+        }
+        service
+            .iter()
+            .find(|port| port.name == self.name && port.protocol == self.protocol)
+            .unwrap_or(self)
+    }
+
     fn sentinel() -> Self {
         Self {
             name: String::new(),

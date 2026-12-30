@@ -597,6 +597,7 @@ fn visit(
                         continue;
                     }
                     for port in &ep.endpoints.ports {
+                        let port = port.or_service_port(&svc.ports);
                         if matching(req, port) {
                             found = true;
                             f(
@@ -663,6 +664,7 @@ fn visit(
                     })
                 }));
         // KEP-563 §Proposal > CoreDNS Operation: Use EndpointSlice addresses.
+        // RFC 2782 §The format of the SRV RR: the SRV port is the slice port on the Pod.
         for ep in index.endpoints(namespace, service) {
             for addr in &ep.addresses {
                 // KEP-1672 §Rollout Planning: Omit unready endpoints unless Service opts in.
@@ -679,6 +681,7 @@ fn visit(
                     continue;
                 }
                 for port in &ep.ports {
+                    let port = port.or_service_port(&svc.ports);
                     if matching(req, port) {
                         found = true;
                         f(&addr.ip, port, Some((label, None)));
