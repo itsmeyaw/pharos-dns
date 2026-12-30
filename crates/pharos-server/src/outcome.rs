@@ -118,7 +118,20 @@ pub(crate) fn finish(
             log(error);
             write_error_without_opt(query, response, Rcode::SERVFAIL);
         }
-        Outcome::Response => {}
+        Outcome::Response => {
+            // RFC 8945 §5.5: a signed Response that Pharos only relays passes unchanged, because
+            // any edit, OPT included, breaks its MAC.
+            if signing.is_none() && relays_signed_response(query, response) {
+                let limit = response_limit(query, protocol);
+                if response.len() > limit {
+                    // RFC 8945 §5.3: no signed truncated form exists without the key; TC without
+                    // a TSIG sends the client to TCP, where the signed Response fits.
+                    let flags = (u16::from_be_bytes([response[2], response[3]]) | 0x0200) & !0x002f;
+                    write_minimal(query, response, flags, Rcode::NOERROR, limit, query.opt());
+                }
+                return Action::Respond;
+            }
+        }
     }
     // RFC 8945 §5.3: the complete TSIG must fit within the advertised UDP size.
     let reserved = signing.as_ref().map_or(0, |request| match request {
@@ -200,6 +213,27 @@ fn append_extended_error(wire: &mut Vec<u8>, info_code: u16) -> Result<(), Error
     let new_len = u16::try_from(wire.len() - start).map_err(|_| Error::ResponseBufferTooSmall)?;
     wire[start - 2..start].copy_from_slice(&new_len.to_be_bytes());
     Ok(())
+}
+
+fn relays_signed_response(query: Message<'_>, response: &[u8]) -> bool {
+    // RFC 8945 §5.3: a TKEY Response can be signed although its Query is not.
+    let tkey = || {
+        query
+            .questions()
+            .next()
+            .is_some_and(|question| question.qtype == Type::TKEY)
+    };
+    // The count keeps an unsigned Query with OPT from walking its records.
+    let signed =
+        query.additional_count() > u16::from(query.opt().is_some()) && has_final_signature(query);
+    (signed || tkey()) && Message::parse(response).is_ok_and(has_final_signature)
+}
+
+// RFC 8945 §5.1 and RFC 2931 §3.1: TSIG or SIG(0), a SIG with Type Covered 0, is the last record.
+fn has_final_signature(message: Message<'_>) -> bool {
+    message.additionals().last().is_some_and(|record| {
+        record.rtype == Type::TSIG || record.rtype == Type::SIG && record.rdata.starts_with(&[0, 0])
+    })
 }
 
 fn udp_ixfr(

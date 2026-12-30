@@ -857,3 +857,49 @@ fn ede_larger_than_the_udp_limit_does_not_fail_the_response() {
     assert_eq!(message.rcode(), Rcode::NOERROR);
     assert_eq!(message.answer_count(), 1);
 }
+
+/// A signed Query and the Upstream's Response signed for it, with an OPT and `count` Answers.
+fn signed_exchange(qtype: u8, sign_query: bool, count: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let key = tsig_key();
+    let mut query = query(true);
+    query[16] = qtype;
+    let mac = if sign_query {
+        key.sign(&mut query, NOW, 300, None).unwrap();
+        key.verify(&query, NOW, None, 0).unwrap().mac.to_vec()
+    } else {
+        vec![0; 32]
+    };
+    let mut upstream = response_with_options(count, &[0, 11, 0, 2, 0, 100]);
+    upstream[3] |= 0x20;
+    key.sign(&mut upstream, NOW, 300, Some(&mac)).unwrap();
+    (query, upstream, mac)
+}
+
+// RFC 8945 §5.5: a signed Response relayed to a signed Query is passed on unchanged.
+#[test]
+fn relayed_signed_response_is_unchanged() {
+    for (qtype, sign_query) in [(1, true), (249, false)] {
+        let (query, upstream, mac) = signed_exchange(qtype, sign_query, 1);
+        let response = finished(&query, Protocol::Udp, upstream.clone());
+        assert_eq!(response, upstream, "{qtype}");
+        tsig_key().verify(&response, NOW, Some(&mac), 0).unwrap();
+    }
+}
+
+// RFC 8945 §5.3: a forwarder without the key answers an oversized signed Response with TC so the
+// client retries over TCP, where the signed Response fits.
+#[test]
+fn oversized_relayed_signed_response_is_truncated_to_the_question_and_opt() {
+    let (query, upstream, _) = signed_exchange(1, true, 8);
+    let response = finished(&query, Protocol::Udp, upstream.clone());
+    let message = Message::parse(&response).unwrap();
+    assert!(response.len() <= 1232);
+    assert!(message.tc());
+    assert!(!message.ad());
+    assert_eq!(message.rcode(), Rcode::NOERROR);
+    assert_eq!(message.question_count(), 1);
+    assert_eq!(message.answer_count(), 0);
+    assert_eq!(message.additional_count(), 1);
+    assert!(message.opt().is_some());
+    assert_eq!(finished(&query, Protocol::Tcp, upstream.clone()), upstream);
+}

@@ -113,6 +113,86 @@ impl Chain for TkeyProbe {
     }
 }
 
+const NOW: u64 = 1_000;
+
+fn tsig_key() -> pharos_proto::TsigKey {
+    pharos_proto::TsigKey::new(
+        "key.".parse().unwrap(),
+        pharos_proto::TsigAlgorithm::Sha256,
+        b"secret",
+    )
+}
+
+/// Answers like a forwarder whose Upstream shares the client's key: an OPT, then a TSIG.
+struct SignedUpstream;
+impl Chain for SignedUpstream {
+    async fn serve(&self, context: &mut Context<'_, '_>) -> Outcome {
+        let key = tsig_key();
+        let mac = key
+            .verify(context.query.as_wire(), NOW, None, 0)
+            .unwrap()
+            .mac
+            .to_vec();
+        let query = context.query.without_final_tsig().unwrap();
+        context.response.clear();
+        context.response.extend_from_slice(query.as_wire());
+        context.response[2] |= 0x80;
+        context.response[11] = 1;
+        key.sign(context.response, NOW, 300, Some(&mac)).unwrap();
+        context.metadata.mark_forwarded_response();
+        Outcome::Response
+    }
+    fn is_empty(&self) -> bool {
+        false
+    }
+}
+
+// RFC 8945 §5.5: the client of a forwarder can verify the Upstream's MAC.
+#[tokio::test]
+async fn relayed_signed_response_keeps_its_mac_through_a_listener() {
+    let key = ListenerKey {
+        transport: Transport::Dns,
+        address: "127.0.0.1:53".parse().unwrap(),
+    };
+    let mut router = Router::default();
+    router.add(key, ".".parse().unwrap(), Some(SignedUpstream), vec![]);
+    let listener =
+        pharos_server::Listener::bind("127.0.0.1:0".parse().unwrap(), Server::new(router, key))
+            .await
+            .unwrap();
+    let name: Name = "example.".parse().unwrap();
+    let mut wire = Vec::with_capacity(512);
+    let mut builder = MessageBuilder::new(&mut wire, 512, 0x4242, 0x0100).unwrap();
+    builder
+        .question(
+            NameRef::parse(name.as_wire(), 0).unwrap(),
+            Type::A,
+            Class::IN,
+        )
+        .unwrap();
+    builder
+        .record(
+            Section::Additional,
+            NameRef::parse(&[0], 0).unwrap(),
+            Type::OPT,
+            Class(1232),
+            0,
+            &[],
+        )
+        .unwrap();
+    let _ = builder.finish();
+    tsig_key().sign(&mut wire, NOW, 300, None).unwrap();
+    let mac = tsig_key().verify(&wire, NOW, None, 0).unwrap().mac.to_vec();
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.send_to(&wire, listener.local_addr()).await.unwrap();
+    let mut response = vec![0; 1232];
+    let len = socket.recv(&mut response).await.unwrap();
+    response.truncate(len);
+    tsig_key().verify(&response, NOW, Some(&mac), 0).unwrap();
+    assert!(Message::parse(&response).unwrap().opt().is_some());
+    listener.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn update_admission_is_listener_and_block_scoped() {
     update_admission(Transport::Dns, Protocol::Udp).await;
