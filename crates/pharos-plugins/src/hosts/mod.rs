@@ -12,6 +12,8 @@ use pharos_corefile::{Cursor, Error, Fallthrough, origins_from_args_or_server_bl
 use pharos_proto::{Class, MessageBuilder, Name, NameRef, Opcode, Section, Type};
 use pharos_server::{Context, Next, Outcome, Protocol};
 
+use crate::reverse_address;
+
 mod data;
 
 const SOA_RNAME: &[u8] = b"\x0ahostmaster\x07invalid\0";
@@ -454,56 +456,6 @@ fn contains(mut key: &[u8], domains: &[Name]) -> bool {
         }
         key = &key[1 + usize::from(key[0])..];
     }
-}
-
-fn reverse_address(name: NameRef<'_>) -> Option<std::net::IpAddr> {
-    let mut labels = [&[][..]; 34];
-    let mut count = 0;
-    for label in name.labels() {
-        if count == labels.len() {
-            return None;
-        }
-        labels[count] = label;
-        count += 1;
-    }
-    // RFC 1034 §3.3: Map host addresses to names through IN-ADDR.ARPA reverse names.
-    // RFC 4343 §3: Reverse DNS name comparisons fold ASCII case only.
-    if count == 6
-        && labels[4].eq_ignore_ascii_case(b"in-addr")
-        && labels[5].eq_ignore_ascii_case(b"arpa")
-    {
-        let mut bytes = [0; 4];
-        for (i, label) in labels[..4].iter().enumerate() {
-            if label.is_empty()
-                || (label.len() > 1 && label[0] == b'0')
-                || !label.iter().all(u8::is_ascii_digit)
-            {
-                return None;
-            }
-            bytes[3 - i] = std::str::from_utf8(label).ok()?.parse().ok()?;
-        }
-        return Some(std::net::Ipv4Addr::from(bytes).into());
-    }
-    // RFC 3596 §2.5: IP6.ARPA names encode IPv6 nibbles in reverse order.
-    if count == 34
-        && labels[32].eq_ignore_ascii_case(b"ip6")
-        && labels[33].eq_ignore_ascii_case(b"arpa")
-    {
-        let mut bytes = [0; 16];
-        for (i, label) in labels[..32].iter().enumerate() {
-            if label.len() != 1 {
-                return None;
-            }
-            let digit = (label[0] as char).to_digit(16)? as u8;
-            bytes[15 - i / 2] |= digit << ((i % 2) * 4);
-        }
-        let ip = std::net::Ipv6Addr::from(bytes);
-        return Some(
-            ip.to_ipv4_mapped()
-                .map_or(std::net::IpAddr::V6(ip), std::net::IpAddr::V4),
-        );
-    }
-    None
 }
 
 #[cfg(test)]

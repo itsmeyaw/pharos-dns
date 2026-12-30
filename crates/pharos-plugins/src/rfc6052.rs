@@ -24,6 +24,30 @@ pub(crate) fn is_global_ipv4(ip: Ipv4Addr) -> bool {
         && a < 240
 }
 
+// RFC 6052 §2.2: the IPv4 address under a prefix; the reserved u octet must be zero.
+pub(crate) fn extract(prefix: &[u8; 16], prefix_len: u8, ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let addr = ip.octets();
+    let mut index = usize::from(prefix_len / 8);
+    if addr[..index] != prefix[..index] || addr[8] != 0 {
+        return None;
+    }
+    // RFC 6052 §2.3: Extract 32 IPv4 bits after prefix; skip u for prefixes under /96.
+    let mut v4 = [0; 4];
+    for byte in &mut v4 {
+        if index == 8 {
+            index += 1;
+        }
+        *byte = addr[index];
+        index += 1;
+    }
+    let v4 = Ipv4Addr::from(v4);
+    // RFC 6052 §3.1: The Well-Known Prefix does not represent non-global IPv4.
+    if prefix_len == 96 && *prefix == WELL_KNOWN_PREFIX && !is_global_ipv4(v4) {
+        return None;
+    }
+    Some(v4)
+}
+
 pub(crate) enum PrefixError {
     Format,
     Length,

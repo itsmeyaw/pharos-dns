@@ -109,30 +109,7 @@ impl Siit {
         if let Some((_, v4)) = self.eam.iter().find(|(v6, _)| *v6 == ip) {
             return Some(v4.octets());
         }
-        // RFC 6052 §2.2: Match the configured prefix before extracting the IPv4 address.
-        let prefix_len = usize::from(self.prefix_len / 8);
-        // RFC 6052 §2.2: the reserved u octet must be zero.
-        if addr[..prefix_len] != self.prefix[..prefix_len] || addr[8] != 0 {
-            return None;
-        }
-        // RFC 6052 §2.3: Extract 32 IPv4 bits after prefix; skip u for prefixes under /96.
-        let mut v4 = [0; 4];
-        let mut index = prefix_len;
-        for byte in &mut v4 {
-            if index == 8 {
-                index += 1;
-            }
-            *byte = addr[index];
-            index += 1;
-        }
-        // RFC 6052 §3.1: Do not translate non-global IPv4 through the Well-Known Prefix.
-        if self.prefix_len == 96
-            && self.prefix == crate::rfc6052::WELL_KNOWN_PREFIX
-            && !crate::rfc6052::is_global_ipv4(Ipv4Addr::from(v4))
-        {
-            return None;
-        }
-        Some(v4)
+        crate::rfc6052::extract(&self.prefix, self.prefix_len, ip).map(|v4| v4.octets())
     }
 }
 
