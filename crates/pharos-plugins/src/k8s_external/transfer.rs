@@ -628,7 +628,7 @@ fn generate<'a>(
     index: &'a Index,
     seen: &mut HashMap<Seen<'a>, usize>,
 ) -> Result<(), Error> {
-    let current = index.external_serial();
+    let current = index.transfer_external_serial();
     // RFC 1995 §2: a current IXFR is a single SOA; UDP IXFR returns the current SOA.
     if snapshot.request.qtype == Type::IXFR
         && serial_at_least(snapshot.request.serial, current)

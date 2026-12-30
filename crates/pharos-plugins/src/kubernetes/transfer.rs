@@ -624,8 +624,12 @@ impl crate::transfer::Transferer for Kubernetes {
             .unwrap_or_else(|| self.state.empty_store.clone());
         // RFC 5936 §3: Encode records from one immutable Store snapshot.
         let bytes = store.with_read(|index| {
-            // CoreDNS xfr.go calls SOA with an empty request, selecting the internal serial.
-            let current = index.serial();
+            // RFC 1034 §4.3.5: the transferred serial is the one a SOA Query for this Zone reports.
+            let current = if multi {
+                index.transfer_multicluster_serial()
+            } else {
+                index.transfer_serial()
+            };
             let mut snapshot = Snapshot {
                 zone: zone_ref,
                 id,

@@ -332,3 +332,17 @@ async fn zone_transfer_sends_each_record_once() {
     }
     stop(chain, server).await;
 }
+
+// RFC 1034 §4.3.5: a Secondary Server compares the SOA Query serial with the transferred one.
+#[tokio::test]
+async fn multicluster_transfer_serial_matches_soa_query() {
+    let (chain, server) = chain(Objects {
+        imports: r#"{"apiVersion":"multicluster.x-k8s.io/v1alpha1","kind":"ServiceImport","metadata":{"name":"web","namespace":"prod"},"spec":{"type":"ClusterSetIP","ips":["10.0.0.1"]}}"#,
+        ..Objects::default()
+    })
+    .await;
+    let (_, soa) = answers(&chain, "clusterset.local.", Type::SOA).await;
+    assert_ne!(soa, ["clusterset.local. SOA 0"]);
+    assert_eq!(transfer(&chain, "clusterset.local.").first(), soa.first());
+    stop(chain, server).await;
+}
