@@ -1868,3 +1868,34 @@ async fn retry_waits_one_interval_after_each_failed_check() {
         task.abort();
     }
 }
+
+// RFC 1996 §3.11: a NOTIFY check is a refresh, so an unchanged serial renews EXPIRE.
+#[tokio::test(start_paused = true)]
+async fn successful_notify_check_renews_expire() {
+    let _clock = hold_clock();
+    let soa = [1, 100, 40, 200, 60];
+    let (listener, _, zone, task) = running_secondary(soa).await;
+    advance(100).await;
+    refuse(&listener, soa).await;
+    advance(40).await;
+    refuse(&listener, soa).await;
+    advance(10).await;
+    // t = 150: the primary answers again.
+    *zone.notify_source.lock().unwrap() = Some(listener.local_addr().unwrap());
+    zone.notify.notify_one();
+    let mut socket = connection(&listener).await;
+    respond(&mut socket, NOERROR, &[Type::SOA], soa).await;
+    closed(socket).await;
+    advance(30).await;
+    refuse(&listener, soa).await;
+    // t = 220: past the first deadline (200), inside the renewed one (350).
+    advance(40).await;
+    refuse(&listener, soa).await;
+    assert!(!zone.expired.load(Ordering::Relaxed));
+    for _ in 0..4 {
+        advance(40).await;
+        refuse(&listener, soa).await;
+    }
+    assert!(zone.expired.load(Ordering::Relaxed));
+    task.abort();
+}

@@ -50,6 +50,8 @@ struct SecondaryZone {
     config: ZoneConfig,
     current: ZoneHolder,
     expired: AtomicBool,
+    // When EXPIRE lapses unless a check or transfer confirms the copy first.
+    expire_at: Mutex<tokio::time::Instant>,
     notify: tokio::sync::Notify,
     // Wakes the refresh loop after a NOTIFY-triggered check or transfer fails.
     retry: tokio::sync::Notify,
@@ -65,6 +67,7 @@ impl SecondaryZone {
             config,
             current: ZoneHolder::empty(),
             expired: AtomicBool::new(false),
+            expire_at: Mutex::new(tokio::time::Instant::now()),
             notify: tokio::sync::Notify::new(),
             retry: tokio::sync::Notify::new(),
             unknown_notify: AtomicU64::new(0),

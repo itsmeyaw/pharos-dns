@@ -14,5 +14,11 @@ See the [CoreDNS secondary documentation](https://github.com/coredns/coredns/tre
 - A failed NOTIFY-triggered SOA check or transfer enters the RETRY state (RFC 1996 §3.11; RFC 1034 §4.3.5).
 - RETRY is measured from the failure (RFC 1035 §3.3.13). CoreDNS starts its retry ticker at the last
   success, so its first retry can follow the failure at once.
+- EXPIRE runs from the last SOA check or transfer that confirmed the copy, including NOTIFY-triggered
+  ones (RFC 1034 §4.3.5; RFC 1996 §3.11). An unchanged SOA check also revives an expired Zone. A check
+  that finds a newer serial does not renew it: a Primary Server that answers SOA but never completes a
+  transfer cannot keep the old copy alive past EXPIRE (RFC 1035 §3.3.13: "the upper limit on the time
+  interval that can elapse before the zone is no longer authoritative"). Expiry is applied between
+  attempts, so a transfer in progress can delay it by up to its 10-minute deadline.
 - SOA checks and AXFR are not TSIG-signed, matching CoreDNS; RFC 5936 §6 recommends TSIG for AXFR (RFC 8945).
 - No IXFR client (RFC 1995): every change costs a full AXFR (RFC 5936).
