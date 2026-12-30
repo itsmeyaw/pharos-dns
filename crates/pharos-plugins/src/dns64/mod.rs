@@ -252,7 +252,7 @@ impl Plugin for Dns64 {
             Err(_) => return Outcome::Error(ServerError::InvalidQuery),
         };
         // RFC 6147 §5.4: if the successful A lookup is empty, return the original AAAA response.
-        if response.rcode() == pharos_proto::Rcode::NOERROR && response.answer_count() == 0 {
+        if response.rcode() == Rcode::NOERROR && response.answer_count() == 0 {
             if has_excluded_aaaa(&original) {
                 // RFC 1035 §4.1.4: Snapshot this rare path before re-encoding compression pointers.
                 let original_wire = cx.response.clone();
@@ -329,6 +329,10 @@ impl Plugin for Dns64 {
                 for rr in message.answers() {
                     // RFC 6147 §5.1.7: Synthesize AAAA records from Answer-section A records.
                     if rr.rtype == Type::A {
+                        // RFC 6147 §5.1.6: a failed A lookup is returned as is, never synthesized.
+                        if response.rcode() != Rcode::NOERROR {
+                            continue;
+                        }
                         let ipv4: [u8; 4] =
                             rr.rdata.try_into().map_err(|_| ServerError::InvalidQuery)?;
                         // RFC 6052 §3.1: Do not use the Well-Known Prefix for non-global IPv4.

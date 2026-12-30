@@ -1226,3 +1226,24 @@ async fn undecodable_records_with_names_are_left_out_of_authority_and_additional
         [Type::A]
     );
 }
+
+// RFC 6147 §5.1.6: an error from the A lookup is the basis of the Response.
+#[tokio::test]
+async fn an_a_lookup_error_is_not_synthesized() {
+    let asked = ask(
+        "dns64",
+        |_, qtype| {
+            if qtype == Type::AAAA {
+                return (0, Reply::Wire(0, vec![]));
+            }
+            let records = vec![an("a.example.", Type::A, &[8, 8, 8, 8]), soa("example.")];
+            (0, Reply::Wire(2, records))
+        },
+        "a.example.",
+        Type::AAAA,
+    )
+    .await;
+    assert_eq!(asked.message().rcode(), Rcode::SERVFAIL);
+    assert_eq!(asked.types(), []);
+    assert_eq!(asked.message().authority_count(), 1);
+}
