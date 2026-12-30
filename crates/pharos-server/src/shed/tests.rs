@@ -5,7 +5,7 @@ use crate::metrics::Registry;
 fn stack_evicts_oldest_and_pops_newest() {
     let registry = Registry::new("v", "r", "rust");
     let stack = ShedStack::new(3, registry.shed("dns://:53"));
-    let peer = "127.0.0.1:53".parse().unwrap();
+    let peer = Reply::from("127.0.0.1:53".parse::<std::net::SocketAddr>().unwrap());
     for value in 1..=5 {
         let mut data = stack.checkout().unwrap();
         data.push(value);
@@ -30,7 +30,7 @@ fn stack_evicts_oldest_and_pops_newest() {
 fn close_rejects_new_responses_and_drains_accepted_entries() {
     let registry = Registry::new("v", "r", "rust");
     let stack = ShedStack::new(3, registry.shed("dns://:53"));
-    let peer = "127.0.0.1:53".parse().unwrap();
+    let peer = Reply::from("127.0.0.1:53".parse::<std::net::SocketAddr>().unwrap());
     let mut first = stack.checkout().unwrap();
     first.push(1);
     stack.push(first, peer);
@@ -51,7 +51,7 @@ fn close_rejects_new_responses_and_drains_accepted_entries() {
 fn abandoned_stack_counts_pending_responses() {
     let registry = Registry::new("v", "r", "rust");
     let stack = ShedStack::new(3, registry.shed("dns://:53"));
-    let peer = "127.0.0.1:53".parse().unwrap();
+    let peer = Reply::from("127.0.0.1:53".parse::<std::net::SocketAddr>().unwrap());
     stack.push(stack.checkout().unwrap(), peer);
     stack.push(stack.checkout().unwrap(), peer);
     drop(stack);
@@ -133,7 +133,7 @@ async fn failed_deferred_write_increments_response_counter() {
     let registry = Registry::new("v", "r", "rust");
     let stack = Arc::new(ShedStack::new(3, registry.shed("dns://:53")));
     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-    let peer = "[::1]:53".parse().unwrap();
+    let peer = Reply::from("[::1]:53".parse::<std::net::SocketAddr>().unwrap());
     let mut data = stack.checkout().unwrap();
     data.push(1);
     stack.push(data, peer);
@@ -150,7 +150,7 @@ async fn failed_deferred_write_increments_response_counter() {
 #[tokio::test]
 async fn writer_recovers_panics() {
     assert!(
-        recover_write(async { panic!("writer exploded") })
+        recover_write::<()>(async { panic!("writer exploded") })
             .await
             .is_none()
     );

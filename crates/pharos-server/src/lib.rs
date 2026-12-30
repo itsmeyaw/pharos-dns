@@ -67,6 +67,7 @@ mod udp;
 pub use udp::reserve_descriptors;
 #[cfg(target_os = "linux")]
 mod udp_linux;
+mod udp_source;
 
 /// A statically dispatched continuation of the Plugin Chain.
 pub trait Next {
