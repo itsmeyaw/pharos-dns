@@ -1229,6 +1229,22 @@ async fn referral_places_ns_before_the_nsec_proof() {
     );
 }
 
+// RFC 9824 §3.4: the referral NSEC is owned by the delegation, not by a name below it.
+#[cfg(feature = "plugin-file")]
+#[tokio::test]
+async fn referral_below_a_zone_cut_proves_the_cut() {
+    let wire = signed_zone_query(&name("a.www.sub.miek.nl."), Type::A).await;
+    let reply = Message::parse(&wire).unwrap();
+    let [(owner, next, bitmap, ..)] = &nsec_records(&reply)[..] else {
+        panic!("expected one NSEC")
+    };
+    assert_eq!(*owner, name("sub.miek.nl."));
+    assert_eq!(*next, name("sub\\000.miek.nl."));
+    // RFC 4035 §2.3: the parent asserts only NS, RRSIG and NSEC at an unsigned delegation.
+    assert_eq!(bitmap[..], [0, 6, 0x20, 0, 0, 0, 0, 0x03]);
+    verify_signatures(&reply.authorities().collect::<Vec<_>>());
+}
+
 // RFC 9824 §3.1: a 254 or 255 octet name has no room for a \000 label, but still gets a proof.
 #[cfg(feature = "plugin-file")]
 #[tokio::test]
@@ -1251,4 +1267,67 @@ async fn longest_qnames_get_a_signed_denial() {
         assert_eq!(*next, name(&format!("{next_first}.{rest}")));
         verify_signatures(&reply.authorities().collect::<Vec<_>>());
     }
+}
+
+async fn stub_reply(qname: &Name, next: impl Next + Send) -> Vec<u8> {
+    stub_reply_for(&do_query(qname, Type::A, Class::IN), next).await
+}
+
+async fn stub_reply_for(wire: &[u8], next: impl Next + Send) -> Vec<u8> {
+    let base = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/dnssec/Kmiek.nl.+013+59725"
+    );
+    let text = format!("miek.nl {{\n dnssec {{\n key file {base}\n }}\n}}");
+    let chain = configure::<Chain>(&parse("Corefile", &text).unwrap(), directives()).unwrap();
+    let domain = name("miek.nl.");
+    let mut response = Vec::with_capacity(1232);
+    let mut slots = [];
+    let mut cx = Context {
+        query: Message::parse(wire).unwrap(),
+        client: "127.0.0.1:1".parse().unwrap(),
+        local: "127.0.0.1:53".parse().unwrap(),
+        transport: Transport::Dns,
+        protocol: Protocol::Udp,
+        domain: &domain,
+        metadata: Metadata::new(&mut slots),
+        response: &mut response,
+        max_response_size: 1232,
+    };
+    let dnssec = chain[0].config.dnssec.as_ref().unwrap();
+    assert_eq!(dnssec.serve(&mut cx, next).await, Outcome::Response);
+    response
+}
+
+struct ProvenReferral;
+impl Next for ProvenReferral {
+    async fn run(self, cx: &mut Context<'_, '_>) -> Outcome {
+        let q = cx.query.questions().next().unwrap();
+        let cut: Name = "sub.miek.nl.".parse().unwrap();
+        let cut = NameRef::parse(cut.as_wire(), 0).unwrap();
+        let mut b =
+            MessageBuilder::new(cx.response, cx.max_response_size, cx.query.id(), 0x8000).unwrap();
+        b.question(q.name, q.qtype, q.qclass).unwrap();
+        b.record(Section::Authority, cut, Type::NS, Class::IN, 60, &[0])
+            .unwrap();
+        let next: Name = "www.miek.nl.".parse().unwrap();
+        let mut nsec = next.as_wire().to_vec();
+        nsec.extend_from_slice(&[0, 6, 0x20, 0, 0, 0, 0, 0x03]);
+        b.record(Section::Authority, cut, Type::NSEC, Class::IN, 60, &nsec)
+            .unwrap();
+        let _ = b.finish();
+        Outcome::Response
+    }
+}
+
+// RFC 4035 §3.1.4: an NSEC already at the delegation is the proof; sign it, add no second one.
+#[tokio::test]
+async fn referral_signs_the_nsec_it_already_carries() {
+    let reply = stub_reply(&name("a.sub.miek.nl."), ProvenReferral).await;
+    let reply = Message::parse(&reply).unwrap();
+    assert_eq!(
+        reply.authorities().map(|rr| rr.rtype).collect::<Vec<_>>(),
+        [Type::NS, Type::NSEC, Type::RRSIG]
+    );
+    verify_signatures(&reply.authorities().collect::<Vec<_>>());
 }

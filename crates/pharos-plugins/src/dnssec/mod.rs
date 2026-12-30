@@ -39,9 +39,8 @@ impl Plugin for Dnssec {
         }
         let matching = cx.query.questions().next().and_then(|question| {
             let zone = self.zone_for(question.name)?;
-            let has_zone_key = self.keys.iter().any(|key| key.public.owner == *zone);
             // RFC 4035 §3.1: DNSSEC proof processing applies only to signed zones.
-            has_zone_key.then_some((question, zone))
+            self.has_key(zone).then_some((question, zone))
         });
         // RFC 1035 §3.2.5: QCLASS=CH requests Chaos data, not the configured IN signing key.
         let class_matches = matching
@@ -125,6 +124,9 @@ impl Dnssec {
                         .all(|(a, b)| a.eq_ignore_ascii_case(b))
             })
             .max_by_key(|zone| zone.label_count())
+    }
+    fn has_key(&self, zone: &Name) -> bool {
+        self.keys.iter().any(|key| key.public.owner == *zone)
     }
     fn ensure_response_capacity(
         response: &mut Vec<u8>,

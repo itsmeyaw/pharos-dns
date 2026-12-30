@@ -20,6 +20,7 @@
 - RSA DNSKEY parsing rejects leading zero octets and the extended exponent-length form for exponents shorter than 256 octets; miekg/dns accepts them (RFC 3110 §2).
 - A configured zone without a matching key passes DNSKEY and DO queries through unchanged.
 - NXDOMAIN and NODATA without an exact-owner NSEC get NOERROR with synthetic NXNAME NSEC in Authority. Existing-name NODATA keeps and signs its exact-owner NSEC (RFC 4035 §3.1.3.1). CoreDNS also black-lies SOA-only denials but passes through NSEC-bearing NODATA (v1.15.0 `plugin/dnssec/dnssec.go`).
+- The NSEC of an unsigned Referral is owned by the delegation, asserts only NS, RRSIG and NSEC, and follows the NS RRset (RFC 9824 §3.4; RFC 4035 §§2.3, 3.1.4). CoreDNS owns it by the QNAME and also asserts A, TXT and other types. An NSEC already at the delegation is signed instead of adding a second one.
 - A QNAME of 254 or 255 octets has no room for a `\000` label; Next Domain Name is then the next name of at most 255 octets (RFC 9824 §3.1; RFC 4034 §6.1).
 - A DO negative response without SOA fails with SERVFAIL; Pharos does not return an unsigned denial. CoreDNS returns the upstream negative response.
 - Any explicit QTYPE 128 query receives FORMERR when the dnssec plugin is in the chain, regardless of QNAME, as RFC 9824 §3.5 requires of implementing servers.

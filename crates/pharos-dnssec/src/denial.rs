@@ -188,6 +188,9 @@ pub fn black_lie(
     let mut types = if kind == BlackLieKind::NameError {
         // RFC 9824 §3.1: NXDOMAIN compact denial bitmap contains only RRSIG, NSEC, and NXNAME.
         vec![Type::RRSIG, Type::NSEC, Type::NXNAME]
+    } else if referral {
+        // RFC 4035 §2.3; RFC 9824 §3.4: the parent asserts no other data at an unsigned delegation.
+        vec![Type::RRSIG, Type::NSEC]
     } else {
         vec![
             Type::A,

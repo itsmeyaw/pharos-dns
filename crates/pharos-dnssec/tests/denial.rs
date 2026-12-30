@@ -121,8 +121,11 @@ fn black_lies_match_coredns_denial_and_referral() {
     )
     .unwrap();
     assert_eq!(referral.next, name("child\\000.example."));
-    assert!(referral.bitmap_contains(Type::NS));
-    assert!(!referral.bitmap_contains(Type::DS));
+    // RFC 4035 §2.3: the parent asserts only NS, RRSIG and NSEC at an unsigned delegation.
+    assert_eq!(
+        referral.bitmap,
+        type_bitmap(&[Type::NS, Type::RRSIG, Type::NSEC]).unwrap()
+    );
     let root = black_lie(&name("."), &name("."), Type::AAAA, BlackLieKind::Negative).unwrap();
     assert_eq!(root.next, name("\\000."));
     assert!(root.bitmap_contains(Type::SOA));

@@ -9,7 +9,7 @@ use pharos_dnssec::{
     digest::key_tag,
 };
 use pharos_proto::{
-    Class, Message, MessageBuilder, NameRef, Rdata, Record, ResponseType, Section, Type,
+    Class, Message, MessageBuilder, Name, NameRef, Rdata, Record, ResponseType, Section, Type,
     typify_response,
 };
 use pharos_server::{Context, Error};
@@ -185,6 +185,17 @@ fn strict_subdomain(name: NameRef<'_>, parent: NameRef<'_>) -> bool {
 }
 
 impl Dnssec {
+    // The longest signed Zone strictly above a delegation.
+    fn parent_zone(&self, cut: NameRef<'_>) -> Option<&Name> {
+        self.zones
+            .iter()
+            .filter(|zone| {
+                let apex = NameRef::parse(zone.as_wire(), 0).expect("valid zone");
+                strict_subdomain(cut, apex) && self.has_key(zone)
+            })
+            .max_by_key(|zone| zone.label_count())
+    }
+
     // RFC 4033 §3.1: Sign RRsets in configured zones for origin authentication and integrity.
     pub(super) fn sign_response(&self, cx: &mut Context<'_, '_>) -> Result<(), Error> {
         let max_size =
@@ -235,19 +246,31 @@ impl Dnssec {
         let referral = kind == ResponseType::Referral && message.authority_count() > 0;
         let question = message.questions().next().ok_or(Error::InvalidQuery)?;
         let zone = self.zone_for(question.name).ok_or(Error::InvalidQuery)?;
+        // The name an NSEC must prove, with the Zone that proves it.
+        let proof = if denial {
+            Some((question.name, zone))
+        } else if referral && !message.authorities().any(|rr| rr.rtype == Type::DS) {
+            // RFC 9824 §3.4: the referral NSEC is owned by the delegation, not a name below it.
+            message
+                .authorities()
+                .find(|rr| rr.rtype == Type::NS)
+                .and_then(|ns| Some((ns.name, self.parent_zone(ns.name)?)))
+        } else {
+            None
+        };
         // RFC 4035 §3.1.3.1: Exact-name NODATA uses its authoritative NSEC proof.
         // RFC 4470 §3: An existing exact-owner NSEC replaces a synthetic one (RFC 4035 §3.1.3.1).
-        let existing_nsec = kind == ResponseType::NoData
-            && message
-                .authorities()
-                .any(|rr| rr.rtype == Type::NSEC && rr.name == question.name);
-        let make_lie = (denial && !existing_nsec)
-            || (referral && !message.authorities().any(|rr| rr.rtype == Type::DS));
+        let proof = proof.filter(|(name, _)| {
+            kind == ResponseType::NxDomain
+                || !message
+                    .authorities()
+                    .any(|rr| rr.rtype == Type::NSEC && rr.name == *name)
+        });
         let mut lie_wire = Vec::new();
-        if make_lie {
+        if let Some((name, zone)) = proof {
             // shortcut: CoreDNS-style spans are not checked against zone inventory; validate when authoritative names are available.
             let lie = black_lie(
-                &question.name.to_name(),
+                &name.to_name(),
                 zone,
                 question.qtype,
                 if referral {
@@ -283,10 +306,12 @@ impl Dnssec {
                 .map_err(Error::Build)?;
             let _ = lie_builder.finish();
         }
-        let lie = if make_lie {
-            Some(Message::parse(&lie_wire).map_err(|_| Error::InvalidQuery)?)
-        } else {
-            None
+        let lie = match proof {
+            Some((_, zone)) => Some((
+                Message::parse(&lie_wire).map_err(|_| Error::InvalidQuery)?,
+                zone,
+            )),
+            None => None,
         };
         // RFC 4035 §3.1.3: Keep denial proofs in Authority; preserve the documented RCODE change.
         // RFC 6604 §2.2: Preserve AD from the response without asserting authenticity.
@@ -312,7 +337,7 @@ impl Dnssec {
         let mut required_tc = message.flags() & 0x0200 != 0;
         let mut additional_data_omitted = false;
         let mut additional_signature_omitted = false;
-        // RFC 4035 §3.1.4: Referral signatures cover DS, not delegation NS or glue.
+        // RFC 4035 §3.1.4: Referral signatures cover DS or NSEC, not delegation NS or glue.
         let dname_owner = message
             .answers()
             .find(|rr| rr.rtype == Type::DNAME)
@@ -320,7 +345,7 @@ impl Dnssec {
         // RFC 6672 §5.3.1: A DNAME-synthesized CNAME is never signed.
         // RFC 4035 §3: Do not sign CNAME records synthesized from DNAME RRs.
         let signs_section = |section, rtype, owner| {
-            (!referral || (section == Section::Authority && rtype == Type::DS))
+            (!referral || (section == Section::Authority && matches!(rtype, Type::DS | Type::NSEC)))
                 && (!denial || section == Section::Authority)
                 && !(section == Section::Answer
                     && rtype == Type::CNAME
@@ -543,10 +568,10 @@ impl Dnssec {
                 }
             }
             // RFC 4035 §3.1.3: Put denial proofs and their signatures in Authority, not Answer.
-            // RFC 9824 §3.1: Place the synthetic NSEC owned by the QNAME in Authority and sign it.
+            // RFC 9824 §3.1: Place the synthetic NSEC in Authority and sign it.
             // RFC 4035 §3.1.4: the NS RRset precedes the NSEC RRset and its RRSIGs.
             if section == Section::Authority
-                && let Some(lie) = &lie
+                && let Some((lie, zone)) = &lie
             {
                 let rr = lie.answers().next().ok_or(Error::InvalidQuery)?;
                 let data = rr.data().map_err(|_| Error::InvalidQuery)?;
@@ -603,7 +628,7 @@ impl Dnssec {
         builder: &mut MessageBuilder<'_>,
         section: Section,
         records: &[Record<'_>],
-        zone: &pharos_proto::Name,
+        zone: &Name,
         now: u64,
         ttl: u32,
     ) -> Result<(bool, bool), Error> {
