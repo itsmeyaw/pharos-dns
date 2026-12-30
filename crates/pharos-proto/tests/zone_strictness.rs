@@ -1,6 +1,6 @@
 use pharos_proto::{
     Name, Type,
-    zone::{ZoneError, ZoneParser, ZoneRecord, parse_rdata},
+    zone::{RecordTextError, ZoneError, ZoneParser, ZoneRecord, parse_rdata, parse_record_text},
 };
 
 fn parse(rtype: Type, fields: &[&str]) -> Result<Vec<u8>, pharos_proto::zone::RdataParseError> {
@@ -329,5 +329,45 @@ fn null_records_are_rejected() {
         r"a 60 IN NULL \# 0",
     ] {
         assert!(zone(text).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn class_in_types_are_rejected_in_other_classes() {
+    for data in [
+        "A 192.0.2.1",
+        r"TYPE1 \# 4 c0000201",
+        "AAAA 2001:db8::1",
+        r"WKS \# 0",
+        "KX 1 .",
+        "SRV 1 1 1 .",
+        "APL 1:192.0.2.0/24",
+        "DHCID AAIBY2/AuCccgoJbsaxcQc9TUapptP69lOjxfNuVAA2kjEA=",
+        "SVCB 1 .",
+        "HTTPS 1 .",
+    ] {
+        for class in ["CH", "HS", "CLASS4096"] {
+            let text = format!("a 60 {class} {data}");
+            assert!(zone(&text).is_err(), "{text}");
+        }
+        assert!(zone(&format!("a 60 IN {data}")).is_ok(), "{data}");
+    }
+    assert!(zone("a 60 CH TXT x").is_ok());
+}
+
+// RFC 3596 §2.1: the record-text parser applies the Zone parser's class rule.
+#[test]
+fn record_text_rejects_class_in_types_in_other_classes() {
+    for text in [
+        "a 60 CH A 192.0.2.1",
+        "a 60 HS AAAA ::1",
+        "a 60 CH SRV 1 1 1 .",
+    ] {
+        let mut buffer = [0; 512];
+        assert_eq!(
+            parse_record_text(text, &"example.".parse().unwrap(), None, &mut buffer),
+            Err(RecordTextError::Invalid),
+            "{text}"
+        );
     }
 }

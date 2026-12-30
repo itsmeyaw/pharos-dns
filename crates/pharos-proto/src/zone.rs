@@ -506,13 +506,13 @@ impl<R: BufRead> ZoneParser<R> {
         let ttl = ttl
             .or_else(|| saw_class.then_some(0))
             .ok_or_else(|| err_at(i - 1, "missing TTL"))?;
-        // RFC 3123 §5: An APL zone record may use the IN class.
         // RFC 6895 §3.2: NONE, ANY, and reserved CLASS0 are not zone RR classes.
         if matches!(class, Class::NONE | Class::ANY | Class(0)) {
             return Err(err_at(i - 1, "invalid record class"));
         }
-        // RFC 1706 §5 and RFC 2163 §4: NSAP and PX RRs are Internet class only.
-        if class != Class::IN && matches!(rtype, Type::NSAP | Type::PX) {
+        // RFC 3596 §2.1 and the other type definitions: see `Type::is_in_only`.
+        // RFC 3123 §5: An APL zone record may use the IN class.
+        if class != Class::IN && rtype.is_in_only() {
             return Err(err_at(i - 1, "record type requires IN class"));
         }
         // RFC 1035 §3.3.10: NULL RRs are not allowed in master files.
