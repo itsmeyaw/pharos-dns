@@ -484,14 +484,12 @@ fn confirm(zone: &SecondaryZone) {
     zone.expired.store(false, Ordering::Relaxed);
 }
 
-fn expire_if_due(shared: &Shared, zone: &SecondaryZone) {
+pub(super) fn expire_if_due(zone: &SecondaryZone) {
     let expire_at = zone.expire_at.lock().unwrap();
     if tokio::time::Instant::now() < *expire_at || zone.current.load().is_none() {
         return;
     }
     zone.expired.store(true, Ordering::Relaxed);
-    drop(expire_at);
-    super::catalog::invalidate(shared, zone);
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -557,7 +555,7 @@ pub(super) async fn run(shared: Arc<Shared>, zone: Arc<SecondaryZone>) {
     // RFC 9432 §5.1: Retry transfers so catalog processing resumes after success.
     while let Err(error) = transfer(&shared, &zone).await {
         // RFC 1034 §4.3.5: a copy kept over a Restart or a catalog migration still expires.
-        expire_if_due(&shared, &zone);
+        expire_if_due(&zone);
         // RFC 9432 §5.1: Log transfer failures with errors to identify broken catalogs.
         pharos_server::logging::log(
             "WARN",
@@ -578,7 +576,6 @@ pub(super) async fn run(shared: Arc<Shared>, zone: Arc<SecondaryZone>) {
         loop {
             // RFC 1034 §4.3.5: EXPIRE runs from the last check or transfer that confirmed the copy.
             let expire_at = *zone.expire_at.lock().unwrap();
-            // RFC 9432 §5.1: Expired catalog zones lose catalog meaning until refreshed.
             let jitter = tokio::select! {
                 _ = tokio::time::sleep_until(next) => if retry_active { 2000 } else { 5000 },
                 _ = zone.retry.notified() => {
@@ -590,7 +587,7 @@ pub(super) async fn run(shared: Arc<Shared>, zone: Arc<SecondaryZone>) {
                     continue;
                 }
                 _ = tokio::time::sleep_until(expire_at), if retry_active && !zone.expired.load(Ordering::Relaxed) => {
-                    expire_if_due(&shared, &zone);
+                    expire_if_due(&zone);
                     continue;
                 }
             };

@@ -1972,3 +1972,69 @@ async fn zone_whose_transfers_keep_failing_expires_and_is_not_exported() {
     assert!(secondary.transfer(request(Type::IXFR, 1)).is_err());
     task.abort();
 }
+
+// RFC 9432 §5.1: an expired catalog regains its meaning once a check confirms it again.
+#[tokio::test]
+async fn revived_catalog_authorizes_migration_again() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (shared, _, new) = catalog_shared();
+    let old = Arc::new(SecondaryZone::new(ZoneConfig {
+        limits: Default::default(),
+        apex: "old.catalog.example.".parse().unwrap(),
+        from: vec![listener.local_addr().unwrap().to_string()],
+        catalog: Some(vec![".".parse().unwrap()]),
+    }));
+    shared
+        .zones
+        .store(Arc::new(vec![Arc::clone(&old), Arc::clone(&new)]));
+    old.current
+        .store(Some(snapshot(&old.config.apex, "1 10 10 100 60")));
+    catalog::apply(
+        &shared,
+        &old,
+        catalog_for(&old.config.apex, Some("a"), Some("new.catalog.example.")),
+    );
+    let apex: Name = "example.org.".parse().unwrap();
+    let member = || {
+        let zones = shared.zones.load();
+        zones
+            .iter()
+            .find(|zone| zone.config.apex == apex)
+            .unwrap()
+            .clone()
+    };
+    let first = member();
+    let migrate = || {
+        catalog::apply(
+            &shared,
+            &new,
+            catalog_for(&new.config.apex, Some("a"), None),
+        )
+    };
+    // The deadline is the creation time, so it is already due.
+    update::expire_if_due(&old);
+    assert!(old.expired.load(Ordering::Relaxed));
+    migrate();
+    assert!(Arc::ptr_eq(&first, &member()));
+
+    let primary = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        respond(&mut socket, NOERROR, &[Type::SOA], [1, 10, 10, 100, 60]).await;
+    });
+    assert!(update::should_transfer(&old).await.unwrap().is_none());
+    primary.await.unwrap();
+    migrate();
+    assert!(!Arc::ptr_eq(&first, &member()));
+    for task in shared.tasks.lock().unwrap().drain(..) {
+        task.abort();
+    }
+}
+
+/// An apex-only Zone whose SOA carries `soa`: serial, refresh, retry, expire and minimum.
+fn snapshot(apex: &Name, soa: &str) -> Arc<crate::zone::Zone> {
+    let text = format!("@ 60 IN SOA ns. hostmaster. {soa}\n@ 60 IN NS ns.\n");
+    let records = ZoneParser::new(text.as_bytes(), apex.clone(), "test")
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    Arc::new(crate::zone::Zone::from_records(apex.clone(), records).unwrap())
+}
