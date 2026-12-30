@@ -1031,7 +1031,7 @@ async fn cds_and_cdnskey_are_ordinary_data() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("seed"),
-        "@ 60 IN SOA ns.example.org. hostmaster.example.org. 1 60 60 60 60\n@ 60 IN NS ns.example.org.\n@ 60 IN CDS 1 13 4 AABB\n@ 60 IN CDNSKEY 257 3 13 AABB\n",
+        "@ 60 IN SOA ns.example.org. hostmaster.example.org. 1 60 60 60 60\n@ 60 IN NS ns.example.org.\n@ 60 IN CDS 1 13 2 ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\n@ 60 IN CDNSKEY 257 3 13 AABB\n",
     )
     .unwrap();
     let body = format!(
@@ -1091,14 +1091,15 @@ async fn cds_and_cdnskey_need_a_rule_naming_them() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("seed"),
-        "@ 60 IN SOA ns.example.org. hostmaster.example.org. 1 60 60 60 60\n@ 60 IN NS ns.example.org.\nchild 60 IN A 192.0.2.1\nchild 60 IN CDS 1 13 4 AABB\nchild 60 IN CDNSKEY 257 3 13 AABB\n",
+        "@ 60 IN SOA ns.example.org. hostmaster.example.org. 1 60 60 60 60\n@ 60 IN NS ns.example.org.\nchild 60 IN A 192.0.2.1\nchild 60 IN CDS 1 13 2 ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\nchild 60 IN CDNSKEY 257 3 13 AABB\n",
     )
     .unwrap();
     let seed = format!("file {}", dir.join("seed").display());
     let child = "child.example.org.";
     // Each type with the RR the seed publishes and its RFC 8078 §4 delete form.
+    let sha256_cds = [&[0, 1, 13, 2][..], &[0xab; 32]].concat();
     let published: [(Type, &[u8], &[u8]); 2] = [
-        (Type::CDS, &[0, 1, 13, 4, 0xaa, 0xbb], &[0, 0, 0, 0, 0]),
+        (Type::CDS, &sha256_cds, &[0, 0, 0, 0, 0]),
         (Type::CDNSKEY, &[1, 1, 3, 13, 0, 0, 0x41], &[0, 0, 3, 0, 0]),
     ];
 

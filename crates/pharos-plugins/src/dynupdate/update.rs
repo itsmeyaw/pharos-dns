@@ -42,19 +42,6 @@ fn valid_rdata(record: &ZoneRecord) -> bool {
 
 // RFC 3597 §5: types the typed decoder leaves opaque are held to what a Zone file may state.
 fn valid_opaque(owner: &Name, kind: Type, data: &[u8]) -> bool {
-    match kind {
-        // Names and lengths are already checked by the decoder and the reload check.
-        Type::IPSECKEY | Type::HIP | Type::AMTRELAY => return true,
-        // RFC 1183 §3.2: the ISDN subaddress is optional.
-        Type::ISDN
-            if data
-                .first()
-                .is_some_and(|&len| usize::from(len) + 1 == data.len()) =>
-        {
-            return true;
-        }
-        _ => {}
-    }
     let len = data.len().to_string();
     let mut hex = String::with_capacity(data.len() * 2);
     for byte in data {
