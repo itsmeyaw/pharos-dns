@@ -413,22 +413,29 @@ async fn serve<H, R, W>(
                 if transfer.is_some() && fin.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Some(transfer) = transfer.as_mut() {
+                if let Some(stream) = transfer.as_mut() {
                     response.clear();
-                    match transfer.next(&mut response) {
+                    match stream.next(&mut response) {
                         Ok(true) => {}
                         // RFC 5936 §4.1.2: Completed AXFR leaves the connection open for reuse.
                         Ok(false) => break,
                         Err(failure) => {
-                            // RFC 5936 §2.3: closing the connection terminates the client's AXFR session.
                             crate::logging::log(
                                 "ERROR",
                                 "server",
                                 &format!("Zone Transfer producer failed: {failure:?}"),
                             );
-                            *writer = None;
-                            let _ = stop.send(true);
-                            break;
+                            let Ok(query) = pharos_proto::Message::parse(&query) else {
+                                *writer = None;
+                                let _ = stop.send(true);
+                                break;
+                            };
+                            // RFC 5936 §2.2: one error Message with the Question ends the session.
+                            response.clear();
+                            crate::write_error(query, &mut response, pharos_proto::Rcode::SERVFAIL);
+                            // RFC 5936 §2.2.1: AD and CD are zero in AXFR Responses.
+                            response[3] &= !0x30;
+                            transfer = None;
                         }
                     }
                 }

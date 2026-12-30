@@ -11,6 +11,7 @@
 - **Partial** — RFC 1996 §2.1: NOTIFY does not derive its default set from the apex NS RRset minus the SOA MNAME. `to` is required, and outgoing NOTIFY targets only explicit IP destinations; the transfer Plugin receives no apex NS/SOA records for discovery. Configure explicit IPs.
 - A Zone Transfer is served only for OPCODE QUERY; an UPDATE or NOTIFY with QTYPE AXFR or IXFR passes to Next. An AXFR Query with a nonzero RCODE, or with Answer or Authority records, gets FORMERR; CoreDNS's `transfer` looks at neither and transfers the Zone (RFC 5936 §2.1). IXFR keeps its Authority SOA.
 - A transfer Query with OPT gets an option-free OPT in every Response Message, before any TSIG (RFC 9103 §6.3.4, RFC 6891 §6.1.1); CoreDNS also copies registered Query options into it.
+- A transfer that fails while streaming ends with one SERVFAIL Message carrying the Question, signed when the Query was, and the TCP connection stays open (RFC 5936 §2.2).
 - IXFR requires the Authority SOA owner and class to match the Question and returns SERVFAIL on mismatch, stricter than CoreDNS (RFC 1995 §3); RFC 1995 defines no RCODE, so SERVFAIL is a Pharos choice.
 - IXFR serial ordering follows RFC 1982 §3.2, including wraparound. An equal or newer client serial gets one current SOA; CoreDNS's generic and Kubernetes paths check equality only (RFC 1995 §2).
 - A TCP IXFR answered with only the current SOA clears AA, as CoreDNS does (#75); an IXFR client serial of 0 is an ordinary serial (RFC 1982 §7), whereas CoreDNS treats it as unknown and sends the full Zone.

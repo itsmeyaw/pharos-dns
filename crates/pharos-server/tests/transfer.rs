@@ -1274,6 +1274,117 @@ async fn signed_edns_axfr_verifies_with_opt_before_tsig() {
     listener.shutdown().await.unwrap();
 }
 
+/// Sends the first Message of `Transfer`, then fails.
+struct FailingTransfer(bool);
+impl Chain for FailingTransfer {
+    async fn serve(&self, cx: &mut Context<'_, '_>) -> Outcome {
+        let outcome = if self.0 {
+            Chain::serve(&SignedTransfer, cx).await
+        } else {
+            Chain::serve(&Transfer, cx).await
+        };
+        let Outcome::Stream(mut source) = outcome else {
+            return outcome;
+        };
+        let mut count = 0;
+        Outcome::Stream(Stream::new(move |wire| {
+            count += 1;
+            if count > 1 {
+                wire.push(0);
+                return Err(pharos_server::Error::Internal);
+            }
+            source.next(wire)
+        }))
+    }
+    fn is_empty(&self) -> bool {
+        false
+    }
+}
+
+fn assert_error_message(wire: &[u8]) {
+    let message = Message::parse(wire).unwrap();
+    assert_eq!(message.id(), 1);
+    assert_eq!(message.flags() & 0x8000, 0x8000);
+    assert_eq!(message.flags() & 0x0030, 0);
+    assert_eq!(message.rcode(), Rcode::SERVFAIL);
+    assert_eq!(message.answer_count(), 0);
+    assert_eq!(message.questions().next().unwrap().qtype, Type::AXFR);
+}
+
+// RFC 5936 §2.2: a failed AXFR ends with one error Message; the session may be reused.
+#[tokio::test]
+async fn failed_axfr_stream_ends_with_one_error_message() {
+    let listener = serve_transfer(".", FailingTransfer(false)).await;
+    let mut socket = TcpStream::connect(listener.local_addr()).await.unwrap();
+    for _ in 0..2 {
+        exchange(&mut socket, &EDNS_AXFR).await;
+        let first = receive(&mut socket).await;
+        assert_eq!(Message::parse(&first).unwrap().rcode(), Rcode::NOERROR);
+        let error = receive(&mut socket).await;
+        assert_error_message(&error);
+        assert_opt(Message::parse(&error).unwrap());
+    }
+    drop(socket);
+    listener.shutdown().await.unwrap();
+}
+
+// RFC 5936 §2.2: a producer failing before its first Message still sends one error Message.
+#[tokio::test]
+async fn axfr_producer_failing_first_sends_one_error_message() {
+    struct Broken;
+    impl Chain for Broken {
+        async fn serve(&self, _: &mut Context<'_, '_>) -> Outcome {
+            Outcome::Stream(Stream::new(|_| Err(pharos_server::Error::Internal)))
+        }
+        fn is_empty(&self) -> bool {
+            false
+        }
+    }
+    let listener = serve_transfer(".", Broken).await;
+    let mut socket = TcpStream::connect(listener.local_addr()).await.unwrap();
+    for _ in 0..2 {
+        exchange(&mut socket, &EDNS_AXFR).await;
+        assert_error_message(&receive(&mut socket).await);
+    }
+    socket.shutdown().await.unwrap();
+    assert!(
+        timeout(Duration::from_secs(3), socket.read_u16())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    listener.shutdown().await.unwrap();
+}
+
+// RFC 8945 §5.3.1: the error Message ending a signed stream continues its MAC chain.
+#[tokio::test]
+async fn failed_signed_axfr_stream_signs_the_error_message() {
+    let listener = serve_transfer(".", FailingTransfer(true)).await;
+    let key = pharos_proto::TsigKey::new(
+        "key.".parse().unwrap(),
+        pharos_proto::TsigAlgorithm::Sha256,
+        b"secret",
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut query = EDNS_AXFR.to_vec();
+    key.sign(&mut query, now, 300, None).unwrap();
+    let mac = pharos_proto::TsigRecord::parse(&query).unwrap().mac;
+    let mut verifier = pharos_proto::TsigStream::new(&key, mac);
+    let mut socket = TcpStream::connect(listener.local_addr()).await.unwrap();
+    exchange(&mut socket, &query).await;
+    let first = receive(&mut socket).await;
+    assert!(verifier.verify(&first, now, 0).unwrap().is_some());
+    let error = receive(&mut socket).await;
+    assert!(verifier.verify(&error, now, 0).unwrap().is_some());
+    assert_error_message(&error);
+    verifier.finish().unwrap();
+    drop(socket);
+    listener.shutdown().await.unwrap();
+}
+
 // RFC 5936 §2.2.1: a server not authoritative for the Zone answers NOTAUTH.
 #[tokio::test]
 async fn transfer_query_matching_no_server_block_is_notauth() {

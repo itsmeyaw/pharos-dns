@@ -279,6 +279,7 @@
 - **Partial** — RFC 1996 §2.1: The transfer Plugin has no implicit NOTIFY Set. `to` is required, and outgoing NOTIFY targets only explicit IP destinations; `Transfer::notify` receives the Zone name, not its apex NS RRset or SOA MNAME. CIDR `to` entries remain incoming AXFR/IXFR ACLs and are skipped for NOTIFY; configure explicit IPs.
 - A Zone Transfer is served only for OPCODE QUERY. An AXFR Query with a nonzero RCODE, or with Answer or Authority records, gets FORMERR; CoreDNS v1.15.0's `transfer` looks at neither and transfers the Zone (RFC 5936 §§2.1.1, 2.1.3, 2.1.4).
 - A transfer Query with OPT gets an option-free OPT in every Response Message, before any TSIG; CoreDNS v1.15.0 also copies registered Query options into it (RFC 9103 §6.3.4; RFC 6891 §6.1.1).
+- A transfer that fails while streaming ends with one SERVFAIL Message carrying the Question, signed when the Query was, and the TCP connection stays open (RFC 5936 §2.2).
 - An AXFR or IXFR Query matching no Server Block gets NOTAUTH; CoreDNS v1.15.0 answers REFUSED (RFC 5936 §2.2.1). Other Queries still get REFUSED.
 - IXFR requires the Authority SOA owner and class to match the Question; mismatches return SERVFAIL. This is stricter than CoreDNS's parser (RFC 1995 §3); RFC 1995 defines no RCODE for it, so SERVFAIL is a Pharos choice.
 - A TCP IXFR answered with only the current SOA clears AA, as CoreDNS does (#75); RFC 5936 §2.2.1 sets AA on AXFR Responses and RFC 1995 §2 is silent.
