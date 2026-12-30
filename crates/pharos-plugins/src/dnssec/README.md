@@ -19,10 +19,12 @@
 - Calendar RRSIG dates at least 2^31 seconds from now are rejected; miekg/dns wraps them into 32-bit timestamps (RFC 4034 §3.1.5; RFC 1982 §3.2).
 - RSA DNSKEY parsing rejects leading zero octets and the extended exponent-length form for exponents shorter than 256 octets; miekg/dns accepts them (RFC 3110 §2).
 - A configured zone without a matching key passes DNSKEY and DO queries through unchanged.
-- NXDOMAIN and NODATA without an exact-owner NSEC get NOERROR with synthetic NXNAME NSEC in Authority. Existing-name NODATA keeps and signs its exact-owner NSEC (RFC 4035 §3.1.3.1). CoreDNS also black-lies SOA-only denials but passes through NSEC-bearing NODATA (v1.15.0 `plugin/dnssec/dnssec.go`).
+- NXDOMAIN and NODATA without an exact-owner NSEC get NOERROR with a synthetic NSEC in Authority (with NXNAME for NXDOMAIN). Existing-name NODATA keeps and signs its exact-owner NSEC (RFC 4035 §3.1.3.1). CoreDNS also black-lies SOA-only denials but passes through NSEC-bearing NODATA (v1.15.0 `plugin/dnssec/dnssec.go`).
+- When a CNAME chain ends in NXDOMAIN, the CNAME RRsets are signed and the NSEC is owned by the last target (RFC 4035 §3.1.1; RFC 6604 §3). CoreDNS leaves the Answer unsigned and owns the NSEC by the QNAME. If the last target is in no signed Zone, the Response keeps RCODE NXDOMAIN and has no NSEC, because this server cannot prove that name.
+- A NOERROR CNAME chain with an SOA and no data of the QTYPE at its end is NODATA for the last target and gets its NSEC (RFC 2308 §2.2; RFC 4035 §3.1.3). `file` reports a missing in-zone target this way under DO, because its Self Lookup is already signed; that NSEC does not carry NXNAME. CoreDNS adds no NSEC.
 - The NSEC of an unsigned Referral is owned by the delegation, asserts only NS, RRSIG and NSEC, and follows the NS RRset (RFC 9824 §3.4; RFC 4035 §§2.3, 3.1.4). CoreDNS owns it by the QNAME and also asserts A, TXT and other types. An NSEC already at the delegation is signed instead of adding a second one.
 - A QNAME of 254 or 255 octets has no room for a `\000` label; Next Domain Name is then the next name of at most 255 octets (RFC 9824 §3.1; RFC 4034 §6.1).
-- A DO negative response without SOA fails with SERVFAIL; Pharos does not return an unsigned denial. CoreDNS returns the upstream negative response.
+- A DO negative response without SOA for a name in a signed Zone fails with SERVFAIL; Pharos does not return an unsigned denial. CoreDNS returns the upstream negative response.
 - Any explicit QTYPE 128 query receives FORMERR when the dnssec plugin is in the chain, regardless of QNAME, as RFC 9824 §3.5 requires of implementing servers.
 - Only a DNAME-synthesized CNAME is unsigned; real CNAME RRsets in the same response remain signed (RFC 6672 §5.3.1).
 - A sole apex CDS/CDNSKEY delete signal is retained and signed; CoreDNS drops it while replacing publication records (RFC 8078 §4).

@@ -184,6 +184,23 @@ fn strict_subdomain(name: NameRef<'_>, parent: NameRef<'_>) -> bool {
             .all(|(name, parent)| name.eq_ignore_ascii_case(parent))
 }
 
+// RFC 6604 §3: a CNAME chain's status belongs to its last name.
+fn chain_end<'a>(message: &Message<'a>, mut name: NameRef<'a>) -> NameRef<'a> {
+    // One step per Answer record bounds a CNAME loop.
+    for _ in 0..message.answer_count() {
+        let target = message
+            .answers()
+            .filter(|rr| rr.rtype == Type::CNAME && rr.name == name)
+            .find_map(|rr| match rr.data() {
+                Ok(Rdata::Cname(target)) => Some(target),
+                _ => None,
+            });
+        let Some(target) = target else { break };
+        name = target;
+    }
+    name
+}
+
 impl Dnssec {
     // The longest signed Zone strictly above a delegation.
     fn parent_zone(&self, cut: NameRef<'_>) -> Option<&Name> {
@@ -230,25 +247,23 @@ impl Dnssec {
         // shortcut: cache misses allocate parser/canonical/cache buffers; reuse bounded scratch after measuring miss cost.
         let original = cx.response.clone();
         let message = Message::parse(&original).map_err(|_| Error::InvalidQuery)?;
-        // RFC 4035 §3.1: sign a CNAME chain as data; a compact denial would deny the alias itself.
+        // RFC 4035 §2.2: a chain into a delegation is signed as data, without signing its NS.
         let kind = match typify_response(Some(&message), now as i64) {
-            ResponseType::NoData | ResponseType::Referral if message.answer_count() > 0 => {
-                ResponseType::Positive
-            }
+            ResponseType::Referral if message.answer_count() > 0 => ResponseType::Positive,
             kind => kind,
         };
-        let denial = matches!(kind, ResponseType::NxDomain | ResponseType::NoData);
         let soa = message.authorities().find(|rr| rr.rtype == Type::SOA);
-        if denial && soa.is_none() {
-            // RFC 2308 §3: Missing SOA invalidates denial context; report internal response state, not bad query.
-            return Err(Error::Internal);
-        }
-        let referral = kind == ResponseType::Referral && message.authority_count() > 0;
         let question = message.questions().next().ok_or(Error::InvalidQuery)?;
-        let zone = self.zone_for(question.name).ok_or(Error::InvalidQuery)?;
-        // The name an NSEC must prove, with the Zone that proves it.
+        // The name whose status the Response reports.
+        let last = chain_end(&message, question.name);
+        let denial = matches!(kind, ResponseType::NxDomain | ResponseType::NoData);
+        let referral = kind == ResponseType::Referral && message.authority_count() > 0;
+        // The name an NSEC must prove, with the signed Zone able to prove it.
         let proof = if denial {
-            Some((question.name, zone))
+            // RFC 9824 §3.1: compact denial covers names in a Zone this server signs.
+            self.zone_for(last)
+                .filter(|zone| self.has_key(zone))
+                .map(|zone| (last, zone))
         } else if referral && !message.authorities().any(|rr| rr.rtype == Type::DS) {
             // RFC 9824 §3.4: the referral NSEC is owned by the delegation, not a name below it.
             message
@@ -258,6 +273,10 @@ impl Dnssec {
         } else {
             None
         };
+        if denial && proof.is_some() && soa.is_none() {
+            // RFC 2308 §3: Missing SOA invalidates denial context; report internal response state, not bad query.
+            return Err(Error::Internal);
+        }
         // RFC 4035 §3.1.3.1: Exact-name NODATA uses its authoritative NSEC proof.
         // RFC 4470 §3: An existing exact-owner NSEC replaces a synthetic one (RFC 4035 §3.1.3.1).
         let proof = proof.filter(|(name, _)| {
@@ -315,9 +334,10 @@ impl Dnssec {
             None => None,
         };
         // RFC 4035 §3.1.3: Keep denial proofs in Authority; preserve the documented RCODE change.
+        // RFC 6604 §3: without a proof for the chain's last name, its NXDOMAIN stands.
         // RFC 6604 §2.2: Preserve AD from the response without asserting authenticity.
         // RFC 9824 §3.1: Compact denial returns NOERROR for a nonexistent name.
-        let flags = if denial {
+        let flags = if denial && proof.is_some() {
             message.flags() & !0xf
         } else {
             message.flags()
@@ -347,7 +367,8 @@ impl Dnssec {
         // RFC 4035 §3: Do not sign CNAME records synthesized from DNAME RRs.
         let signs_section = |section, rtype, owner| {
             (!referral || (section == Section::Authority && matches!(rtype, Type::DS | Type::NSEC)))
-                && (!denial || section == Section::Authority)
+                // RFC 4035 §3.1.1: a CNAME chain before a denial is signed in Answer.
+                && (!denial || section != Section::Additional)
                 && !(section == Section::Answer
                     && rtype == Type::CNAME
                     && owner == question.name

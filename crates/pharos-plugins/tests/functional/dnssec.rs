@@ -417,11 +417,11 @@ impl Next for ExistingNoData {
     }
 }
 
-struct NegativeCname;
+struct NegativeCname(&'static str);
 impl Next for NegativeCname {
     async fn run(self, cx: &mut Context<'_, '_>) -> Outcome {
         let question = cx.query.questions().next().unwrap();
-        let target: Name = "missing.example.net.".parse().unwrap();
+        let target: Name = self.0.parse().unwrap();
         let mut builder =
             MessageBuilder::new(cx.response, cx.max_response_size, cx.query.id(), 0x8403).unwrap();
         builder
@@ -885,7 +885,7 @@ async fn nxdomain_gets_signed_black_lie_and_nodata_rcode() {
             .dnssec
             .as_ref()
             .unwrap()
-            .serve(&mut cx, NegativeCname)
+            .serve(&mut cx, NegativeCname("gone.miek.nl."))
             .await,
         Outcome::Response
     );
@@ -895,13 +895,10 @@ async fn nxdomain_gets_signed_black_lie_and_nodata_rcode() {
         reply.answers().filter(|rr| rr.rtype == Type::CNAME).count(),
         1
     );
-    assert_eq!(
-        reply
-            .authorities()
-            .filter(|rr| rr.rtype == Type::NSEC)
-            .count(),
-        1
-    );
+    let [(owner, ..)] = &nsec_records(&reply)[..] else {
+        panic!("expected one NSEC")
+    };
+    assert_eq!(*owner, "gone.miek.nl.".parse().unwrap());
     verify_signatures(
         &reply
             .answers()
@@ -1245,6 +1242,28 @@ async fn referral_below_a_zone_cut_proves_the_cut() {
     verify_signatures(&reply.authorities().collect::<Vec<_>>());
 }
 
+// RFC 4035 §3.1.1: every signed Answer RRset carries its RRSIG, also before an NXDOMAIN.
+// RFC 6604 §3 and RFC 9824 §3.1: the last query cycle denies the target with NOERROR.
+#[cfg(feature = "plugin-file")]
+#[tokio::test]
+async fn cname_chain_to_a_missing_name_signs_cnames_and_denies_the_target() {
+    let wire = signed_zone_query(&name("chain.miek.nl."), Type::A).await;
+    let reply = Message::parse(&wire).unwrap();
+    assert_eq!(reply.rcode(), pharos_proto::Rcode::NOERROR);
+    let answers: Vec<_> = reply.answers().collect();
+    assert_eq!(
+        answers.iter().map(|rr| rr.rtype).collect::<Vec<_>>(),
+        [Type::CNAME, Type::RRSIG, Type::CNAME, Type::RRSIG]
+    );
+    let [(owner, next, ..)] = &nsec_records(&reply)[..] else {
+        panic!("expected one NSEC")
+    };
+    assert_eq!(*owner, name("missing.miek.nl."));
+    assert_eq!(*next, name("\\000.missing.miek.nl."));
+    verify_signatures(&answers);
+    verify_signatures(&reply.authorities().collect::<Vec<_>>());
+}
+
 // RFC 9824 §3.1: a 254 or 255 octet name has no room for a \000 label, but still gets a proof.
 #[cfg(feature = "plugin-file")]
 #[tokio::test]
@@ -1307,6 +1326,21 @@ async fn denial_for_class_any_uses_class_in() {
     let reply = Message::parse(&reply).unwrap();
     assert_eq!(nsec_records(&reply)[0].3, Class::IN);
     verify_signatures(&reply.authorities().collect::<Vec<_>>());
+}
+
+// RFC 6604 §3: a target this server cannot prove keeps its NXDOMAIN, and no name is denied.
+#[tokio::test]
+async fn cname_chain_leaving_the_signed_zones_keeps_nxdomain() {
+    let reply = stub_reply(&name("www.miek.nl."), NegativeCname("missing.example.net.")).await;
+    let reply = Message::parse(&reply).unwrap();
+    assert_eq!(reply.rcode(), pharos_proto::Rcode::NXDOMAIN);
+    assert!(nsec_records(&reply).is_empty());
+    let answers: Vec<_> = reply.answers().collect();
+    assert_eq!(
+        answers.iter().map(|rr| rr.rtype).collect::<Vec<_>>(),
+        [Type::CNAME, Type::RRSIG]
+    );
+    verify_signatures(&answers);
 }
 
 struct ProvenReferral;
