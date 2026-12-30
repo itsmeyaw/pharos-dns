@@ -1437,3 +1437,62 @@ fn conversion_replaces_the_symlink_target_not_the_symlink() {
     assert!(dir.join("real.bbolt.bak").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+fn example_config(extra: &str) -> setup::Config {
+    let text = format!("dynupdate {{\nfile seed\n{extra}\nallow key.example.org. * *\n}}");
+    let tokens = lex("Corefile", &text);
+    setup::parse(
+        &mut Cursor::new("Corefile", &tokens),
+        &["example.org"],
+        None,
+    )
+    .unwrap()
+}
+
+fn base_zone() -> crate::zone::Zone {
+    let origin: pharos_proto::Name = "example.org.".parse().unwrap();
+    let text = "@ 60 IN SOA ns.example.org. hostmaster.example.org. 1 60 60 60 60\n@ 60 IN NS ns.example.org.\n";
+    let records = pharos_proto::zone::ZoneParser::new(text.as_bytes(), origin.clone(), "test")
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    crate::zone::Zone::from_records(origin, records).unwrap()
+}
+
+fn record(owner: &str, kind: pharos_proto::Type, rdata: &[u8]) -> pharos_proto::zone::ZoneRecord {
+    pharos_proto::zone::ZoneRecord {
+        owner: owner.parse().unwrap(),
+        rtype: kind,
+        class: pharos_proto::Class::IN,
+        ttl: 60,
+        rdata: rdata.to_vec(),
+    }
+}
+
+// RFC 2136 §3.5: Zones that older versions stored keep loading; a record that never
+// loaded is named so the operator can repair it.
+#[test]
+fn loads_older_malformed_records_or_names_them() {
+    use pharos_proto::Type;
+    let config = example_config("");
+    let load = |extra: pharos_proto::zone::ZoneRecord| {
+        let mut records = base_zone().records().to_vec();
+        records.push(extra);
+        let bytes = super::wire::encode(&records).unwrap();
+        super::zone_from(b"example.org.", &bytes, &config)
+    };
+    for (kind, data) in [
+        (Type::AAAA, &[][..]),
+        (Type::TXT, &[]),
+        (Type::L32, &[0]),
+        (Type::IPSECKEY, &[1, 4, 2, 9]),
+        (Type::AMTRELAY, &[10, 4, 9]),
+    ] {
+        let zone = load(record("old.example.org.", kind, data))
+            .unwrap_or_else(|error| panic!("{kind}: {error}"));
+        assert_eq!(zone.records().len(), 3, "{kind}");
+    }
+    let error = load(record("old.example.org.", Type::IPSECKEY, &[1, 1, 2, 9]))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("old.example.org. IPSECKEY"), "{error}");
+}
