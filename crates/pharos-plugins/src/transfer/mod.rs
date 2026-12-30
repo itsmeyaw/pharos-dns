@@ -5,7 +5,7 @@ pub(crate) mod setup;
 pub(crate) mod tests;
 
 use pharos_corefile::{Cursor, Error, origins_from_args_or_server_block};
-use pharos_proto::{Class, Name, NameRef, Rcode, Rdata, Type};
+use pharos_proto::{Class, Name, NameRef, Opcode, Rcode, Rdata, Type};
 use pharos_server::{Context, Next, Outcome, Plugin, Protocol};
 use std::net::IpAddr;
 
@@ -213,7 +213,9 @@ impl Transfer {
         provider: Option<&T>,
     ) -> Option<Outcome> {
         let question = cx.query.questions().next()?;
-        if !matches!(question.qtype, Type::AXFR | Type::IXFR) {
+        // RFC 5936 §2.1.1: only a standard QUERY (OPCODE 0) requests a Zone Transfer.
+        if cx.query.opcode() != Opcode::QUERY || !matches!(question.qtype, Type::AXFR | Type::IXFR)
+        {
             return None;
         }
         // RFC 5936 §4.2: AXFR uses TCP rather than UDP.
@@ -261,6 +263,14 @@ impl Transfer {
         if !allowed {
             // RFC 1035 §4.1.1: REFUSED means policy prevents this transfer.
             return Some(Outcome::Unanswered(Rcode::REFUSED));
+        }
+        // RFC 5936 §§2.1.1, 2.1.3, 2.1.4: an AXFR Query has RCODE 0 and no Answer or Authority RRs.
+        if question.qtype == Type::AXFR
+            && (cx.query.rcode() != Rcode::NOERROR
+                || cx.query.answer_count() != 0
+                || cx.query.authority_count() != 0)
+        {
+            return Some(Outcome::Unanswered(Rcode::FORMERR));
         }
         // RFC 1995 §3: an IXFR Query carries the current SOA in Authority.
         let serial = if question.qtype == Type::IXFR {
