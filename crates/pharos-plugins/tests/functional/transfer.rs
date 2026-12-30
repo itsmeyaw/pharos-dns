@@ -462,3 +462,69 @@ async fn first_duplicate_zone_controls_acl() {
         Outcome::Unanswered(Rcode::REFUSED)
     );
 }
+
+// RFC 5936 §2.1.1: AXFR is a standard QUERY with RCODE 0 and empty Answer and Authority sections.
+#[tokio::test]
+async fn axfr_query_header_is_validated() {
+    let blocks = parse("Corefile", ". {\n transfer {\n to *\n }\n}").unwrap();
+    let chain = configure::<Chain>(&blocks, directives())
+        .unwrap()
+        .remove(0)
+        .config;
+    let transfer = chain.transfer.as_ref().unwrap();
+    let root: Name = ".".parse().unwrap();
+    let name = NameRef::parse(root.as_wire(), 0).unwrap();
+    // (flags, extended RCODE, Answer records, Authority records, expected RCODE; None passes to Next)
+    for (flags, extended, answers, authorities, expected) in [
+        (0x2000, 0, 0, 0, None),
+        (0x2800, 0, 0, 0, None),
+        (0, 0, 1, 0, Some(Rcode::FORMERR)),
+        (0, 0, 0, 1, Some(Rcode::FORMERR)),
+        (1, 0, 0, 0, Some(Rcode::FORMERR)),
+        // RFC 6891 §6.1.3: OPT supplies the upper eight RCODE bits.
+        (0, 1, 0, 0, Some(Rcode::FORMERR)),
+    ] {
+        let mut wire = Vec::new();
+        let mut builder = MessageBuilder::new(&mut wire, 512, 1, flags).unwrap();
+        builder.question(name, Type::AXFR, Class::IN).unwrap();
+        for (section, count) in [
+            (Section::Answer, answers),
+            (Section::Authority, authorities),
+        ] {
+            for _ in 0..count {
+                builder
+                    .record(section, name, Type::A, Class::IN, 0, &[192, 0, 2, 1])
+                    .unwrap();
+            }
+        }
+        let _ = builder.finish();
+        if extended != 0 {
+            wire.extend_from_slice(&[0, 0, 41, 4, 208, extended, 0, 0, 0, 0, 0]);
+            wire[11] = 1;
+        }
+        let mut response = Vec::new();
+        let mut slots = [];
+        let mut cx = Context {
+            query: Message::parse(&wire).unwrap(),
+            client: "127.0.0.1:42".parse().unwrap(),
+            local: "127.0.0.1:53".parse().unwrap(),
+            transport: Transport::Dns,
+            protocol: Protocol::Tcp,
+            domain: &root,
+            metadata: Metadata::new(&mut slots),
+            response: &mut response,
+            max_response_size: 512,
+        };
+        let outcome = transfer
+            .serve_with(&mut cx, DropNext, Some(&Provider))
+            .await;
+        match expected {
+            Some(rcode) => assert_eq!(
+                outcome,
+                Outcome::Unanswered(rcode),
+                "{flags:#x} {extended} {answers} {authorities}"
+            ),
+            None => assert_eq!(outcome, Outcome::Drop, "{flags:#x}"),
+        }
+    }
+}

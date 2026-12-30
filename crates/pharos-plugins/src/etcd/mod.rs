@@ -21,7 +21,7 @@ use std::{fmt::Write, sync::Arc};
 use pharos_proto::{BuildError, MessageBuilder, Name, NameRef, Rcode, Section};
 use pharos_server::{Context, Next, Outcome, Plugin, Protocol, tls::ClientConfig};
 
-use backend::Failure;
+use backend::{End, Failure, Soa};
 
 /// CoreDNS v1.15.0 plugin/etcd/setup.go `etcdParse`: the `path` when none is given.
 pub const DEFAULT_PATH: &str = "skydns";
@@ -180,31 +180,44 @@ impl Plugin for Etcd {
             zone_key,
         };
         let q = backend::Query::new(name.to_name(), qtype);
-        let (rcode, answer) = match lookup.answer(&q, first).await {
-            Err(Failure::NameError) if self.falls_through(name) => return next.run(cx).await,
-            Err(Failure::NameError) => (Rcode::NXDOMAIN, None),
-            Err(Failure::Other) => (Rcode::SERVFAIL, None),
-            Ok(answer) if answer.records.is_empty() => (Rcode::NOERROR, None),
-            Ok(answer) => (Rcode::NOERROR, Some(answer)),
+        let failed = |end| backend::Answer {
+            end,
+            ..backend::Answer::default()
         };
-        respond(
-            cx,
-            rcode,
-            answer.as_ref().is_some_and(|answer| answer.truncated),
-            |builder| {
-                if let Some(answer) = &answer {
-                    for record in &answer.records {
-                        record.write(builder, Section::Answer)?;
+        let answer = match lookup.answer(&q, first).await {
+            Err(Failure::NameError) if self.falls_through(name) => return next.run(cx).await,
+            Err(Failure::NameError) => failed(End::NameError),
+            Err(Failure::Other) => failed(End::Failed),
+            Ok(answer) => answer,
+        };
+        // RFC 6604 §3: the last query cycle of a CNAME chain sets the RCODE.
+        // RFC 2308 §2.1 and §2.2: NXDOMAIN and NODATA carry a SOA in Authority, after any CNAMEs.
+        let (rcode, soa) = match answer.end {
+            End::Answered => (Rcode::NOERROR, answer.records.is_empty()),
+            End::NoData => (Rcode::NOERROR, true),
+            End::NameError => (Rcode::NXDOMAIN, true),
+            End::Failed => (Rcode::SERVFAIL, answer.records.is_empty()),
+        };
+        respond(cx, rcode, answer.truncated, |builder| {
+            for record in &answer.records {
+                record.write(builder, Section::Answer)?;
+            }
+            if soa {
+                match &answer.soa {
+                    Soa::Zone => {
+                        direct::soa(builder, zone, Section::Authority)?;
                     }
-                    for record in &answer.extra {
-                        record.write(builder, Section::Additional)?;
+                    Soa::Target(Some(record)) => {
+                        record.write(builder, Section::Authority)?;
                     }
-                } else {
-                    direct::soa(builder, zone, Section::Authority)?;
+                    Soa::Target(None) => {}
                 }
-                Ok(())
-            },
-        )
+            }
+            for record in &answer.extra {
+                record.write(builder, Section::Additional)?;
+            }
+            Ok(())
+        })
     }
 }
 

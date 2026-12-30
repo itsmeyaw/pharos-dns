@@ -118,7 +118,7 @@ pub(super) fn handles(qtype: Type, services: Option<&Services>) -> bool {
         return qtype == Type::SOA;
     };
     // CoreDNS v1.15.0 plugin/backend_lookup.go: a host that is a name sends the lookup after its target.
-    // shortcut: a chased CNAME chain is built as records by `backend`, because the CNAME is kept only if the chain answers; write it straight too if CNAME-heavy zones show up in profiles.
+    // shortcut: a chased CNAME chain is built as records by `backend`, because the chain decides the RCODE and which CNAMEs are kept; write it straight too if CNAME-heavy zones show up in profiles.
     let chases = |wanted: fn(&Service) -> bool| {
         services
             .iter()

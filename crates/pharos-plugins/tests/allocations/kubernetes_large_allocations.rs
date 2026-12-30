@@ -181,7 +181,8 @@ async fn large_endpoints_preserve_records_and_do_not_allocate_after_warmup() {
                 }
             }
             1 => {
-                assert_eq!(message.answer_count(), 2);
+                // RFC 2181 §5: two spellings of one address are one record.
+                assert_eq!(message.answer_count(), 1);
                 for rr in message.answers() {
                     assert_eq!(
                         rr.data().unwrap(),
@@ -212,7 +213,7 @@ async fn large_endpoints_preserve_records_and_do_not_allocate_after_warmup() {
             }
             3 => {
                 assert_eq!(message.answer_count(), 1);
-                assert_eq!(message.additional_count(), 2);
+                assert_eq!(message.additional_count(), 1);
                 for rr in message.additionals() {
                     assert_eq!(
                         rr.data().unwrap(),
