@@ -39,19 +39,6 @@ struct Parsed {
     sections: [Vec<Record>; 3],
 }
 
-// RFC 2181 §8: Treat received TTL values with the MSB set as zero.
-fn received_ttl(ttl: u32) -> u32 {
-    if ttl & 0x8000_0000 != 0 { 0 } else { ttl }
-}
-
-fn received_record_ttl(rtype: u16, ttl: u32) -> u32 {
-    if rtype == Type::OPT.0 {
-        ttl
-    } else {
-        received_ttl(ttl)
-    }
-}
-
 // Hickory rejects this overlapping pointer; domain accepts it. Pharos must reject it.
 const OVERLAPPING_POINTER: &[u8] = &[
     0, 0, 0x81, 0x80, 0, 1, 0, 1, 0, 1, 0, 1, 1, b'9', 0, 0, 1, 0, 1, 0xc0, 12, 0xfd, 0xe8, 0, 1,
@@ -161,7 +148,7 @@ fn domain(wire: &[u8]) -> Result<Parsed, String> {
                     .collect(),
                 kind: rtype,
                 class: record.class().to_int(),
-                ttl: received_record_ttl(rtype, record.ttl().as_secs()),
+                ttl: record.ttl().as_secs(),
                 rdata: wire[data_start..end].to_vec(),
             });
         }
@@ -236,7 +223,7 @@ fn hickory_fields(wire: &[u8]) -> Result<Parsed, String> {
                 name: record.name.iter().map(<[u8]>::to_vec).collect(),
                 kind,
                 class,
-                ttl: received_record_ttl(kind, raw_ttl),
+                ttl: raw_ttl,
                 rdata,
             });
         }

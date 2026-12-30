@@ -246,6 +246,16 @@ fn max_age_is_the_lowest_ttl_capped_at_one_hour() {
     assert_eq!(doh::max_age(&response_wire(&[0], &[]), 0), 0);
 }
 
+// RFC 8484 §5.1: freshness must not exceed the Answer TTL, also for a CNAME into a Referral.
+#[test]
+fn max_age_of_an_alias_into_a_referral_is_the_lowest_ttl() {
+    // `a. CNAME b.` with TTL 2, then `b. NS .` with TTL 60.
+    let wire = b"\0\0\x84\0\0\x01\0\x01\0\x01\0\0\x01a\0\0\x01\0\x01\
+        \x01a\0\0\x05\0\x01\0\0\0\x02\0\x03\x01b\0\
+        \x01b\0\0\x02\0\x01\0\0\0\x3c\0\x01\0";
+    assert_eq!(doh::max_age(wire, 0), 2);
+}
+
 #[test]
 fn max_age_falls_back_to_five_seconds() {
     // No records at all, a SERVFAIL, and an unparsable body.
@@ -292,10 +302,14 @@ fn max_age_of_an_error_response_is_capped_by_the_answer_ttl() {
         servfail[3] |= 2;
         assert_eq!(doh::max_age(&servfail, 0), expected, "SERVFAIL {ttl}");
     }
-    // NXDOMAIN below a DNAME classifies as an error, not as a Negative Response.
-    for (ttl, expected) in [(300, 5), (1, 1), (0, 0)] {
+}
+
+#[test]
+fn max_age_of_nxdomain_below_a_dname_is_the_answer_ttl() {
+    // RFC 6604 §3: the DNAME and CNAME lead to the NXDOMAIN; it is a Negative Response.
+    for ttl in [300, 1, 0] {
         let wire = dname_nxdomain_wire(ttl);
-        assert_eq!(doh::max_age(&wire, 0), expected, "DNAME {ttl}");
+        assert_eq!(doh::max_age(&wire, 0), ttl, "DNAME {ttl}");
     }
 }
 

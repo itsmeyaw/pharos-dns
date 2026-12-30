@@ -219,7 +219,13 @@ impl Dnssec {
         // shortcut: cache misses allocate parser/canonical/cache buffers; reuse bounded scratch after measuring miss cost.
         let original = cx.response.clone();
         let message = Message::parse(&original).map_err(|_| Error::InvalidQuery)?;
-        let kind = typify_response(Some(&message), now as i64);
+        // RFC 4035 §3.1: sign a CNAME chain as data; a compact denial would deny the alias itself.
+        let kind = match typify_response(Some(&message), now as i64) {
+            ResponseType::NoData | ResponseType::Referral if message.answer_count() > 0 => {
+                ResponseType::Positive
+            }
+            kind => kind,
+        };
         let denial = matches!(kind, ResponseType::NxDomain | ResponseType::NoData);
         let soa = message.authorities().find(|rr| rr.rtype == Type::SOA);
         if denial && soa.is_none() {

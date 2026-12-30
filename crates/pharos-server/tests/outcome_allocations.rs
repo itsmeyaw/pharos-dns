@@ -12,6 +12,7 @@ fn outcome_finalization_does_not_allocate() {
     edns_ecs_selection_does_not_allocate();
     edns_finalization_preserves_large_options_without_allocating();
     truncating_contiguous_rrsets_does_not_allocate();
+    truncating_interleaved_additional_rrsets_does_not_allocate();
 }
 
 #[global_allocator]
@@ -237,4 +238,70 @@ fn truncating_contiguous_rrsets_does_not_allocate() {
     let after = GLOBAL.stats();
     assert_eq!(after.allocations - before.allocations, 0);
     assert_eq!(after.reallocations - before.reallocations, 0);
+}
+
+// RFC 2181 §9: interleaved optional Additional RRsets are omitted whole without allocating, both
+// within the pair-scan limit and above it, where the whole Additional section goes.
+fn truncating_interleaved_additional_rrsets_does_not_allocate() {
+    let question: Name = "q.test.".parse().unwrap();
+    let question = NameRef::parse(question.as_wire(), 0).unwrap();
+    let mut query = Vec::with_capacity(512);
+    let mut builder = MessageBuilder::new(&mut query, 512, 1, 0x0100).unwrap();
+    builder.question(question, Type::A, Class::IN).unwrap();
+    let _ = builder.finish();
+    let query = Message::parse(&query).unwrap();
+    for (interleaved, kept) in [(40, 1), (200, 0)] {
+        let mut source = Vec::with_capacity(8192);
+        let mut builder = MessageBuilder::new(&mut source, 8192, 1, 0x8180).unwrap();
+        builder.question(question, Type::A, Class::IN).unwrap();
+        builder
+            .record(
+                Section::Answer,
+                question,
+                Type::A,
+                Class::IN,
+                10,
+                &[192, 0, 2, 1],
+            )
+            .unwrap();
+        // One whole RRset at `a`, then two RRsets whose members alternate.
+        for index in 0..=interleaved {
+            let label = match index {
+                0 => b'a',
+                _ => b'b' + u8::from(index % 2 == 0),
+            };
+            let wire = [1, label, 0];
+            builder
+                .record(
+                    Section::Additional,
+                    NameRef::parse(&wire, 0).unwrap(),
+                    Type::A,
+                    Class::IN,
+                    10,
+                    &[192, 0, 2, index],
+                )
+                .unwrap();
+        }
+        let _ = builder.finish();
+        let mut response = Vec::with_capacity(8192);
+        response.extend_from_slice(&source);
+        let before = GLOBAL.stats();
+        assert_eq!(
+            finish_outcome(
+                query,
+                Protocol::Udp,
+                Outcome::Response,
+                &mut response,
+                |_| panic!("unexpected error")
+            ),
+            Action::Respond
+        );
+        let after = GLOBAL.stats();
+        assert_eq!(after.allocations - before.allocations, 0, "{interleaved}");
+        assert_eq!(after.reallocations - before.reallocations, 0);
+        let message = Message::parse(&response).unwrap();
+        assert!(!message.tc());
+        assert_eq!(message.answer_count(), 1);
+        assert_eq!(message.additional_count(), kept, "{interleaved}");
+    }
 }

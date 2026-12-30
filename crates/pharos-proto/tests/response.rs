@@ -1,5 +1,5 @@
 use pharos_proto::{
-    Class, Message, MessageBuilder, NameRef, ResponseClass, ResponseType, Section, Type,
+    Class, Message, MessageBuilder, Name, NameRef, ResponseClass, ResponseType, Section, Type,
     classify_response, typify_response,
 };
 
@@ -109,4 +109,69 @@ fn nxdomain_may_carry_cname_answers() {
     let cname = [(Section::Answer, Type::CNAME, &b"\x01a\0"[..])];
     let wire = response(0x8003, Type::A, &cname, false);
     assert_eq!(typify(&wire, 100), ResponseType::NxDomain);
+}
+
+#[test]
+fn nxdomain_may_carry_a_dname_and_its_cname() {
+    let dname = (Section::Answer, Type::DNAME, &b"\x01a\0"[..]);
+    let cname = (Section::Answer, Type::CNAME, &b"\x01a\0"[..]);
+    let address = (Section::Answer, Type::A, &[192, 0, 2, 1][..]);
+    let wire = response(0x8003, Type::A, &[dname, cname], false);
+    assert_eq!(typify(&wire, 100), ResponseType::NxDomain);
+    let wire = response(0x8003, Type::A, &[dname, cname, address], false);
+    assert_eq!(typify(&wire, 100), ResponseType::OtherError);
+}
+
+/// A NOERROR Response to `alias.a.test.` whose Answer is a CNAME to `host.b.test.`.
+fn alias_response(qtype: Type, authority: &[(&str, Type)]) -> Vec<u8> {
+    let mut wire = Vec::new();
+    let name = |text: &str| text.parse::<Name>().unwrap();
+    let (alias, target) = (name("alias.a.test."), name("host.b.test."));
+    let mut builder = MessageBuilder::new(&mut wire, 512, 0, 0x8400).unwrap();
+    builder
+        .question(alias.as_name_ref(), qtype, Class::IN)
+        .unwrap();
+    builder
+        .record(
+            Section::Answer,
+            alias.as_name_ref(),
+            Type::CNAME,
+            Class::IN,
+            60,
+            target.as_wire(),
+        )
+        .unwrap();
+    for &(owner, rtype) in authority {
+        builder
+            .record(
+                Section::Authority,
+                name(owner).as_name_ref(),
+                rtype,
+                Class::IN,
+                60,
+                &[0],
+            )
+            .unwrap();
+    }
+    let _ = builder.finish();
+    wire
+}
+
+// RFC 2308 §2.2: NODATA and Referral are judged by relevant answers, not by any Answer record.
+#[test]
+fn a_bare_cname_chain_is_classified_by_its_authority() {
+    use ResponseType::{NoData, Positive, Referral};
+    for (qtype, authority, expected) in [
+        (Type::A, &[("b.test.", Type::SOA)][..], NoData),
+        (Type::A, &[("b.test.", Type::NS)][..], Referral),
+        (Type::A, &[("HOST.b.test.", Type::NS)][..], Referral),
+        // Apex NS of the alias' Zone does not delegate the target.
+        (Type::A, &[("a.test.", Type::NS)][..], Positive),
+        (Type::A, &[][..], Positive),
+        (Type::CNAME, &[("b.test.", Type::SOA)][..], Positive),
+        (Type::ANY, &[("b.test.", Type::SOA)][..], Positive),
+    ] {
+        let wire = alias_response(qtype, authority);
+        assert_eq!(typify(&wire, 100), expected, "{qtype} {authority:?}");
+    }
 }

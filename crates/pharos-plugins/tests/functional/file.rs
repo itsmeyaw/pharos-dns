@@ -545,7 +545,30 @@ async fn dnssec_ok_serves_rrsigs_and_nsec_denial() {
 
 #[tokio::test]
 async fn external_alias_preserves_target_rcode_and_truncation() {
-    external_alias_test().await;
+    let wire = external_alias_test(false).await;
+    let response = Message::parse(&wire).unwrap();
+    assert_eq!(response.rcode(), Rcode::SERVFAIL);
+    assert!(response.tc());
+    assert_eq!(response.answer_count(), 1);
+}
+
+// RFC 2308 §2.2: a CNAME into a Referral keeps the delegation and claims no NODATA.
+#[tokio::test]
+async fn external_alias_to_a_referral_keeps_the_delegation() {
+    let wire = external_alias_test(true).await;
+    let response = Message::parse(&wire).unwrap();
+    assert_eq!(response.rcode(), Rcode::NOERROR);
+    assert_eq!(response.answer_count(), 1);
+    let authority: Vec<_> = response
+        .authorities()
+        .map(|rr| (rr.name.to_string(), rr.rtype))
+        .collect();
+    assert_eq!(authority, [("outside.test.".to_owned(), Type::NS)]);
+    let additional: Vec<_> = response
+        .additionals()
+        .map(|rr| (rr.name.to_string(), rr.rtype))
+        .collect();
+    assert_eq!(additional, [("ns.outside.test.".to_owned(), Type::A)]);
 }
 
 #[tokio::test]
@@ -689,12 +712,15 @@ async fn axfr_class_mismatch_returns_notauth_on_wire() {
     assert_eq!(Message::parse(&response).unwrap().rcode(), Rcode::NOTAUTH);
 }
 
-async fn external_alias_test() {
+/// Resolves `external.example.org.` with its CNAME target answered by a stub Server Block.
+async fn external_alias_test(referral: bool) -> Vec<u8> {
+    use pharos_proto::Section;
     use pharos_server::{Action, Handler, ListenerKey, Router, Server};
     use std::sync::Arc;
     enum Route {
         File(Box<Chain>),
         Target,
+        Referral,
     }
     impl pharos_server::Chain for Route {
         async fn serve(&self, cx: &mut Context<'_, '_>) -> Outcome {
@@ -706,6 +732,38 @@ async fn external_alias_test() {
                         MessageBuilder::new(cx.response, 512, cx.query.id(), 0x8202).unwrap();
                     builder
                         .question(question.name, question.qtype, question.qclass)
+                        .unwrap();
+                    let _ = builder.finish();
+                    Outcome::Response
+                }
+                Self::Referral => {
+                    let question = cx.query.questions().next().unwrap();
+                    let mut builder =
+                        MessageBuilder::new(cx.response, 512, cx.query.id(), 0x8000).unwrap();
+                    builder
+                        .question(question.name, question.qtype, question.qclass)
+                        .unwrap();
+                    let server: Name = "ns.outside.test.".parse().unwrap();
+                    let server = NameRef::parse(server.as_wire(), 0).unwrap();
+                    builder
+                        .record_with(
+                            Section::Authority,
+                            question.name,
+                            Type::NS,
+                            Class::IN,
+                            60,
+                            |writer| writer.write_name(server),
+                        )
+                        .unwrap();
+                    builder
+                        .record(
+                            Section::Additional,
+                            server,
+                            Type::A,
+                            Class::IN,
+                            60,
+                            &[192, 0, 2, 1],
+                        )
                         .unwrap();
                     let _ = builder.finish();
                     Outcome::Response
@@ -739,7 +797,11 @@ async fn external_alias_test() {
     router.add(
         key,
         "outside.test.".parse().unwrap(),
-        Some(Route::Target),
+        Some(if referral {
+            Route::Referral
+        } else {
+            Route::Target
+        }),
         vec![],
     );
     let server = Arc::new(Server::new(router, key));
@@ -766,10 +828,7 @@ async fn external_alias_test() {
         .await,
         Action::Respond
     );
-    let response = Message::parse(&wire).unwrap();
-    assert_eq!(response.rcode(), Rcode::SERVFAIL);
-    assert!(response.tc());
-    assert_eq!(response.answer_count(), 1);
+    wire
 }
 
 // Derived from CoreDNS plugin/file/nsec3_test.go.

@@ -228,11 +228,12 @@ fn additional_overflow_keeps_previous_records_without_setting_tc() {
         )
         .unwrap()
     );
+    // RFC 2181 §9: a second member of the same RRset would take the first with it.
     assert!(
         !b.record(
             Section::Additional,
             borrowed(&n),
-            Type(1),
+            Type(2),
             Class(1),
             0,
             &[2]

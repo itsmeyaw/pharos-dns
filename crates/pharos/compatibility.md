@@ -121,6 +121,7 @@
   - At an apex, conflicting ZONEMD records with the same Scheme/Hash Algorithm are rejected, while identical duplicates are deduplicated (RFC 8976 §2.5); CoreDNS v1.15.0 retains duplicate tree entries.
   - QCLASS=ANY Zone replies can contain selected-class records but clear AA; CoreDNS v1.15.0 keeps file replies authoritative (RFC 1035 §6.2).
   - An apex query for an absent type returns NOERROR/NODATA with the SOA (RFC 2308 §2.2); CoreDNS v1.15.0 returns NXDOMAIN for an SOA/NS-only apex.
+  - A CNAME or DNAME chain with no record of the queried type is classified by its Authority section: NODATA with an SOA, a Referral with NS at or above the target (RFC 2308 §2.2). `cache` and `minimal` therefore keep the Authority of such Responses, and `file`/`auto` pass on a Referral returned for an alias target with its glue; CoreDNS v1.15.0 counts any NOERROR Response with Answer records as positive.
   - Master-file loading rejects multiple SOAs, CNAME RRsets with multiple targets, and DNAME descendant data; CoreDNS retains the last SOA and can retain conflicting aliases.
   - Pharos stops an NS-QTYPE CNAME chain after one alias before target referral processing; RFC 1034 §3.6.2 otherwise restarts for QTYPEs other than CNAME.
   - DNAME substitution restarts at its target even for QTYPE=ANY (RFC 6672 §3.2); a target CNAME then answers ANY without another restart (RFC 1034 §§3.4.1, 3.6.2).
@@ -435,7 +436,7 @@
 - Pharos permits up to 255 pointer hops per name and 8192 aggregate pointer hops across Message QNAME/owner-name parsing; this bounds repeated pointer traversal. miekg/dns v1.1.73 permits 126 per name (RFC 1035 §4.1.4; conf/server #101).
 - Pharos rejects decimal name escapes above 255 instead of wrapping them to an octet as miekg/dns v1.1.73 does in `defaults.go`; RFC 1035 §5.1 governs per ADR 0002.
 - SIG(0) and TSIG must be the final Additional RR; OPT may precede them (RFCs 6891 §6.1.1, 2931 §3.1, 8945 §§5.1–5.2).
-- The protocol parser rejects duplicate OPT records, OPT records outside Additional, and non-root OPT owners as invalid Messages intended for FORMERR.
+- The protocol parser rejects duplicate OPT records, OPT records outside Additional, and non-root OPT owners as invalid Messages intended for FORMERR. A second OPT is FORMERR on NOTIFY too (RFC 6891 §6.1.1); other malformed NOTIFY Additional data is still ignored (RFC 1996 §3.9).
 - DSO session Primary TLVs are unsupported; the Listener suppresses ID-zero DSO requests without inspecting their Primary TLV (RFC 8490 §5.4.1).
 - The DNS Listener silently drops datagrams or TCP messages shorter than the 12-octet DNS header: no Message ID is guaranteed, and a reply to a one-byte datagram would amplify 12x. RFC 5625 §6.3 allows dropping intrinsically malformed packets (MAY) though it prefers a synthesized error (SHOULD); CoreDNS/miekg/dns likewise drops headers it cannot unpack. Messages with a complete header and malformed body receive FORMERR.
 - TKEY QTYPE Queries return NOTIMP before Plugin dispatch, including QCLASS=ANY, because the server has no TKEY service; RFC 2930 §3 permits NOTIMP or REFUSED.
@@ -464,8 +465,9 @@
 - EDE parsing preserves invalid UTF-8 EXTRA-TEXT bytes and renders replacement characters; encoding rejects invalid UTF-8. This parse/encode asymmetry follows CoreDNS rendering compatibility while RFC 8914 §2 requires UTF-8.
 - ECS FAMILY 0 is rejected; RFC 7871 §6 defines FAMILY 1 for IPv4 and FAMILY 2 for IPv6.
 - The requested record-data families are complete: the typed RDATA parser supports A, AAAA, NS, CNAME, PTR, MX, SOA, TXT, HINFO, CAA, URI, SRV, NAPTR, DS, CDS, DNSKEY, CDNSKEY, RRSIG, NSEC, NSEC3, NSEC3PARAM, SVCB, HTTPS, TLSA, SSHFP, ZONEMD and TSIG.
-- Unsupported name-bearing types are rejected by the typed parser; other types remain opaque, preserve their bytes and print in RFC 3597 form rather than using their CoreDNS presentation. CoreDNS v1.15.0's `miekg/dns` v1.1.73 accepts malformed generic RDATA layouts and short NSEC3/ZONEMD cases that Pharos rejects under RFC 3597 §§3, 5, RFC 5155 §3.1.6, and RFC 8976 §2.2.3; see the live differential tests.
+- Legacy name-bearing types (MD, MF, MB, MG, MR, MINFO, RP, AFSDB, RT, NSAP-PTR, SIG, PX, NXT, KX, TALINK, LP) are decoded and written with names uncompressed (RFC 3597 §4), and print in RFC 3597 form. IPSECKEY, HIP, AMTRELAY and TKEY stay opaque and are rejected if a name is compressed. Other types remain opaque, preserve their bytes and print in RFC 3597 form rather than using their CoreDNS presentation. CoreDNS v1.15.0's `miekg/dns` v1.1.73 accepts malformed generic RDATA layouts and short NSEC3/ZONEMD cases that Pharos rejects under RFC 3597 §§3, 5, RFC 5155 §3.1.6, and RFC 8976 §2.2.3; see the live differential tests.
 - Zone-file presentation parsing is separate from the wire RDATA parser.
+- TTLs are unsigned 32-bit values on the wire and in master files: a TTL with the high bit set is kept as that unsigned value instead of being treated as zero (RFC 8767 §4, replacing RFC 2181 §8). RRset TTL normalization, the negative-answer SOA rules and `rewrite` still change TTLs as before, and `cache` stores at most 604800 seconds.
 - A record without RDATA (for example `www IN A`, `www IN TXT` or `www IN MX`) is rejected with its line and column (RFC 1035 §5.1). miekg/dns accepts it and packs empty or zero-filled RDATA, its form for dynamic update records, so such a Zone file loads in CoreDNS and serves malformed answers. Write `\# 0` (RFC 3597 §5) where an empty RDATA is meant; APL may still hold zero items (RFC 3123 §4).
 - A record missing trailing RDATA fields is rejected (RFC 1035 §3.3.13, RFC 6698 §2.1, RFC 4255 §3.1). miekg/dns zero-fills a SOA's missing serial and timers, and accepts TLSA and SSHFP without association data or fingerprint. When a record lacks its last field and another line follows, miekg/dns takes that line's first item as the field (`a IN MX 2` then `b` reads as `a IN MX 2 b`).
 - A comment may touch the item before it (RFC 1035 §5.1), so `a 60 TXT;c` followed by RDATA inside parentheses reads `TXT` as the type. miekg/dns does not recognize a type mnemonic directly before `;` and rejects the record. After a comment inside parentheses, miekg/dns also reads a following class or type mnemonic as a header field and rejects the record; Pharos reads it as RDATA.
@@ -501,7 +503,7 @@
 - The default TCP read, write, and idle timeouts are 3, 5, and 10 seconds, respectively, matching CoreDNS v1.15.0 `core/dnsserver/server.go`.
 - On Linux, each `sendmmsg` sends one Response (nix-rust/nix#2797).
 - Self Lookup is limited to 10 nested Self Lookups; CoreDNS v1.15.0 does not enforce a depth limit. This prevents unbounded recursion, for example from a cycle of ExternalName Services. Exceeding the limit returns a Plugin error, normally answered with SERVFAIL.
-- Copying a Query for Self Lookup re-encodes its records. It fails if RDATA is malformed, contains an unsupported name-bearing type, or the resulting Message exceeds 65,535 bytes; CoreDNS copies its decoded Message instead.
+- Copying a Query for Self Lookup re-encodes its records. It fails if RDATA is malformed or the resulting Message exceeds 65,535 bytes; CoreDNS copies its decoded Message instead.
 
 ## Conformance branch compatibility notes
 
@@ -514,6 +516,8 @@
 - SOA serial zero is accepted on initial load and reload (RFC 1982 §7); CoreDNS's file loader uses zero as its initial no-change sentinel.
 - Overlong DNAME substitution returns YXDOMAIN with one DNAME and no Self Lookup (RFC 6672 §2.2). The earlier Pharos path returned SERVFAIL and could recurse through Self Lookup.
 - Zone RRset TTLs are normalized to the minimum, duplicate RRs are suppressed, and available sibling nameserver glue is included (RFC 2181 §§5.1–5.2; RFC 9471 §3.2).
+- A Referral whose in-domain glue does not fit sets TC, whether Pharos built it or relays it; sibling glue is written after it and left out without TC (RFC 9471 §§3.1–3.2). CoreDNS v1.15.0 `request.Scrub` drops Additional records without setting TC.
+- An optional Additional RRset that does not fit is omitted whole, never cut short (RFC 2181 §9); CoreDNS v1.15.0 can return part of one. When trimming a Response whose Additional RRsets interleave (or exceed 64 runs) and hold over 128 records, Pharos drops the whole Additional section instead of comparing them.
 
 - **Cache**
 

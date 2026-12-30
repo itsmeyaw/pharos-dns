@@ -131,24 +131,25 @@ fn patches_header_and_record_ttls_without_touching_opt() {
     assert_eq!(parsed.additionals().next().unwrap().ttl, 0x01008000);
 }
 
+// RFC 8767 §4: a TTL with the high-order bit set is positive, not zero.
 #[test]
-fn high_bit_wire_ttl_is_zeroed_before_rewrite() {
+fn high_bit_wire_ttl_stays_positive_through_rewrite() {
     use pharos_proto::MessageMut;
 
     let mut wire =
         b"\0\x01\0\0\0\0\0\x01\0\0\0\0\0\0\x01\0\x01\x80\0\0\x3c\0\x04\xc0\0\x02\x01".to_vec();
     let parsed = Message::parse(&wire).unwrap();
-    assert_eq!(parsed.answers().next().unwrap().ttl, 0);
+    assert_eq!(parsed.answers().next().unwrap().ttl, 0x8000_003c);
 
     let mut seen = None;
     MessageMut::parse(&mut wire).unwrap().rewrite_ttls(|ttl| {
         seen = Some(ttl);
         ttl + 1
     });
-    assert_eq!(seen, Some(0));
+    assert_eq!(seen, Some(0x8000_003c));
     assert_eq!(
         Message::parse(&wire).unwrap().answers().next().unwrap().ttl,
-        1
+        0x8000_003d
     );
 }
 
