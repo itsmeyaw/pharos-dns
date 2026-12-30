@@ -958,6 +958,8 @@ async fn malformed_rdata_update_is_formerr_and_changes_nothing() {
         (Type::L32, &[]),
         (Type::LOC, &[0, 1, 2]),
         (Type::CERT, &[0, 1]),
+        (Type::CDS, &[0, 0, 0]),
+        (Type::CDNSKEY, &[0, 0, 3]),
     ];
     for &(kind, rdata) in cases {
         // RFC 2136 §3.4.1: the whole Update section is prescanned before any change.
@@ -1007,4 +1009,55 @@ async fn unusual_but_valid_rdata_is_still_accepted() {
         let (_, answers) = lookup(&chain, &owner, kind).await;
         assert_eq!(answers, [rdata.to_vec()], "{kind}");
     }
+}
+
+#[tokio::test]
+async fn cds_and_cdnskey_are_ordinary_data() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("pharos-dynupdate-cds-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("seed"),
+        "@ 60 IN SOA ns.example.org. hostmaster.example.org. 1 60 60 60 60\n@ 60 IN NS ns.example.org.\n@ 60 IN CDS 1 13 4 AABB\n@ 60 IN CDNSKEY 257 3 13 AABB\n",
+    )
+    .unwrap();
+    let body = format!(
+        "file {}\n database {}",
+        dir.join("seed").display(),
+        dir.join("db").display()
+    );
+    // RFC 8078 §4: the delete forms are CDS `0 0 0 00` and CDNSKEY `0 3 0 AA==`.
+    let cds = [0, 0, 0, 0, 0];
+    let cdnskey = [0, 0, 3, 0, 0];
+    for restarted in [false, true] {
+        let text = format!(
+            "example.org:53 {{\n dynupdate {{\n {body}\n allow key.example.org. * CDS\n allow key.example.org. * CDNSKEY\n }}\n}}"
+        );
+        let mut configured =
+            configure::<Chain>(&parse("Corefile", &text).unwrap(), directives()).unwrap();
+        let config = configured.remove(0).config;
+        config
+            .lifecycle
+            .run(pharos_server::Phase::Startup)
+            .await
+            .unwrap();
+        let apex = "example.org.";
+        if !restarted {
+            for kind in [Type::CDS, Type::CDNSKEY] {
+                let (code, answers) = lookup(&config, apex, kind).await;
+                assert_eq!((code, answers.len()), (Rcode::NOERROR, 1), "{kind}");
+            }
+            let records: &[(&str, Type, &[u8])] =
+                &[(apex, Type::CDS, &cds), (apex, Type::CDNSKEY, &cdnskey)];
+            assert_eq!(add(&config, records).await, Rcode::NOERROR);
+        }
+        for (kind, delete) in [(Type::CDS, &cds), (Type::CDNSKEY, &cdnskey)] {
+            let (code, answers) = lookup(&config, apex, kind).await;
+            assert_eq!(code, Rcode::NOERROR, "{kind}");
+            assert_eq!(answers.len(), 2, "{kind} restarted={restarted}");
+            assert!(answers.iter().any(|rdata| rdata == delete), "{kind}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

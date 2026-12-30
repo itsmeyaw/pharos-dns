@@ -228,8 +228,6 @@ fn coredns_rejects_every_unsupported_metadata_type() {
         Type::NSEC3,
         Type::NSEC3PARAM,
         Type::TALINK,
-        Type::CDS,
-        Type::CDNSKEY,
         Type::ZONEMD,
         Type::TA,
         Type::DLV,

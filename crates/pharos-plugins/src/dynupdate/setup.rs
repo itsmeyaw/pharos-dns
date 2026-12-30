@@ -42,6 +42,7 @@ impl Config {
 // RFC 3007 §3.1.1: Dynamic UPDATE must not create, modify, or delete NXT records.
 // RFC 7208 §14.1: SPF rejection is UPDATE-only; seed Zones may retain legacy type 99.
 // RFC 3007 §5: Dynamic UPDATE refuses KEY records, or a principal could masquerade as the owner.
+// RFC 7344 §§3.1-3.2: CDS and CDNSKEY are ordinary data the child publishes, so they are accepted.
 pub(super) fn unsupported(kind: Type) -> bool {
     matches!(
         kind,
@@ -55,8 +56,6 @@ pub(super) fn unsupported(kind: Type) -> bool {
             | Type::NSEC3
             | Type::NSEC3PARAM
             | Type::TALINK
-            | Type::CDS
-            | Type::CDNSKEY
             | Type::ZONEMD
             | Type::TA
             | Type::DLV
