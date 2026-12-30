@@ -1235,7 +1235,7 @@ async fn transfer_reads_unfiltered_services_and_headless_endpoints() {
 
 // RFC 5936 §3: a transferred Zone holds what Queries answer from it.
 #[tokio::test]
-async fn axfr_agrees_with_queries_on_srv() {
+async fn axfr_agrees_with_queries_on_srv_and_hidden_names() {
     use pharos_server::{Context, Lifecycle, Metadata, Phase, Transport};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1323,6 +1323,12 @@ async fn axfr_agrees_with_queries_on_srv() {
     let mut transferred = Vec::new();
     while stream.next(&mut wire).unwrap() {
         for rr in Message::parse(&wire).unwrap().answers() {
+            let owner = rr.name.to_string();
+            // Queries treat every name under the apex label as the name server's.
+            assert!(
+                !owner.ends_with(".dns.example.com.") || owner == "ns1.dns.example.com.",
+                "{owner}"
+            );
             transferred.extend(srv(rr));
         }
     }

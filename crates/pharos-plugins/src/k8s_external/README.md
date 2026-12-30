@@ -14,6 +14,7 @@
 - AXFR emits SRV records for hostname targets without resolving their address records; transfer generation is synchronous.
 - A/AAAA alias queries keep their CNAME; the target lookup sets the final RCODE, and negative answers carry target Authority records (RFC 1034 §4.3.2, RFC 6604 §3, RFC 2308 §3).
 - AXFR omits unavailable IPv6 address RRs and deduplicates repeated address and SRV records.
+- AXFR leaves out Services under the apex label, for example a namespace named `dns`, because Queries never answer them. Their changes still advance the SOA serial.
 - A Service publishes its external IP addresses. Without any, it publishes one load-balancer hostname: the first in case-insensitive order, so replicas and restarts agree. Queries, SRV and AXFR never use the other hostnames (RFC 1034 §3.6.2, RFC 2181 §10.1).
 - A Service published by hostname is an alias: every QTYPE at its name gets the CNAME, so SRV records exist only at `_port._proto` names. A/AAAA Queries at those names get NODATA. An ingress entry without IP or hostname is ignored.
 - QCLASS CH, HS and others pass to the next Plugin. QCLASS ANY gets the IN data with AA clear (RFC 1035 §§3.2.5, 6.2). The server refuses non-IN classes unless `forward` or `chaos` is configured on the Listener.

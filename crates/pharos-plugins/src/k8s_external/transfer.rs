@@ -671,6 +671,15 @@ fn generate<'a>(
             ) else {
                 continue;
             };
+            // RFC 5936 §3: Queries give names under an apex label to the name server only.
+            let hidden = plugin.zones.iter().any(|zone| {
+                zone.apex
+                    .as_ref()
+                    .is_some_and(|apex| super::contains(base, apex))
+            });
+            if hidden {
+                continue;
+            }
             if is_headless {
                 let zone = snapshot.request.zone;
                 headless(
