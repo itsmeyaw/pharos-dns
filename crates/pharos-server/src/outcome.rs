@@ -1,6 +1,6 @@
 use pharos_proto::{
-    EdnsOptions, Message, MessageBuilder, NameRef, Opt, Rcode, Record, Section, TsigKey,
-    TsigRecord, Type,
+    EdnsOption, EdnsOptions, Message, MessageBuilder, NameRef, Opt, Rcode, Record, Section,
+    TsigKey, TsigRecord, Type,
 };
 use std::{
     hash::{Hash, Hasher},
@@ -58,6 +58,18 @@ pub fn finish_outcome_signed(
     outcome: Outcome,
     response: &mut Vec<u8>,
     signing: Option<TsigSigning>,
+    log: impl FnMut(Error),
+) -> Action {
+    finish(query, protocol, outcome, response, (signing, None), log)
+}
+
+/// [`finish_outcome_signed`] that also adds an Extended DNS Error when the Response has an OPT.
+pub(crate) fn finish(
+    query: Message<'_>,
+    protocol: Protocol,
+    outcome: Outcome,
+    response: &mut Vec<u8>,
+    (signing, extended_error): (Option<TsigSigning>, Option<u16>),
     mut log: impl FnMut(Error),
 ) -> Action {
     match outcome {
@@ -125,6 +137,10 @@ pub fn finish_outcome_signed(
         .checked_sub(reserved)
         .ok_or(Error::ResponseBufferTooSmall)
         .and_then(|limit| scrub(query, limit, protocol, response))
+        .and_then(|()| match extended_error {
+            Some(info_code) => append_extended_error(response, info_code),
+            None => Ok(()),
+        })
         .and_then(|()| {
             if !signed {
                 return Ok(());
@@ -171,6 +187,29 @@ pub fn finish_outcome_signed(
         write_error(query, response, Rcode::SERVFAIL);
     }
     Action::Respond
+}
+
+// RFC 8914 §2: EDE is an option in the OPT, which `scrub` leaves last; no OPT, no EDE (RFC 6891 §7).
+fn append_extended_error(wire: &mut Vec<u8>, info_code: u16) -> Result<(), Error> {
+    let message = Message::parse(wire).map_err(|_| Error::InvalidQuery)?;
+    let Some(start) = message
+        .additionals()
+        .find(|record| record.rtype == Type::OPT)
+        .map(|record| (record.rdata_offset, record.rdata.len()))
+        .filter(|(start, len)| start + len == wire.len())
+        .map(|(start, _)| start)
+    else {
+        return Ok(());
+    };
+    EdnsOption::ExtendedError {
+        info_code,
+        extra_text: b"",
+    }
+    .encode(wire)
+    .map_err(|_| Error::Internal)?;
+    let new_len = u16::try_from(wire.len() - start).map_err(|_| Error::ResponseBufferTooSmall)?;
+    wire[start - 2..start].copy_from_slice(&new_len.to_be_bytes());
+    Ok(())
 }
 
 fn udp_ixfr(

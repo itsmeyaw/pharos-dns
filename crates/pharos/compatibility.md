@@ -132,12 +132,18 @@
   - SOA serial 0 is valid for initial load and refresh (RFC 1982 §7); CoreDNS's file loader uses 0 as its initial no-change sentinel.
   - When an SVCB/HTTPS RRset contains AliasMode and ServiceMode, Zone queries ignore ServiceMode records as RFC 9460 §2.4.1 requires; CoreDNS can return the mixed RRset.
   - Overlong DNAME substitution returns YXDOMAIN with exactly one DNAME and no Self Lookup (RFC 6672 §2.2); the older Pharos path returned SERVFAIL and could recurse through Self Lookup.
+  - A chain found by Self Lookup takes the last lookup's RCODE, so YXDOMAIN, NOTIMP and FORMERR are not turned into NOERROR (RFC 6604 §3); an extended RCODE becomes SERVFAIL. REFUSED stays NOERROR: the target is not served here, so the resolver restarts there (RFC 1034 §4.3.2). CoreDNS v1.15.0 keeps only NXDOMAIN and SERVFAIL.
+  - A chain that ends in a looked-up NXDOMAIN or NODATA returns the SOA, NSEC, NSEC3 and their RRSIGs of that lookup, and a looked-up wildcard answer keeps its NSEC (RFC 2308 §2.1; RFC 4035 §3.1.3). CoreDNS v1.15.0 returns the SOA of the Zone holding the alias, without proof.
+  - A CNAME or DNAME to a name of the same Zone without the queried type returns the SOA and, with DO, that name's NSEC (RFC 2308 §2.2; RFC 4035 §3.1.3.1). CoreDNS v1.15.0 returns the apex NS RRset.
+  - Stored NSEC records and their RRSIGs are answered with at most min(SOA TTL, SOA.MINIMUM) (RFC 9077 §3.2). Zone Transfers keep the stored TTL. CoreDNS v1.15.0 answers with the stored TTL.
+  - An NSEC is sent as a denial only if its owner and next name cover the denied name (RFC 4035 §3.1.3.5); a broken or minimally covering chain yields a Response without that proof. Names occupied only by glue are skipped. CoreDNS v1.15.0 sends the preceding name's NSEC unchecked.
   - A DS Query at a child Apex goes to the nearest ancestor `file` Zone of the same Server Block that holds a Zone Cut at or above that Apex, for the DS RRset, parent-side NODATA or a Referral (RFC 4035 §3.1.4.1, Erratum 5226). A cut at or above a nearer configured Zone does not count, also while that Zone has failed to load, so the Referral never points back to this server. Without such a cut the child answers NODATA. CoreDNS v1.15.0 always asks the child Zone.
 
 ## secondary
 
 - [secondary Plugin notes](../pharos-plugins/src/secondary/README.md)
 - AXFR snapshots without apex NS or with out-of-zone owners are rejected before publish (RFC 1034 §4.2; RFC 2181 §6.1; see RFC 5936 §3.1 for AXFR processing); CoreDNS v1.15.0's file Zone insertion does not enforce those boundaries.
+- Names below a DNAME owner in a transfer are kept and transferred onwards, but never answered (RFC 5936 §3.5; RFC 6672 §2.4). Only master-file loading refuses them.
 - RFC 4007 §11.2: secondary primary matching accepts ASCII-decimal zone IDs, including `%0` and leading-zero spellings, and compares the numeric index to the peer scope ID. This RFC behavior differs from CoreDNS's interface-name-only matching (ADR 0002).
 
 ## forward
@@ -290,6 +296,7 @@
 ## transfer
 
 - [transfer Plugin notes](../pharos-plugins/src/transfer/README.md)
+- Over `tls://` an AXFR or IXFR Query is answered only on a TLS 1.3 connection with ALPN `dot` (RFC 9103 §§7.1–7.2). On any other connection the Listener answers REFUSED before Plugin dispatch, with EDE 21 (Not Supported) when the Query has OPT (RFC 9103 §7.8). This applies to every Plugin, `forward` included, and to Zones Pharos does not serve. The refusal is not signed with TSIG ([#271](https://github.com/itsmeyaw/pharos-dns/issues/271)), and the `log` Plugin does not see it. CoreDNS v1.15.0 passes these Queries to its Plugins on any TLS connection. A Secondary Server that sends no ALPN or uses TLS 1.2 no longer transfers: configure ALPN `dot` and TLS 1.3 on it, or transfer over `dns://` with TSIG. No option restores the old behaviour. Other Queries on such a connection are answered as before.
 - `to` accepts CIDR prefixes as a Pharos extension for incoming AXFR/IXFR ACLs. CIDR entries are not NOTIFY recipients: setup logs one WARN per entry and NOTIFY skips it, succeeding when every IP address succeeds (an error only when no IP address is configured). Use explicit IP addresses for NOTIFY.
 - **Partial** — RFC 1996 §2.1: The transfer Plugin has no implicit NOTIFY Set. `to` is required, and outgoing NOTIFY targets only explicit IP destinations; `Transfer::notify` receives the Zone name, not its apex NS RRset or SOA MNAME. CIDR `to` entries remain incoming AXFR/IXFR ACLs and are skipped for NOTIFY; configure explicit IPs.
 - A Zone Transfer is served only for OPCODE QUERY. An AXFR Query with a nonzero RCODE, or with Answer or Authority records, gets FORMERR; CoreDNS v1.15.0's `transfer` looks at neither and transfers the Zone (RFC 5936 §§2.1.1, 2.1.3, 2.1.4).
@@ -332,6 +339,8 @@
 - [tls Plugin notes](../pharos-plugins/src/tls/README.md)
 - RFC 8555: `tls { acme ... }` implements DNS-01 only with Pharos's own minimal client and storage layout (not certmagic's); ARI, EAB, OCSP stapling and other challenge types are not implemented, and a name has no certificate until the first issuance completes ([`plugin/tls/acme.go`](https://github.com/coredns/coredns/blob/v1.15.0/plugin/tls/acme.go)).
 - The differential suite does not compare `tls { acme }`, which needs a live ACME CA, and sends no client certificate, so `client_auth` is compared only for handshake refusal and `nocert`.
+- `tls://` Listeners select ALPN `dot` (RFC 9103 §7.1); CoreDNS selects none. Clients that send no ALPN are served as before. ALPN on `https://`, `grpc://`, `https3://` and `quic://` is unchanged.
+- A `tls://` client that offers ALPN values without `dot`, such as only `h2`, now fails the handshake with `no_application_protocol`: RFC 7301 §3.2 says the server SHALL send it. CoreDNS v1.15.0 completes the handshake.
 
 ## template
 
@@ -584,8 +593,11 @@
 - Local answers set AA; local NS and SOA MNAME use resolvable `localhost.`, and SOA RNAME is `nobody.invalid.` (RFC 1034 §4.3.2; RFC 2181 §7.3; RFC 6303 §3; CoreDNS v1.15.0 `plugin/local`).
 - DNS64 and SIIT reject non-/96 RFC 6052 Well-Known Prefixes and nonzero /96 reserved octets; CoreDNS v1.15.0 DNS64 setup tests accept `64:ff9b::/32` (`plugin/dns64/setup_test.go`). DNS64 synthesized AA/RA come from the initial AAAA response (RFC 6052 §§2.1–2.2; RFC 6147 §5.4; CoreDNS v1.15.0 `plugin/dns64` and `plugin/siit`).
 - With the RFC 6052 Well-Known Prefix, DNS64 and SIIT do not synthesize or translate non-global IPv4 addresses; custom prefixes and explicit EAMs retain their configured behavior (RFC 6052 §3.1).
-- DNS64 follows CNAME-only A lookups for up to eight sequential Self Lookups before SERVFAIL; DNAME-only responses are not chased (RFC 6147 §5.1.5).
-- A successful empty A lookup returns the original AAAA response unless it contains excluded IPv4-mapped AAAA, which Pharos removes (RFC 6147 §§5.1.4, 5.4); this differs from the former Pharos behavior.
+- DNS64 synthesizes after a server failure of the AAAA lookup, including a `forward` timeout with no wire Response, where CoreDNS v1.15.0 `plugin/dns64` returns the failure. The A lookups after a failed AAAA lookup end five seconds after that lookup started, and then the failure is returned; the AAAA lookup itself is limited only by the Plugin that answers it. A refusal or a rejected Query starts no A lookup. A records in a failed A lookup are never synthesized (RFC 6147 §§5.1.2–5.1.3, 5.1.6).
+- DNS64 answers an IN PTR Query under its prefix or the Well-Known Prefix, which CoreDNS v1.15.0 does not handle: when the rest of the chain has neither records nor an authoritative empty answer, and the embedded IPv4 address has PTR data, it returns a CNAME to the `IN-ADDR.ARPA` name with that data. Real `IP6.ARPA` answers are kept. It applies to the same clients as AAAA synthesis (RFC 6147 §5.3.1).
+- DNS64 leaves a Query with both DO and CD set alone: no AAAA or PTR synthesis, no second lookup, and IPv4-mapped AAAA pass too, where CoreDNS v1.15.0 `plugin/dns64` synthesizes (RFC 6147 §3 case 4, §5.5 item 3).
+- DNS64 follows an A lookup that ends in a CNAME, from the last link of its chain, for up to eight sequential Self Lookups before SERVFAIL; a DNAME without its synthesized CNAME is not chased (RFC 6147 §5.1.5).
+- After a NOERROR AAAA answer, a successful empty A lookup returns the original AAAA response unless it contains excluded IPv4-mapped AAAA, which Pharos removes (RFC 6147 §§5.1.4, 5.4); this differs from the former Pharos behavior.
 - The `header` plugin can override AA on Queries and non-authoritative Responses; this retains CoreDNS v1.15.0 `plugin/header` behavior (RFC 1035 §4.1.1).
 - Header query rules still rewrite RD sent to Next, but Response RD copies the received Query as RFC 1035 §4.1.1 requires; response RD rules are rejected at setup, unlike CoreDNS overrides.
 - ACL scoped IPv6 rules accept numeric zone IDs; unscoped `block`/`drop`/`filter` matches all zones to prevent fail-open, while unscoped `allow` does not match scoped clients. Thus `allow net fe80::/10` followed by `block net *` blocks scoped link-local clients; a scoped allow can match first (RFC 4007 §§11–12).

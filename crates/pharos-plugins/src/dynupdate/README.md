@@ -6,6 +6,7 @@
 
 - An `allow` rule with type `*` does not cover CDS or CDNSKEY, which a parent reads to change the DS: name them in a rule, for example `allow key.example.org. @ CDS CDNSKEY`. A class ANY deletion of all RRsets at a name still removes them.
 - Seed, stored, and updated Zones require an apex NS RRset and confine owners to the Zone; an update cannot remove the last apex NS (RFC 2181 §6.1; RFC 1034 §4.2).
+- An UPDATE may add a DNAME over existing names: they stay in the Zone and in Zone Transfers but are no longer answered (RFC 6672 §5.2; RFC 5936 §3.5). An UPDATE that adds data below a DNAME is ignored for that record (RFC 6672 §2.4).
 - Shared Zone CNAME/DNAME Self Lookup allocates for missing Zone-tree names,
   including empty nonterminals, and for NS or apex SOA targets. This matches
   CoreDNS routing but is an exception to the Query allocation rule (target Name copy; #86).

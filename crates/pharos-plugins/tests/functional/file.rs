@@ -545,7 +545,7 @@ async fn dnssec_ok_serves_rrsigs_and_nsec_denial() {
 
 #[tokio::test]
 async fn external_alias_preserves_target_rcode_and_truncation() {
-    let wire = external_alias_test(false).await;
+    let wire = external_alias_test(Some(Rcode::SERVFAIL)).await;
     let response = Message::parse(&wire).unwrap();
     assert_eq!(response.rcode(), Rcode::SERVFAIL);
     assert!(response.tc());
@@ -555,7 +555,7 @@ async fn external_alias_preserves_target_rcode_and_truncation() {
 // RFC 2308 §2.2: a CNAME into a Referral keeps the delegation and claims no NODATA.
 #[tokio::test]
 async fn external_alias_to_a_referral_keeps_the_delegation() {
-    let wire = external_alias_test(true).await;
+    let wire = external_alias_test(None).await;
     let response = Message::parse(&wire).unwrap();
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert_eq!(response.answer_count(), 1);
@@ -712,27 +712,42 @@ async fn axfr_class_mismatch_returns_notauth_on_wire() {
     assert_eq!(Message::parse(&response).unwrap().rcode(), Rcode::NOTAUTH);
 }
 
-/// Resolves `external.example.org.` with its CNAME target answered by a stub Server Block.
-async fn external_alias_test(referral: bool) -> Vec<u8> {
+/// Resolves `external.example.org.` with its CNAME target answered by a stub Server Block: a
+/// truncated reply with `target`'s RCODE, or a Referral for `None`.
+async fn external_alias_test(target: Option<Rcode>) -> Vec<u8> {
     use pharos_proto::Section;
     use pharos_server::{Action, Handler, ListenerKey, Router, Server};
     use std::sync::Arc;
     enum Route {
         File(Box<Chain>),
-        Target,
+        Target(Rcode),
         Referral,
     }
     impl pharos_server::Chain for Route {
         async fn serve(&self, cx: &mut Context<'_, '_>) -> Outcome {
             match self {
                 Self::File(chain) => chain.serve(cx).await,
-                Self::Target => {
+                Self::Target(rcode) => {
                     let question = cx.query.questions().next().unwrap();
+                    let flags = 0x8200 | (rcode.0 & 15);
                     let mut builder =
-                        MessageBuilder::new(cx.response, 512, cx.query.id(), 0x8202).unwrap();
+                        MessageBuilder::new(cx.response, 512, cx.query.id(), flags).unwrap();
                     builder
                         .question(question.name, question.qtype, question.qclass)
                         .unwrap();
+                    // RFC 6891 §6.1.3: the OPT TTL holds the upper bits of an extended RCODE.
+                    if rcode.0 > 15 {
+                        builder
+                            .record(
+                                Section::Additional,
+                                NameRef::parse(&[0], 0).unwrap(),
+                                Type::OPT,
+                                Class(1232),
+                                u32::from(rcode.0 >> 4) << 24,
+                                &[],
+                            )
+                            .unwrap();
+                    }
                     let _ = builder.finish();
                     Outcome::Response
                 }
@@ -797,11 +812,7 @@ async fn external_alias_test(referral: bool) -> Vec<u8> {
     router.add(
         key,
         "outside.test.".parse().unwrap(),
-        Some(if referral {
-            Route::Referral
-        } else {
-            Route::Target
-        }),
+        Some(target.map_or(Route::Referral, Route::Target)),
         vec![],
     );
     let server = Arc::new(Server::new(router, key));
@@ -815,6 +826,19 @@ async fn external_alias_test(referral: bool) -> Vec<u8> {
             Class::IN,
         )
         .unwrap();
+    // An extended RCODE needs a Query with OPT to travel back.
+    if target.is_some_and(|rcode| rcode.0 > 15) {
+        builder
+            .record(
+                pharos_proto::Section::Additional,
+                NameRef::parse(&[0], 0).unwrap(),
+                Type::OPT,
+                Class(1232),
+                0,
+                &[],
+            )
+            .unwrap();
+    }
     let _ = builder.finish();
     let mut wire = Vec::with_capacity(65535);
     assert_eq!(
@@ -1246,4 +1270,310 @@ async fn duplicate_zone_entries_notify_each_configured_name() {
         socket.send_to(&wire[..len], peer).await.unwrap();
     }
     lifecycle.run(Phase::Shutdown).await.unwrap();
+}
+
+// RFC 6604 §3: the chain takes the RCODE of its last query cycle. A REFUSED Self Lookup is no
+// cycle: this server does not serve the target (RFC 1034 §4.3.2).
+#[tokio::test]
+async fn external_alias_takes_the_rcode_of_the_target() {
+    for (target, expected) in [
+        (Rcode::NXDOMAIN, Rcode::NXDOMAIN),
+        (Rcode::YXDOMAIN, Rcode::YXDOMAIN),
+        (Rcode::NOTIMP, Rcode::NOTIMP),
+        (Rcode::FORMERR, Rcode::FORMERR),
+        (Rcode::REFUSED, Rcode::NOERROR),
+        // RFC 6891 §6.1.3: an extended RCODE belongs to the lookup, not to this Response.
+        (Rcode(23), Rcode::SERVFAIL),
+    ] {
+        let wire = external_alias_test(Some(target)).await;
+        let response = Message::parse(&wire).unwrap();
+        assert_eq!(response.rcode(), expected, "{target:?}");
+        assert_eq!(response.flags() & 0x00f0, 0, "{target:?}");
+        assert_eq!(response.answer_count(), 1, "{target:?}");
+    }
+}
+
+/// A stored-signed Zone: SOA TTL 3600 and MINIMUM 120, NSEC records stored with TTL 3600.
+/// Canonical order: apex, alias, child, dangling, far, ns, *.wild, www.
+const SIGNED_ZONE: &str = "$TTL 3600
+@ IN SOA ns.example.org. hostmaster.example.org. 1 7200 900 1209600 120
+@ IN NS ns.example.org.
+@ IN NSEC alias.example.org. NS SOA RRSIG NSEC
+alias IN CNAME www.example.org.
+alias IN NSEC child.example.org. CNAME RRSIG NSEC
+child IN NS ns.child.example.org.
+child IN NSEC dangling.example.org. NS RRSIG NSEC
+ns.child IN A 192.0.2.3
+dangling IN CNAME missing.example.org.
+dangling IN NSEC far.example.org. CNAME RRSIG NSEC
+far IN CNAME missing.other.test.
+far IN NSEC ns.example.org. CNAME RRSIG NSEC
+ns IN A 192.0.2.1
+ns IN NSEC *.wild.example.org. A RRSIG NSEC
+*.wild IN A 192.0.2.4
+*.wild IN NSEC www.example.org. A RRSIG NSEC
+www IN A 192.0.2.2
+www IN NSEC example.org. A RRSIG NSEC
+www IN RRSIG NSEC 13 3 3600 20370101000000 20200101000000 12345 example.org. AAAA
+";
+
+const OTHER_ZONE: &str = "$TTL 3600
+@ IN SOA ns.other.test. hostmaster.other.test. 1 7200 900 1209600 60
+@ IN NS ns.other.test.
+@ IN NSEC ns.other.test. NS SOA RRSIG NSEC
+ns IN A 192.0.2.1
+ns IN NSEC other.test. A RRSIG NSEC
+";
+
+/// Serves each `(apex, zone text)` with `file` and returns the Response to a DO Query.
+async fn ask_zones(zones: &[(&str, &str)], name: &str, kind: Type) -> Vec<u8> {
+    static FILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut corefile = String::new();
+    let mut paths = Vec::new();
+    for (apex, text) in zones {
+        let path = std::env::temp_dir().join(format!(
+            "pharos-proof-{}-{}.zone",
+            std::process::id(),
+            FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::write(&path, text).unwrap();
+        corefile.push_str(&format!("{apex}:53 {{\n file {}\n}}\n", path.display()));
+        paths.push(path);
+    }
+    let blocks = configure::<Chain>(&parse("Corefile", &corefile).unwrap(), directives()).unwrap();
+    for path in paths {
+        std::fs::remove_file(path).unwrap();
+    }
+    let (mut listeners, _) = servers(blocks).unwrap();
+    let (_, server) = listeners.drain().next().unwrap();
+    let name: Name = name.parse().unwrap();
+    let mut wire = Vec::with_capacity(512);
+    let mut builder = MessageBuilder::new(&mut wire, 512, 1, 0).unwrap();
+    builder
+        .question(NameRef::parse(name.as_wire(), 0).unwrap(), kind, Class::IN)
+        .unwrap();
+    builder
+        .record(
+            pharos_proto::Section::Additional,
+            NameRef::parse(&[0], 0).unwrap(),
+            Type::OPT,
+            Class(1232),
+            0x8000,
+            &[],
+        )
+        .unwrap();
+    let _ = builder.finish();
+    let mut response = Vec::with_capacity(65535);
+    let action = server
+        .handle(
+            &wire,
+            "127.0.0.1:1234".parse().unwrap(),
+            Protocol::Udp,
+            &mut response,
+        )
+        .await;
+    assert_eq!(action, Action::Respond);
+    response
+}
+
+async fn ask_signed(name: &str, kind: Type) -> Vec<u8> {
+    ask_zones(
+        &[("example.org", SIGNED_ZONE), ("other.test", OTHER_ZONE)],
+        name,
+        kind,
+    )
+    .await
+}
+
+/// Owner and type of every Authority record.
+fn authority(response: &Message<'_>) -> Vec<(String, Type)> {
+    response
+        .authorities()
+        .map(|rr| (rr.name.to_string(), rr.rtype))
+        .collect()
+}
+
+fn expected(records: &[(&str, Type)]) -> Vec<(String, Type)> {
+    records
+        .iter()
+        .map(|(owner, kind)| ((*owner).to_owned(), *kind))
+        .collect()
+}
+
+// RFC 9077 §3.2: a stored NSEC is returned with min(SOA TTL, SOA.MINIMUM); RFC 4034 §3.1.4: the
+// signature keeps its Original TTL, so it still verifies.
+#[tokio::test]
+async fn stored_nsec_is_returned_with_the_negative_ttl() {
+    for (kind, proof_in_answer) in [(Type::AAAA, false), (Type::NSEC, true)] {
+        let wire = ask_signed("www.example.org.", kind).await;
+        let response = Message::parse(&wire).unwrap();
+        let proof: Vec<_> = if proof_in_answer {
+            response.answers().collect()
+        } else {
+            response
+                .authorities()
+                .filter(|rr| rr.rtype != Type::SOA)
+                .collect()
+        };
+        assert_eq!(
+            proof
+                .iter()
+                .map(|rr| (rr.rtype, rr.ttl))
+                .collect::<Vec<_>>(),
+            [(Type::NSEC, 120), (Type::RRSIG, 120)],
+            "{kind}"
+        );
+        assert_eq!(proof[1].rdata[4..8], 3600_u32.to_be_bytes(), "{kind}");
+    }
+}
+
+// RFC 4035 §3.1.3.5: an NSEC whose next name stops before the missing name proves nothing.
+#[tokio::test]
+async fn nsec_that_does_not_cover_the_name_is_not_sent() {
+    let zone = "$TTL 60
+@ IN SOA ns.example.org. hostmaster.example.org. 1 2 3 4 5
+@ IN NS ns.example.org.
+@ IN NSEC a.example.org. NS SOA NSEC
+a IN A 192.0.2.1
+a IN NSEC a\\000.example.org. A NSEC
+";
+    let wire = ask_zones(&[("example.org", zone)], "b.example.org.", Type::A).await;
+    let response = Message::parse(&wire).unwrap();
+    assert_eq!(response.rcode(), Rcode::NXDOMAIN);
+    // The apex NSEC still denies `*.example.org.`.
+    assert_eq!(
+        authority(&response),
+        expected(&[("example.org.", Type::SOA), ("example.org.", Type::NSEC)])
+    );
+}
+
+// RFC 4035 §2.3: glue has no NSEC, so the delegation's NSEC covers the names sorting after it.
+#[tokio::test]
+async fn name_after_glue_is_denied_by_the_delegation_nsec() {
+    let wire = ask_signed("d.example.org.", Type::A).await;
+    let response = Message::parse(&wire).unwrap();
+    assert_eq!(
+        authority(&response),
+        expected(&[
+            ("example.org.", Type::SOA),
+            ("child.example.org.", Type::NSEC),
+            ("example.org.", Type::NSEC),
+        ])
+    );
+}
+
+// RFC 4035 §3.1.3.3: a wildcard answer denies a closer match, also with the wildcard's own NSEC.
+#[tokio::test]
+async fn wildcard_answer_proves_there_is_no_closer_name() {
+    let wire = ask_signed("x.wild.example.org.", Type::A).await;
+    let response = Message::parse(&wire).unwrap();
+    assert_eq!(response.answer_count(), 1);
+    assert_eq!(
+        authority(&response),
+        expected(&[
+            ("example.org.", Type::NS),
+            ("*.wild.example.org.", Type::NSEC),
+        ])
+    );
+}
+
+// RFC 2308 §2.2, RFC 4035 §3.1.3.1: NODATA after a CNAME carries the SOA and the target's NSEC.
+#[tokio::test]
+async fn alias_to_a_name_without_the_type_carries_nodata_proof() {
+    let wire = ask_signed("alias.example.org.", Type::AAAA).await;
+    let response = Message::parse(&wire).unwrap();
+    assert_eq!(response.rcode(), Rcode::NOERROR);
+    assert_eq!(response.answer_count(), 1);
+    assert_eq!(
+        authority(&response),
+        expected(&[
+            ("example.org.", Type::SOA),
+            ("www.example.org.", Type::NSEC),
+            ("www.example.org.", Type::RRSIG),
+        ])
+    );
+}
+
+// RFC 2308 §2.1, RFC 6604 §3: an NXDOMAIN chain carries the SOA and proof of its last name.
+#[tokio::test]
+async fn alias_to_a_missing_name_carries_the_proof_of_the_target() {
+    for (name, denial) in [
+        (
+            "dangling.example.org.",
+            vec![
+                ("example.org.", Type::SOA),
+                ("far.example.org.", Type::NSEC),
+                ("example.org.", Type::NSEC),
+            ],
+        ),
+        // The target is in another Zone, whose one NSEC covers the name and the wildcard.
+        (
+            "far.example.org.",
+            vec![("other.test.", Type::SOA), ("other.test.", Type::NSEC)],
+        ),
+    ] {
+        let wire = ask_signed(name, Type::A).await;
+        let response = Message::parse(&wire).unwrap();
+        assert_eq!(response.rcode(), Rcode::NXDOMAIN, "{name}");
+        assert_eq!(authority(&response), expected(&denial), "{name}");
+    }
+}
+
+// RFC 4035 §3.1.3.4: one NSEC that proves both denials is sent once.
+#[tokio::test]
+async fn wildcard_alias_to_a_missing_name_sends_a_shared_nsec_once() {
+    // `wm` sorts between `*.wild` and `www`, like every name the wildcard stands for.
+    let zone = SIGNED_ZONE.replace("*.wild IN A 192.0.2.4", "*.wild IN CNAME wm.example.org.");
+    let wire = ask_zones(&[("example.org", &zone)], "x.wild.example.org.", Type::A).await;
+    let response = Message::parse(&wire).unwrap();
+    assert_eq!(response.rcode(), Rcode::NXDOMAIN);
+    assert_eq!(
+        authority(&response),
+        expected(&[
+            ("example.org.", Type::SOA),
+            ("*.wild.example.org.", Type::NSEC),
+            ("example.org.", Type::NSEC),
+        ])
+    );
+}
+
+// RFC 6672 §2.2, RFC 6604 §3: a chased DNAME that overflows makes the whole chain YXDOMAIN.
+#[tokio::test]
+async fn alias_into_an_overflowing_dname_is_yxdomain() {
+    let label = "a".repeat(63);
+    let long = "t".repeat(63);
+    let zone = format!(
+        "@ 60 IN SOA ns.example.org. hostmaster.example.org. 1 2 3 4 5\n@ 60 IN NS ns.example.org.\nalias 60 IN CNAME {label}.{label}.{label}.d\nd 60 IN DNAME {long}.{long}.\n"
+    );
+    let wire = ask_zones(&[("example.org", &zone)], "alias.example.org.", Type::A).await;
+    let response = Message::parse(&wire).unwrap();
+    assert_eq!(response.rcode(), Rcode::YXDOMAIN);
+    assert_eq!(
+        response.answers().map(|rr| rr.rtype).collect::<Vec<_>>(),
+        [Type::CNAME, Type::DNAME]
+    );
+}
+
+// RFC 4035 §3.1.3.3: a wildcard answer reached through a CNAME keeps its closer-name proof.
+#[tokio::test]
+async fn alias_to_a_wildcard_name_keeps_the_proof_of_the_expansion() {
+    let zone = "$TTL 60
+@ IN SOA ns.example.org. hostmaster.example.org. 1 2 3 4 5
+@ IN NS ns.example.org.
+@ IN NSEC a.example.org. NS SOA NSEC
+a IN CNAME x.wild.example.org.
+a IN NSEC *.wild.example.org. CNAME NSEC
+*.wild IN A 192.0.2.4
+*.wild IN NSEC example.org. A NSEC
+";
+    let wire = ask_zones(&[("example.org", zone)], "a.example.org.", Type::A).await;
+    let response = Message::parse(&wire).unwrap();
+    assert_eq!(response.answer_count(), 2);
+    assert_eq!(
+        authority(&response),
+        expected(&[
+            ("example.org.", Type::NS),
+            ("*.wild.example.org.", Type::NSEC),
+        ])
+    );
 }
