@@ -1236,6 +1236,8 @@ pub fn servers_with_registry(
                 server.tcp_options = tcp_options;
                 // RFC 9113 §3.2: Negotiate HTTP/2 over TLS with ALPN.
                 server.tls = tls.map(|(tls, _)| match key.transport {
+                    // RFC 9103 §7.1: offer ALPN "dot"; clients that send no ALPN are still served.
+                    Transport::Tls => tls.with_alpn(&[pharos_server::tls::DOT_ALPN]),
                     // RFC 9113 §3.1: the ALPN identifier "h2" selects HTTP/2 over TLS.
                     Transport::Https => tls.with_alpn(pharos_server::doh::ALPN),
                     Transport::Grpc => tls.with_alpn(pharos_server::grpc::ALPN),

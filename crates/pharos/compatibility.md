@@ -292,6 +292,7 @@
 ## transfer
 
 - [transfer Plugin notes](../pharos-plugins/src/transfer/README.md)
+- Over `tls://` an AXFR or IXFR Query is answered only on a TLS 1.3 connection with ALPN `dot` (RFC 9103 §§7.1–7.2). On any other connection the Listener answers REFUSED before Plugin dispatch, with EDE 21 (Not Supported) when the Query has OPT (RFC 9103 §7.8). This applies to every Plugin, `forward` included, and to Zones Pharos does not serve. The refusal is not signed with TSIG ([#271](https://github.com/itsmeyaw/pharos-dns/issues/271)), and the `log` Plugin does not see it. CoreDNS v1.15.0 passes these Queries to its Plugins on any TLS connection. A Secondary Server that sends no ALPN or uses TLS 1.2 no longer transfers: configure ALPN `dot` and TLS 1.3 on it, or transfer over `dns://` with TSIG. No option restores the old behaviour. Other Queries on such a connection are answered as before.
 - `to` accepts CIDR prefixes as a Pharos extension for incoming AXFR/IXFR ACLs. CIDR entries are not NOTIFY recipients: setup logs one WARN per entry and NOTIFY skips it, succeeding when every IP address succeeds (an error only when no IP address is configured). Use explicit IP addresses for NOTIFY.
 - **Partial** — RFC 1996 §2.1: The transfer Plugin has no implicit NOTIFY Set. `to` is required, and outgoing NOTIFY targets only explicit IP destinations; `Transfer::notify` receives the Zone name, not its apex NS RRset or SOA MNAME. CIDR `to` entries remain incoming AXFR/IXFR ACLs and are skipped for NOTIFY; configure explicit IPs.
 - A Zone Transfer is served only for OPCODE QUERY. An AXFR Query with a nonzero RCODE, or with Answer or Authority records, gets FORMERR; CoreDNS v1.15.0's `transfer` looks at neither and transfers the Zone (RFC 5936 §§2.1.1, 2.1.3, 2.1.4).
@@ -334,6 +335,8 @@
 - [tls Plugin notes](../pharos-plugins/src/tls/README.md)
 - RFC 8555: `tls { acme ... }` implements DNS-01 only with Pharos's own minimal client and storage layout (not certmagic's); ARI, EAB, OCSP stapling and other challenge types are not implemented, and a name has no certificate until the first issuance completes ([`plugin/tls/acme.go`](https://github.com/coredns/coredns/blob/v1.15.0/plugin/tls/acme.go)).
 - The differential suite does not compare `tls { acme }`, which needs a live ACME CA, and sends no client certificate, so `client_auth` is compared only for handshake refusal and `nocert`.
+- `tls://` Listeners select ALPN `dot` (RFC 9103 §7.1); CoreDNS selects none. Clients that send no ALPN are served as before. ALPN on `https://`, `grpc://`, `https3://` and `quic://` is unchanged.
+- A `tls://` client that offers ALPN values without `dot`, such as only `h2`, now fails the handshake with `no_application_protocol`: RFC 7301 §3.2 says the server SHALL send it. CoreDNS v1.15.0 completes the handshake.
 
 ## template
 
