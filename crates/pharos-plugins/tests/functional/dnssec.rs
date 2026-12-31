@@ -644,7 +644,8 @@ impl Next for Unsupported {
             MessageBuilder::new(cx.response, cx.max_response_size, cx.query.id(), 0x8400).unwrap();
         builder.question(q.name, q.qtype, q.qclass).unwrap();
         builder
-            .record(Section::Answer, q.name, Type(38), Class::IN, 60, &[0; 17])
+            // RFC 2874 §3.1.1: a Prefix Length above 128 is malformed.
+            .record(Section::Answer, q.name, Type(38), Class::IN, 60, &[129; 17])
             .unwrap();
         let _ = builder.finish();
         Outcome::Response

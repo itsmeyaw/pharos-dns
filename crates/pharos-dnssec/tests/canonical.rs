@@ -155,6 +155,27 @@ fn rejects_malformed_and_unsupported_rdata() {
     assert!(canonical_rdata(&Rdata::Unknown(Type::A, &[1, 2, 3, 4])).is_err());
 }
 
+// RFC 2874 §3.1.1; RFC 4034 §6.2: only the A6 Prefix Name is folded, and RDATA must be well formed.
+#[test]
+fn canonical_a6_folds_the_prefix_name() {
+    let a6 = |bytes: &[u8]| canonical_rdata(&Rdata::Unknown(Type(38), bytes));
+    assert_eq!(a6(b"\x40ABCDEFGH\x01P\0").unwrap(), b"\x40ABCDEFGH\x01p\0");
+    assert_eq!(a6(b"\x80\x01P\0").unwrap(), b"\x80\x01p\0");
+    let address = [&[0][..], &[b'A'; 16]].concat();
+    assert_eq!(a6(&address).unwrap(), address);
+    for malformed in [
+        &b""[..],
+        b"\x81\x01p\0",
+        b"\x40ABCD",
+        b"\x80",
+        b"\x80\x01p\0x",
+        b"\x80\xc0\x00",
+        &[0; 18],
+    ] {
+        assert!(a6(malformed).is_err(), "{malformed:02x?}");
+    }
+}
+
 #[test]
 fn rrset_order_uses_rdata_octets_not_rdlength() {
     let owner = name("Example.");
