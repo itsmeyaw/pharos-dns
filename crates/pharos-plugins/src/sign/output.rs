@@ -1,7 +1,7 @@
 use std::{
     fmt::Write as _,
-    fs::OpenOptions,
-    io::{BufReader, Write as _},
+    fs::{File, OpenOptions},
+    io::{BufReader, ErrorKind, Write as _},
     path::Path,
 };
 
@@ -11,22 +11,33 @@ use pharos_proto::{
     zone::{ZoneParser, ZoneRecord},
 };
 
-pub(super) fn needs_resign(path: &Path, now: u32) -> bool {
-    let Ok(file) = std::fs::File::open(path) else {
-        return true;
-    };
+fn read(path: &Path, file: File) -> ZoneParser<BufReader<File>> {
     let root: Name = ".".parse().expect("root");
     let mut parser = ZoneParser::new(BufReader::new(file), root, path.to_string_lossy());
     parser.set_include_allowed(true);
+    parser
+}
+
+/// Whether `path` holds signatures, or cannot be read far enough to tell.
+pub(super) fn may_be_signed(path: &Path) -> bool {
+    match File::open(path) {
+        Ok(file) => {
+            read(path, file).any(|record| record.map_or(true, |record| record.rtype == Type::RRSIG))
+        }
+        Err(error) => error.kind() != ErrorKind::NotFound,
+    }
+}
+
+/// Seconds until `path` is due for re-signing: `None` if it is due now, `u32::MAX` if it has no SOA
+/// signature that ages.
+pub(super) fn due_in(path: &Path, now: u32) -> Option<u32> {
+    let file = File::open(path).ok()?;
+    let mut due = u32::MAX;
     let mut count = 0;
-    for record in parser {
-        let Ok(record) = record else {
-            return true;
-        };
+    for record in read(path, file) {
+        let record = record.ok()?;
         if record.rtype == Type::RRSIG {
-            let Some(data) = record.rdata.get(..18) else {
-                return true;
-            };
+            let data = record.rdata.get(..18)?;
             if data[..2] != Type::SOA.0.to_be_bytes() {
                 continue;
             }
@@ -34,19 +45,19 @@ pub(super) fn needs_resign(path: &Path, now: u32) -> bool {
             let inception = u32::from_be_bytes(data[12..16].try_into().unwrap());
             // RFC 6781 §4.4.2.2: Re-sign when under seven days of validity remain.
             // RFC 4034 §3.1.5; RFC 1982 §3: signature times compare and subtract modulo 2^32.
-            if !signature_valid_at(inception, expiration, now)
-                || now.wrapping_sub(inception) > 6 * 86400
-                || expiration.wrapping_sub(now) < 7 * 86400
-            {
-                return true;
+            if !signature_valid_at(inception, expiration, now) {
+                return None;
             }
+            let young = (6 * 86400_u32).checked_sub(now.wrapping_sub(inception))?;
+            let left = expiration.wrapping_sub(now).checked_sub(7 * 86400)?;
+            due = due.min(young).min(left);
         }
         count += 1;
         if count > 100 {
-            return true;
+            return None;
         }
     }
-    false
+    Some(due)
 }
 
 pub(super) fn write(directory: &Path, target: &Path, records: &[ZoneRecord]) -> Result<(), String> {
@@ -151,14 +162,14 @@ mod tests {
             let before = |seconds: u32| now.wrapping_sub(seconds);
             let after = |seconds: u32| now.wrapping_add(seconds);
             for (inception, expiration, expected) in [
-                (before(86400), after(8 * 86400), false),
-                (before(6 * 86400), after(7 * 86400), false),
-                (before(6 * 86400 + 1), after(7 * 86400), true),
-                (before(86400), after(7 * 86400 - 1), true),
-                (after(1), after(8 * 86400), true),
-                (before(7 * 86400), after(8 * 86400), true),
-                (before(86400), after(6 * 86400), true),
-                (before(2 * 86400), before(86400), true),
+                (before(86400), after(8 * 86400), Some(86400)),
+                (before(6 * 86400), after(7 * 86400), Some(0)),
+                (before(6 * 86400 + 1), after(7 * 86400), None),
+                (before(86400), after(7 * 86400 - 1), None),
+                (after(1), after(8 * 86400), None),
+                (before(7 * 86400), after(8 * 86400), None),
+                (before(86400), after(6 * 86400), None),
+                (before(2 * 86400), before(86400), None),
             ] {
                 let mut data = vec![0, 6, 13, 2, 0, 0, 0, 60];
                 data.extend_from_slice(&expiration.to_be_bytes());
@@ -173,7 +184,7 @@ mod tests {
                 };
                 write(&dir, &path, &[record]).unwrap();
                 assert_eq!(
-                    needs_resign(&path, now),
+                    due_in(&path, now),
                     expected,
                     "now {now} inception {inception} expiration {expiration}"
                 );
@@ -254,9 +265,9 @@ mod tests {
         let path = dir.join("zone");
         let row = "example.org. 60 IN A 192.0.2.1\n";
         std::fs::write(&path, row.repeat(100)).unwrap();
-        assert!(!needs_resign(&path, 1_600_000_000));
+        assert_eq!(due_in(&path, 1_600_000_000), Some(u32::MAX));
         std::fs::write(&path, row.repeat(101)).unwrap();
-        assert!(needs_resign(&path, 1_600_000_000));
+        assert_eq!(due_in(&path, 1_600_000_000), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
