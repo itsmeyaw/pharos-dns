@@ -15,7 +15,7 @@ use hyper::{
     client::conn::{http1, http2},
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use pharos_proto::{Message, Type};
+use pharos_proto::Message;
 use pharos_server::{
     doh,
     pool::{MESSAGE_CAPACITY, Stash},
@@ -23,7 +23,10 @@ use pharos_server::{
 };
 use tokio::time::{timeout, timeout_at};
 
-use super::{Error, Exchange, Proxy, Tls, Transport, connect_tcp, opt_rdata_range, sanitize_edns};
+use super::{
+    Error, Exchange, Proxy, Tls, Transport, connect_tcp, has_transaction_security, opt_rdata_range,
+    sanitize_edns,
+};
 
 /// How an Upstream's DNS-over-HTTPS requests are made and its server verified.
 #[derive(Clone, Debug)]
@@ -401,11 +404,8 @@ impl Proxy {
             return Err(Error::InvalidRequest);
         }
         response[..query.len()].copy_from_slice(query);
-        let outgoing_len = if message
-            .additionals()
-            .any(|record| record.rtype == Type::TSIG)
-        {
-            // RFC 8945 §5.5: Keep signed Queries unchanged.
+        let outgoing_len = if has_transaction_security(&message) {
+            // RFC 8945 §5.5, RFC 2931 §3.1: Keep signed Queries unchanged.
             query.len()
         } else {
             // RFC 8484 §4.1: DoH clients use Message ID 0 so identical Queries are cacheable.
@@ -413,7 +413,7 @@ impl Proxy {
             let opt_range = opt_rdata_range(&message, query);
             sanitize_edns(response, query.len(), Transport::Https, false, opt_range)
         };
-        let cached = self.https_pool.checkout(self.expire, self.max_age);
+        let cached = self.idle.https.checkout(self.expire, self.max_age);
         let mut reused = cached.is_some();
         if let Some(metrics) = &self.metrics
             && let Some(cache) = &metrics.cache[Transport::Https.index()]
@@ -428,14 +428,14 @@ impl Proxy {
             Some(connection) => connection,
             None => {
                 // RFC 9113 §9.1: a burst of cold Queries shares the connection the first one opens.
-                let _dialing = self.https_pool.dial.lock().await;
-                if let Some(connection) = self.https_pool.checkout(self.expire, self.max_age) {
+                let _dialing = self.idle.https.dial.lock().await;
+                if let Some(connection) = self.idle.https.checkout(self.expire, self.max_age) {
                     reused = true;
                     connection
                 } else {
                     let connection = self.dial_https(https, tls_connect_deadline).await?;
                     if let Sender::H2(sender) = &connection.sender {
-                        let mut slot = lock(&self.https_pool.h2);
+                        let mut slot = lock(&self.idle.https.h2);
                         // `stop` clears the pool after setting the flag, so a check under the lock leaves no stray connection.
                         if !self.stopped.load(Ordering::Acquire) {
                             *slot = Some(Connection {
@@ -448,7 +448,7 @@ impl Proxy {
                 }
             }
         };
-        let mut body = self.https_pool.body();
+        let mut body = self.idle.https.body();
         let request = https
             .endpoint
             .as_ref()
@@ -477,7 +477,7 @@ impl Proxy {
             transport: Transport::Https,
         };
         if !connection.sender.is_h2() {
-            let mut idle = lock(&self.https_pool.h1);
+            let mut idle = lock(&self.idle.https.h1);
             if !self.stopped.load(Ordering::Acquire)
                 && (self.max_idle_conns == 0 || idle.len() < self.max_idle_conns)
             {

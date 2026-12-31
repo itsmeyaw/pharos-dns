@@ -14,6 +14,12 @@ use std::sync::{
 };
 use tokio::net::UdpSocket;
 
+// RFC 2931 §3.1: a SIG(0) is a SIG RR with Type Covered 0, here a root signer and four signature octets.
+const SIG0: [u8; 34] = [
+    0, 0, 24, 0, 255, 0, 0, 0, 0, 0, 23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1,
+];
+
 const QUERY: &[u8] = b"\x12\x34\x01\x00\x00\x01\0\0\0\0\0\0\x03www\x07example\x03com\0\0\x01\0\x01";
 
 async fn run(chain: &Chain) -> (Outcome, Vec<u8>, Option<String>) {
@@ -620,8 +626,157 @@ async fn unsigned_query_clears_ad_from_spoofed_tsig_response() {
 
     assert_eq!(outcome, Outcome::Response);
     // RFC 4035 §4.6: An upstream TSIG cannot authenticate an unsigned client Query.
-    assert!(!Message::parse(&response).unwrap().ad());
+    let answer = Message::parse(&response).unwrap();
+    assert!(!answer.ad());
+    // RFC 8945 §5.3.1: clearing AD breaks the MAC, so the TSIG does not stay behind.
+    assert!(
+        answer
+            .additionals()
+            .all(|record| record.rtype != Type::TSIG)
+    );
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn tsig_responses_pass_through_unchanged() {
+    // Signed Query with AD from upstream, then unsigned Query without AD: neither is rewritten.
+    for (signed_query, ad) in [(true, 0x20), (false, 0)] {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = upstream.local_addr().unwrap();
+        let key = TsigKey::new(
+            "unshared.example.".parse().unwrap(),
+            TsigAlgorithm::Sha256,
+            b"secret",
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut query = named_query("example.org.");
+        if signed_query {
+            key.sign(&mut query, now, 300, None).unwrap();
+        }
+        let task = tokio::spawn(async move {
+            let mut wire = [0; 512];
+            let (len, peer) = upstream.recv_from(&mut wire).await.unwrap();
+            let request = Message::parse(&wire[..len]).unwrap();
+            let question = request.questions().next().unwrap();
+            let mut reply = Vec::with_capacity(512);
+            let mut builder = MessageBuilder::new(&mut reply, 512, request.id(), 0x0180).unwrap();
+            builder
+                .question(question.name, question.qtype, question.qclass)
+                .unwrap();
+            // Mixed TTLs: normalizing them would break the MAC.
+            for (ttl, last) in [(60, 1), (30, 2)] {
+                builder
+                    .record(
+                        Section::Answer,
+                        question.name,
+                        Type::A,
+                        Class::IN,
+                        ttl,
+                        &[192, 0, 2, last],
+                    )
+                    .unwrap();
+            }
+            let _ = builder.finish();
+            reply[3] |= ad;
+            // Only the bytes matter here, so sign as a Query and set QR afterwards.
+            key.sign(&mut reply, now, 300, None).unwrap();
+            reply[2] |= 0x80;
+            upstream.send_to(&reply, peer).await.unwrap();
+            reply
+        });
+        let chain = chain(&format!(".:0 {{\n forward . {address}\n}}"));
+
+        let (outcome, response, _) = run_query(&chain, &query).await;
+
+        assert_eq!(outcome, Outcome::Response);
+        // RFC 8945 §5.5: the Message reaches the client as the Upstream signed it.
+        assert_eq!(response[2..], task.await.unwrap()[2..], "{signed_query}");
+    }
+}
+
+#[tokio::test]
+async fn sig0_exchange_passes_through_unchanged() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = upstream.local_addr().unwrap();
+    let mut query = named_query("example.org.");
+    query[11] += 1;
+    query.extend_from_slice(&SIG0);
+    let expected = query.clone();
+    let task = tokio::spawn(async move {
+        let mut wire = [0; 512];
+        let (len, peer) = upstream.recv_from(&mut wire).await.unwrap();
+        // RFC 2931 §3.1: the signature covers the ID and every option.
+        assert_eq!(wire[..len], expected);
+        let request = Message::parse(&wire[..len]).unwrap();
+        let question = request.questions().next().unwrap();
+        let mut reply = Vec::with_capacity(512);
+        let mut builder = MessageBuilder::new(&mut reply, 512, request.id(), 0x8180).unwrap();
+        builder
+            .question(question.name, question.qtype, question.qclass)
+            .unwrap();
+        // Mixed TTLs: normalizing them would break the signature.
+        for (ttl, last) in [(60, 1), (30, 2)] {
+            builder
+                .record(
+                    Section::Answer,
+                    question.name,
+                    Type::A,
+                    Class::IN,
+                    ttl,
+                    &[192, 0, 2, last],
+                )
+                .unwrap();
+        }
+        let _ = builder.finish();
+        reply[3] |= 0x20;
+        reply[11] += 1;
+        reply.extend_from_slice(&SIG0);
+        upstream.send_to(&reply, peer).await.unwrap();
+        reply
+    });
+    let chain = chain(&format!(".:0 {{\n forward . {address}\n}}"));
+
+    let (outcome, response, _) = run_query(&chain, &query).await;
+
+    assert_eq!(outcome, Outcome::Response);
+    assert_eq!(response, task.await.unwrap());
+}
+
+#[tokio::test]
+async fn client_cookie_is_not_forwarded_to_upstreams() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = upstream.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut wire = [0; 512];
+        let (len, peer) = upstream.recv_from(&mut wire).await.unwrap();
+        let options: Vec<_> = Message::parse(&wire[..len])
+            .unwrap()
+            .opt()
+            .unwrap()
+            .options()
+            .iter()
+            .map(|option| option.code())
+            .collect();
+        wire[2] |= 0x80;
+        upstream.send_to(&wire[..len], peer).await.unwrap();
+        options
+    });
+    let chain = chain(&format!(".:0 {{\n forward . {address}\n}}"));
+    let mut query = QUERY.to_vec();
+    query[11] = 1;
+    // OPT with an 8-octet COOKIE (10) and an empty NSID (3).
+    query.extend_from_slice(&[
+        0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 16, 0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0, 3, 0, 0,
+    ]);
+
+    let (outcome, _, _) = run_query(&chain, &query).await;
+
+    assert_eq!(outcome, Outcome::Response);
+    // RFC 7873 §4.1: a Client Cookie is never shared between server addresses.
+    assert_eq!(task.await.unwrap(), [3]);
 }
 
 #[tokio::test]

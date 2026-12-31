@@ -20,7 +20,8 @@ pub mod health;
 pub use health::{Health, HealthConfig};
 
 use pharos_proto::{
-    ClientSubnet, EdnsOption, EdnsOptions, Message, MessageError, NameError, NameRef, Rcode, Type,
+    ClientSubnet, EdnsOption, EdnsOptions, Message, MessageError, NameError, NameRef, Rcode,
+    Record, Type,
 };
 use pharos_server::{
     metrics::{ProxyConnectionCache, ProxyMetrics, ProxyRequestDuration, Registry},
@@ -34,14 +35,15 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     net::{TcpSocket, TcpStream, UdpSocket},
-    time::{timeout, timeout_at},
+    task::AbortHandle,
+    time::{sleep, timeout, timeout_at},
 };
 
 const SHARDS: usize = 32;
@@ -50,6 +52,8 @@ thread_local! { static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed)
 // RFC 7766 §6.2.3: Expire idle DNS-over-TCP sessions after a bounded interval.
 const EXPIRE: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
+// A floor for the idle timer, so a zero `expire` cannot spin it.
+const SWEEP_FLOOR: Duration = Duration::from_millis(100);
 thread_local! { static RRSET_SCRATCH: RefCell<Vec<RecordIndex>> = const { RefCell::new(Vec::new()) }; }
 // RFC 5452 §9.2: limit how many Queries share one unpredictable UDP source port.
 const UDP_MAX_USES: u32 = 8;
@@ -266,19 +270,73 @@ pub(crate) fn same_questions(request: &Message<'_>, answer: &Message<'_>) -> boo
             .all(|(a, b)| a.name == b.name && a.qtype == b.qtype && a.qclass == b.qclass)
 }
 
+// RFC 8945 §5.1 and RFC 2931 §3.1: both are Additional records; SIG(0) is a SIG with Type Covered 0.
+fn is_signature(record: &Record<'_>) -> bool {
+    record.rtype == Type::TSIG || record.rtype == Type::SIG && record.rdata.starts_with(&[0, 0])
+}
+
 /// Whether TSIG or SIG(0) covers the Message's octets, so they must not change.
 pub(crate) fn has_transaction_security(message: &Message<'_>) -> bool {
-    // RFC 8945 §5.1 and RFC 2931 §3.1: both are Additional records; SIG(0) is a SIG with Type Covered 0.
-    message.additionals().any(|record| {
-        record.rtype == Type::TSIG || record.rtype == Type::SIG && record.rdata.starts_with(&[0, 0])
-    })
+    message.additionals().any(|record| is_signature(&record))
+}
+
+/// Whether the Query asks for a zone transfer, whose Response is a sequence of Messages.
+pub(crate) fn is_transfer(request: &Message<'_>) -> bool {
+    request.question_count() == 1
+        && request
+            .questions()
+            .any(|question| matches!(question.qtype, Type::AXFR | Type::IXFR))
+}
+
+/// Whether sending `request` over DoQ would break its signature.
+pub(crate) fn doq_breaks_signature(request: &Message<'_>) -> bool {
+    // RFC 9250 §4.2.1, RFC 2931 §3.1: the zero Message ID breaks a SIG(0).
+    // RFC 9250 §5.5.2, RFC 8945 §5.5: DoQ forbids edns-tcp-keepalive, which a signed Query cannot lose.
+    request
+        .additionals()
+        .any(|record| record.rtype == Type::SIG && is_signature(&record))
+        || has_keepalive(request) && has_transaction_security(request)
+}
+
+pub(crate) fn should_preserve_signed_response(query_signed: bool, response: &Message<'_>) -> bool {
+    // RFC 8945 §5.5, RFC 2931 §3.1: Preserve a signed Response only for a signed forwarded Query.
+    query_signed && has_transaction_security(response)
+}
+
+// The offset of a Response's final TSIG RR.
+pub(crate) fn final_tsig(response: &Message<'_>) -> Option<usize> {
+    // RFC 8945 §5.1: the TSIG RR is the last record of the Additional section.
+    response
+        .additionals()
+        .last()
+        .filter(|record| record.rtype == Type::TSIG)
+        .map(|record| record.name.offset())
+}
+
+// RFC 4035 §4.6: Ignore AD from an upstream without a secure channel.
+// RFC 8945 §5.3.1: clearing it breaks a TSIG MAC, so a TSIG the client cannot verify goes with it.
+pub(crate) fn clear_ad(response: &mut Vec<u8>, tsig: Option<usize>) {
+    response[3] &= !0x20;
+    if let Some(start) = tsig {
+        let additionals = u16::from_be_bytes([response[10], response[11]]) - 1;
+        response[10..12].copy_from_slice(&additionals.to_be_bytes());
+        response.truncate(start);
+    }
+}
+
+fn has_keepalive(message: &Message<'_>) -> bool {
+    message
+        .opt()
+        .into_iter()
+        .flat_map(|opt| opt.options().iter())
+        .any(|option| matches!(option, EdnsOption::TcpKeepalive(_)))
 }
 
 pub(crate) fn has_unsigned_ecs_message(message: &Message<'_>) -> bool {
     // RFC 7871 §6 and RFC 8945 §5.5: Detect rewritable ECS in one Additional scan.
     let mut has_ecs = false;
     for record in message.additionals() {
-        if record.rtype == Type::TSIG {
+        if is_signature(&record) {
             return false;
         }
         if record.rtype == Type::OPT {
@@ -375,6 +433,15 @@ fn compare_names(left: NameRef<'_>, right: NameRef<'_>) -> std::cmp::Ordering {
     }
 }
 
+/// The type whose RRset `rtype` shares a TTL with: for an RRSIG, the type it covers.
+pub(crate) fn ttl_type(rtype: Type, rdata: &[u8]) -> Type {
+    // RFC 4034 §3 and RFC 4035 §2.2: an RRSIG takes the TTL of the RRset it covers, per covered type.
+    match rdata {
+        [high, low, ..] if rtype == Type::RRSIG => Type(u16::from_be_bytes([*high, *low])),
+        _ => rtype,
+    }
+}
+
 fn rrsets_ttl_normalization(message: &Message<'_>, wire: &[u8]) -> Result<TtlNormalization, ()> {
     // RFC 2181 §5.2: Treat each RRset's TTLs as its lowest received TTL.
     let mut ordinary = message
@@ -382,7 +449,8 @@ fn rrsets_ttl_normalization(message: &Message<'_>, wire: &[u8]) -> Result<TtlNor
         .chain(message.authorities())
         .chain(message.additionals())
         .filter(|record| !matches!(record.rtype, Type::OPT | Type::TSIG));
-    if ordinary.next().is_none() || ordinary.next().is_none() {
+    // RFC 8945 §5.5, RFC 2931 §3.1: A TTL edit would break the signature of a signed Response.
+    if ordinary.next().is_none() || ordinary.next().is_none() || has_transaction_security(message) {
         return Ok(TtlNormalization {
             records: 0,
             changed: false,
@@ -409,7 +477,7 @@ fn rrsets_ttl_normalization(message: &Message<'_>, wire: &[u8]) -> Result<TtlNor
                     ttl: record.ttl,
                     name_offset,
                     ttl_offset,
-                    rtype: record.rtype.0,
+                    rtype: ttl_type(record.rtype, record.rdata).0,
                     class: record.class.0,
                 });
             }
@@ -530,6 +598,11 @@ pub(crate) fn sanitize_edns(
             read += option_len;
             continue;
         }
+        if code == 10 {
+            // RFC 7873 §4.1: A Client Cookie differs per server address, so the client's stays on its own hop.
+            read += option_len;
+            continue;
+        }
         if code == 8 && remove_ecs {
             // RFC 7871 §7.1.3: Retry REFUSED Queries without ECS.
             read += option_len;
@@ -611,24 +684,59 @@ impl Socket {
     }
 }
 
+/// An Upstream's idle connections, shared with the timer that expires them.
+struct Idle {
+    shards: [[Mutex<VecDeque<Cached>>; SHARDS]; Transport::SOCKETS],
+    count: [AtomicUsize; Transport::SOCKETS],
+    https: doh::Pool,
+}
+
+impl Idle {
+    fn expire(&self, expire: Duration, max_age: Duration) {
+        for (shards, count) in self.shards.iter().zip(&self.count) {
+            if count.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            for shard in shards {
+                let mut queue = shard.lock().unwrap();
+                let before = queue.len();
+                queue.retain(|conn| {
+                    conn.used.elapsed() <= expire
+                        && (max_age.is_zero() || conn.created.elapsed() <= max_age)
+                });
+                count.fetch_sub(before - queue.len(), Ordering::Relaxed);
+            }
+        }
+        self.https.retain(expire, max_age);
+    }
+
+    fn clear(&self) {
+        for (shards, count) in self.shards.iter().zip(&self.count) {
+            for shard in shards {
+                let mut queue = shard.lock().unwrap();
+                count.fetch_sub(queue.len(), Ordering::Relaxed);
+                queue.clear();
+            }
+        }
+        self.https.clear();
+    }
+}
+
 pub struct Proxy {
     address: SocketAddr,
-    shards: [[Mutex<VecDeque<Cached>>; SHARDS]; Transport::SOCKETS],
+    idle: Arc<Idle>,
+    sweeper: OnceLock<AbortHandle>,
     expire: Duration,
     max_age: Duration,
     max_idle_conns: usize,
     udp_max_uses: u32,
-    idle: [AtomicUsize; Transport::SOCKETS],
     stopped: AtomicBool,
-    started: Instant,
-    next_sweep: AtomicU64,
     read_timeout: Duration,
     average_dial_nanos: AtomicI64,
     source_address: Option<IpAddr>,
     tls: Option<Tls>,
     quic: Option<Arc<Doq>>,
     https: Option<Https>,
-    https_pool: doh::Pool,
     metrics: Option<Metrics>,
     health: Health,
 }
@@ -645,22 +753,25 @@ impl Proxy {
     pub fn new(address: SocketAddr) -> Self {
         Self {
             address,
-            shards: std::array::from_fn(|_| std::array::from_fn(|_| Mutex::new(VecDeque::new()))),
+            idle: Arc::new(Idle {
+                shards: std::array::from_fn(|_| {
+                    std::array::from_fn(|_| Mutex::new(VecDeque::new()))
+                }),
+                count: std::array::from_fn(|_| AtomicUsize::new(0)),
+                https: doh::Pool::default(),
+            }),
+            sweeper: OnceLock::new(),
             expire: EXPIRE,
             max_age: Duration::ZERO,
             max_idle_conns: 0,
             udp_max_uses: UDP_MAX_USES,
-            idle: std::array::from_fn(|_| AtomicUsize::new(0)),
             stopped: AtomicBool::new(false),
-            started: Instant::now(),
-            next_sweep: AtomicU64::new(EXPIRE.as_nanos() as u64),
             read_timeout: READ_TIMEOUT,
             average_dial_nanos: AtomicI64::new(15_000_000_000),
             source_address: None,
             tls: None,
             quic: None,
             https: None,
-            https_pool: doh::Pool::default(),
             metrics: None,
             health: Health::new(address, 2),
         }
@@ -677,50 +788,32 @@ impl Proxy {
         if let Some(doq) = &self.quic {
             doq.set_expire(expire);
         }
-        self.next_sweep
-            .store(self.sweep_deadline(), Ordering::Relaxed);
+        self.restart_sweeper();
     }
 
-    fn sweep_deadline(&self) -> u64 {
-        self.started
-            .elapsed()
-            .as_nanos()
-            .saturating_add(self.expire.as_nanos())
-            .min(u128::from(u64::MAX)) as u64
+    // RFC 7766 §6.2.3: Close idle connections on a timer, not only when another Query arrives.
+    fn start_sweeper(&self) {
+        self.sweeper.get_or_init(|| {
+            let idle = Arc::downgrade(&self.idle);
+            let (expire, max_age) = (self.expire, self.max_age);
+            // shortcut: one tick per `expire`, so a connection lives up to twice that, as with CoreDNS's ticker; tick faster if that is too long.
+            tokio::spawn(async move {
+                loop {
+                    sleep(expire.max(SWEEP_FLOOR)).await;
+                    // The Proxy is gone: stop ticking.
+                    let Some(idle) = idle.upgrade() else { return };
+                    idle.expire(expire, max_age);
+                }
+            })
+            .abort_handle()
+        });
     }
 
-    fn sweep(&self) {
-        let now = self.started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-        let next = self.next_sweep.load(Ordering::Relaxed);
-        if now < next
-            || self
-                .next_sweep
-                .compare_exchange(
-                    next,
-                    self.sweep_deadline(),
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                )
-                .is_err()
-        {
-            return;
+    // The next exchange starts a timer with the new settings.
+    fn restart_sweeper(&mut self) {
+        if let Some(sweeper) = self.sweeper.take() {
+            sweeper.abort();
         }
-        // shortcut: without traffic expired sockets remain until stop; add a timer if idle cleanup is required.
-        for (protocol, shard) in self
-            .shards
-            .iter()
-            .enumerate()
-            .flat_map(|(p, s)| s.iter().map(move |s| (p, s)))
-        {
-            let mut queue = shard.lock().unwrap();
-            let before = queue.len();
-            queue.retain(|conn| {
-                conn.used.elapsed() <= self.expire
-                    && (self.max_age.is_zero() || conn.created.elapsed() <= self.max_age)
-            });
-            self.idle[protocol].fetch_sub(before - queue.len(), Ordering::Relaxed);
-        }
-        self.https_pool.retain(self.expire, self.max_age);
     }
 
     /// Stop probes and close all idle Upstream connections.
@@ -730,17 +823,10 @@ impl Proxy {
         if let Some(doq) = &self.quic {
             doq.stop();
         }
-        for (protocol, shard) in self
-            .shards
-            .iter()
-            .enumerate()
-            .flat_map(|(p, s)| s.iter().map(move |s| (p, s)))
-        {
-            let mut queue = shard.lock().unwrap();
-            self.idle[protocol].fetch_sub(queue.len(), Ordering::Relaxed);
-            queue.clear();
+        if let Some(sweeper) = self.sweeper.get() {
+            sweeper.abort();
         }
-        self.https_pool.clear();
+        self.idle.clear();
     }
 
     /// Limit idle connections per Transport for this Upstream; zero means unlimited.
@@ -759,6 +845,7 @@ impl Proxy {
         if let Some(doq) = &self.quic {
             doq.set_max_age(max_age);
         }
+        self.restart_sweeper();
     }
 
     /// Set the Response read timeout (two seconds by default).
@@ -879,13 +966,7 @@ impl Proxy {
         if source == self.source_address {
             return;
         }
-        for shard in self.shards.iter_mut().flatten() {
-            shard.get_mut().unwrap().clear();
-        }
-        for idle in &self.idle {
-            idle.store(0, Ordering::Relaxed);
-        }
-        self.https_pool.clear();
+        self.idle.clear();
         self.source_address = source;
         if let Some(doq) = &self.quic {
             doq.set_source_address(source);
@@ -950,6 +1031,11 @@ impl Proxy {
     pub fn down(&self) -> bool {
         self.health.down()
     }
+
+    /// Whether this Upstream is reached over DoQ.
+    pub(crate) fn uses_quic(&self) -> bool {
+        self.quic.is_some()
+    }
     pub async fn exchange(
         &self,
         query: &[u8],
@@ -960,7 +1046,6 @@ impl Proxy {
         if self.stopped.load(Ordering::Acquire) {
             return Err(Error::Stopped);
         }
-        self.sweep();
         if let Some(doq) = &self.quic {
             // CoreDNS v1.15.0 plugin/pkg/proxy/connect.go Connect: a DoQ Upstream always uses DoQ.
             let result = self.exchange_quic(doq, query, response).await;
@@ -969,6 +1054,7 @@ impl Proxy {
             }
             return result;
         }
+        self.start_sweeper();
         // RFC 7766 §5: DNS forwarders must support both UDP and TCP transport.
         // CoreDNS v1.15.0 plugin/pkg/proxy/connect.go: a TLS-configured Upstream always uses TLS.
         // RFC 5625 §4.4.1: Forward an incoming TCP query upstream over TCP.
@@ -991,8 +1077,8 @@ impl Proxy {
         // RFC 9520 §3.1: Retry a truncated UDP response over TCP to the same server.
         // RFC 7766 §4: Retry truncated UDP responses over TCP.
         let result = match result {
-            Ok(_result)
-                if selected == Transport::Udp
+            Ok(exchange)
+                if exchange.transport == Transport::Udp
                     && options.prefer_udp
                     && !options.force_tcp
                     && response[2] & 0x02 != 0 =>
@@ -1058,7 +1144,12 @@ impl Proxy {
             // RFC 5452 §4.2: Response Question must match the outstanding Query.
             // RFC 7766 §7: Match the Response Question to the outstanding Query.
             // RFC 1035 §7.3: Discard query packets when responses are expected.
-            if !answer.qr() || !same_questions(request, &answer) || !same_ecs(request, &answer) {
+            // RFC 1035 §4.1.1: a Response carries the OPCODE of its Query.
+            if !answer.qr()
+                || answer.opcode() != request.opcode()
+                || !same_questions(request, &answer)
+                || !same_ecs(request, &answer)
+            {
                 return Err(Error::Mismatch(length));
             }
             let ttl_normalization = rrsets_ttl_normalization(&answer, &response[..length])
@@ -1094,14 +1185,24 @@ impl Proxy {
         if query.len() > response.len() || query.len() > u16::MAX as usize {
             return Err(Error::InvalidRequest);
         }
+        // RFC 8945 §5.5: forward messages with unshared TSIG keys unchanged.
+        // RFC 5625 §4.5: Forward TSIG-signed Queries unchanged (RFC 2845 §4.7).
+        // RFC 2931 §3.1: a SIG(0) covers the whole Query too.
+        let signed = has_transaction_security(&request);
+        // RFC 7828 §3.2.1: no edns-tcp-keepalive over UDP; the option of a signed Query cannot be removed, so it takes TCP.
+        let transport = if signed && transport == Transport::Udp && has_keepalive(&request) {
+            Transport::Tcp
+        } else {
+            transport
+        };
         let protocol = transport.index();
         let shard = SHARD.with(|index| *index);
         let cached = {
-            let mut queue = self.shards[protocol][shard].lock().unwrap();
+            let mut queue = self.idle.shards[protocol][shard].lock().unwrap();
             loop {
                 match queue.pop_front() {
                     Some(cached) => {
-                        self.idle[protocol].fetch_sub(1, Ordering::Relaxed);
+                        self.idle.count[protocol].fetch_sub(1, Ordering::Relaxed);
                         // RFC 7828 §3: Expire pooled connections by time spent idle.
                         if cached.used.elapsed() <= self.expire
                             && (self.max_age.is_zero() || cached.created.elapsed() <= self.max_age)
@@ -1136,13 +1237,8 @@ impl Proxy {
             )
         };
         let mut id = [0; 2];
-        // RFC 8945 §5.5: forward messages with unshared TSIG keys unchanged.
-        // RFC 5625 §4.5: Forward TSIG-signed Queries unchanged (RFC 2845 §4.7).
-        let signed = request
-            .additionals()
-            .any(|record| record.rtype == Type::TSIG);
         if signed {
-            // RFC 8945 §5.5: Keep signed Queries unchanged; shortcut: skip EDNS edits until TSIG re-signing exists.
+            // RFC 8945 §5.5, RFC 2931 §3.1: Keep signed Queries unchanged; shortcut: skip EDNS edits until TSIG re-signing exists.
             id.copy_from_slice(&query[..2]);
         } else {
             // RFC 5452 §9.2: outgoing queries use unpredictable IDs.
@@ -1204,11 +1300,11 @@ impl Proxy {
             (Transport::Tcp | Transport::Tls | Transport::Https | Transport::Quic, max) => max,
         };
         if !spent {
-            let mut queue = self.shards[protocol][shard].lock().unwrap();
+            let mut queue = self.idle.shards[protocol][shard].lock().unwrap();
             // RFC 7828 §3.2.2: TIMEOUT zero forbids reusing this TCP connection.
             if (transport == Transport::Udp || !close_after)
                 && !self.stopped.load(Ordering::Acquire)
-                && self.idle[protocol]
+                && self.idle.count[protocol]
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                         (max_idle == 0 || count < max_idle).then(|| count + 1)
                     })
@@ -1243,18 +1339,22 @@ impl Proxy {
             return Err(Error::InvalidRequest);
         }
         // CoreDNS v1.15.0 plugin/pkg/proxy/doq.go exchange: zone transfers need a multi-message Response DoQ here lacks.
-        if request.question_count() == 1
-            && request
-                .questions()
-                .any(|question| matches!(question.qtype, Type::AXFR | Type::IXFR))
-        {
+        if is_transfer(&request) || doq_breaks_signature(&request) {
             return Err(Error::UnsupportedRequest);
         }
+        // RFC 8945 §4.2: TSIG carries the Original ID, so its MAC survives the zero ID but no other edit.
+        let tsig = request
+            .additionals()
+            .any(|record| record.rtype == Type::TSIG);
         response[..query.len()].copy_from_slice(query);
         // RFC 9250 §4.2.1: the DoQ Message ID is zero.
         response[..2].fill(0);
-        let opt_range = opt_rdata_range(&request, query);
-        let outgoing_len = sanitize_edns(response, query.len(), Transport::Quic, false, opt_range);
+        let outgoing_len = if tsig {
+            query.len()
+        } else {
+            let opt_range = opt_rdata_range(&request, query);
+            sanitize_edns(response, query.len(), Transport::Quic, false, opt_range)
+        };
         let reply = doq.exchange(response, outgoing_len, None).await?;
         let (length, _) =
             self.finish_response(&request, query, response, reply.len, Transport::Quic, start)?;

@@ -286,6 +286,7 @@ pub(super) fn parse(cursor: &mut Cursor<'_>, root: Option<&Path>) -> Result<Conf
         }
         // RFC 7858 §3.1: DoT uses TCP port 853; RFC 9250 §4.1.1: DoQ uses UDP port 853; RFC 8484 §3: DoH uses the https port 443; unless the Upstream names another.
         // RFC 9103 §7.3: XoT upstream connections default to port 853.
+        // RFC 7858 §3.1 and RFC 9250 §4.1.1 forbid port 53 here; a named port 53 is kept because CoreDNS accepts it (ADR 0003).
         let default_port = match scheme {
             "tls" | "quic" => 853,
             "https" => 443,

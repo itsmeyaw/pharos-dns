@@ -108,14 +108,20 @@ fn lookup_chain(
         stream.read_exact(&mut frame_len)?;
         let response_len = usize::from(u16::from_be_bytes(frame_len));
         stream.read_exact(&mut wire[..response_len])?;
+        // RFC 2181 §9: Ignore a Response still truncated over TCP rather than use its partial data.
+        if response_len >= 4 && wire[2] & 0x02 != 0 {
+            return Err(io::Error::other("resolver response is truncated over TCP"));
+        }
         response_len
     } else {
         len
     };
     let response = Message::parse(&wire[..response_len]).map_err(io::Error::other)?;
     // RFC 5452 §4.2: Match response ID, QR, and Question before accepting data.
+    // RFC 1035 §4.1.1: and the OPCODE of the Query.
     if response.id() != id
         || !response.qr()
+        || response.opcode() != pharos_proto::Opcode::QUERY
         || response.question_count() != 1
         || !response.questions().all(|question| {
             question.name == question_name
