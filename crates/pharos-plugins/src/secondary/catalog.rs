@@ -182,9 +182,18 @@ pub(super) fn apply(shared: &Arc<Shared>, source: &SecondaryZone, catalog: Catal
             }
             // RFC 9432 §4.3.1: Migrate only if old catalog's current coo points here.
             if owner != origin {
-                let source_member = state.catalogs.get(owner).and_then(|catalog| {
-                    catalog.members.iter().find(|item| item.zone == member.zone)
+                // RFC 9432 §5.1: Expired catalog zones lose catalog meaning until refreshed.
+                let fresh = zones.iter().any(|zone| {
+                    zone.config.apex == *owner && !zone.expired.load(Ordering::Relaxed)
                 });
+                let source_member =
+                    state
+                        .catalogs
+                        .get(owner)
+                        .filter(|_| fresh)
+                        .and_then(|catalog| {
+                            catalog.members.iter().find(|item| item.zone == member.zone)
+                        });
                 if !source_member.is_some_and(|item| item.coo.as_ref() == Some(origin)) {
                     continue;
                 }
@@ -206,9 +215,7 @@ pub(super) fn apply(shared: &Arc<Shared>, source: &SecondaryZone, catalog: Catal
             limits: source.config.limits,
         }));
         if let Some(old) = preserve {
-            zone.current.store(old.current.load_full());
-            zone.expired
-                .store(old.expired.load(Ordering::Relaxed), Ordering::Relaxed);
+            update::preserve(&old, &zone);
         }
         state
             .dynamic
@@ -252,7 +259,7 @@ pub(super) fn apply(shared: &Arc<Shared>, source: &SecondaryZone, catalog: Catal
 }
 
 pub(super) fn invalidate(shared: &Shared, source: &SecondaryZone) {
-    // RFC 9432 §5.1: A broken or expired catalog cannot authorize member changes.
+    // RFC 9432 §5.1: A broken catalog cannot authorize member changes.
     shared
         .catalogs
         .lock()

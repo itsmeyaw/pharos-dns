@@ -14,7 +14,12 @@ impl Transferer for Secondary {
         }) else {
             return Ok(None);
         };
-        let snapshot = zone.current.load_full().ok_or(Error::InvalidQuery)?;
+        // RFC 1034 §4.3.5: an expired copy is obsolete, so it is not transferred onwards.
+        let snapshot = zone
+            .current
+            .load_full()
+            .filter(|_| !zone.expired.load(Ordering::Relaxed))
+            .ok_or(Error::InvalidQuery)?;
         // RFC 1995 §4: Delegate IXFR response generation to the Zone snapshot.
         Ok(Some(snapshot.transfer(request)?))
     }
