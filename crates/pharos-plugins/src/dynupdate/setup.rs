@@ -30,11 +30,13 @@ impl Config {
     }
 
     // RFC 3007 §3.1: Match update permissions by principal, owner name, and RR type.
+    // RFC 7344 §4: a parent changes the DS from CDS/CDNSKEY, so a rule must name them, not `*`.
     pub(super) fn allows(&self, key: &Name, owner: &Name, kind: Type) -> bool {
         self.permissions.iter().any(|rule| {
             &rule.key == key
                 && rule.owner.as_ref().is_none_or(|name| name == owner)
-                && (rule.all_types || rule.types.contains(&kind))
+                && (rule.all_types && !matches!(kind, Type::CDS | Type::CDNSKEY)
+                    || rule.types.contains(&kind))
         })
     }
 }
@@ -42,6 +44,8 @@ impl Config {
 // RFC 3007 §3.1.1: Dynamic UPDATE must not create, modify, or delete NXT records.
 // RFC 7208 §14.1: SPF rejection is UPDATE-only; seed Zones may retain legacy type 99.
 // RFC 3007 §5: Dynamic UPDATE refuses KEY records, or a principal could masquerade as the owner.
+// RFC 7344 §§3.1-3.2: CDS and CDNSKEY are ordinary data the child publishes, so they are accepted.
+// RFC 9615 §2: they are not limited to the apex; signaling names below it publish them too.
 pub(super) fn unsupported(kind: Type) -> bool {
     matches!(
         kind,
@@ -55,8 +59,6 @@ pub(super) fn unsupported(kind: Type) -> bool {
             | Type::NSEC3
             | Type::NSEC3PARAM
             | Type::TALINK
-            | Type::CDS
-            | Type::CDNSKEY
             | Type::ZONEMD
             | Type::TA
             | Type::DLV

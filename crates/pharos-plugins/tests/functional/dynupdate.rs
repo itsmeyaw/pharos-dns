@@ -222,7 +222,7 @@ async fn serves_seed_zone() {
 }
 
 #[tokio::test]
-async fn empty_a_update_matches_coredns() {
+async fn empty_a_update_is_formerr() {
     let seed = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/file/example.zone"
@@ -270,7 +270,8 @@ async fn empty_a_update_matches_coredns() {
         max_response_size: 512,
     };
     assert_eq!(configured[0].config.serve(&mut cx).await, Outcome::Response);
-    assert_eq!(Message::parse(&response).unwrap().rcode(), Rcode::NOERROR);
+    // RFC 1035 §3.4.1: A RDATA is a 32-bit address, so none is malformed.
+    assert_eq!(Message::parse(&response).unwrap().rcode(), Rcode::FORMERR);
 }
 
 #[tokio::test]
@@ -851,5 +852,301 @@ async fn coredns_external_cname_uses_self_lookup() {
         [192, 0, 2, 88]
     );
     drop(server);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+async fn exchange(chain: &Chain, wire: &[u8], signed: bool) -> (Rcode, Vec<Vec<u8>>) {
+    let domain: Name = "example.org.".parse().unwrap();
+    let key: Name = "key.example.org.".parse().unwrap();
+    let mut response = Vec::with_capacity(4096);
+    let mut slots = [None; 8];
+    let mut metadata = Metadata::new(&mut slots);
+    if signed {
+        metadata.set_validated_tsig(&key);
+    }
+    let mut cx = Context {
+        query: Message::parse(wire).unwrap(),
+        client: "127.0.0.1:1234".parse().unwrap(),
+        local: "127.0.0.1:53".parse().unwrap(),
+        transport: Transport::Dns,
+        protocol: Protocol::Tcp,
+        domain: &domain,
+        metadata,
+        response: &mut response,
+        max_response_size: 4096,
+    };
+    match chain.serve(&mut cx).await {
+        Outcome::Response => {
+            let response = Message::parse(&response).unwrap();
+            let answers = response.answers().map(|rr| rr.rdata.to_vec()).collect();
+            (response.rcode(), answers)
+        }
+        Outcome::Unanswered(code) => (code, Vec::new()),
+        outcome => panic!("unexpected outcome: {outcome:?}"),
+    }
+}
+
+async fn add(chain: &Chain, records: &[(&str, Type, &[u8])]) -> Rcode {
+    let records: Vec<_> = records
+        .iter()
+        .map(|&(owner, kind, rdata)| (owner, kind, Class::IN, rdata))
+        .collect();
+    update(chain, &records).await
+}
+
+async fn update(chain: &Chain, records: &[(&str, Type, Class, &[u8])]) -> Rcode {
+    let zone: Name = "example.org.".parse().unwrap();
+    let mut wire = Vec::with_capacity(4096);
+    let mut builder = MessageBuilder::new(&mut wire, 4096, 1, 0x2800).unwrap();
+    builder
+        .question(
+            NameRef::parse(zone.as_wire(), 0).unwrap(),
+            Type::SOA,
+            Class::IN,
+        )
+        .unwrap();
+    for &(owner, kind, class, rdata) in records {
+        let owner: Name = owner.parse().unwrap();
+        let owner = NameRef::parse(owner.as_wire(), 0).unwrap();
+        // RFC 2136 §2.5: only an added RR has a TTL.
+        let ttl = if class == Class::IN { 60 } else { 0 };
+        builder
+            .record(Section::Authority, owner, kind, class, ttl, rdata)
+            .unwrap();
+    }
+    let _ = builder.finish();
+    exchange(chain, &wire, true).await.0
+}
+
+async fn lookup(chain: &Chain, owner: &str, kind: Type) -> (Rcode, Vec<Vec<u8>>) {
+    let owner: Name = owner.parse().unwrap();
+    let mut wire = Vec::with_capacity(512);
+    let mut builder = MessageBuilder::new(&mut wire, 512, 2, 0).unwrap();
+    builder
+        .question(NameRef::parse(owner.as_wire(), 0).unwrap(), kind, Class::IN)
+        .unwrap();
+    let _ = builder.finish();
+    exchange(chain, &wire, false).await
+}
+
+fn dynamic_chain(body: &str) -> Chain {
+    let text =
+        format!("example.org:53 {{\n dynupdate {{\n {body}\n allow key.example.org. * *\n }}\n}}");
+    configure::<Chain>(&parse("Corefile", &text).unwrap(), directives())
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .config
+}
+
+#[tokio::test]
+async fn malformed_rdata_update_is_formerr_and_changes_nothing() {
+    let seed = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/file/example.zone"
+    );
+    let chain = dynamic_chain(&format!(
+        "file {seed}\n allow key.example.org. * CDS\n allow key.example.org. * CDNSKEY"
+    ));
+    let cases: &[(Type, &[u8])] = &[
+        (Type::A, &[]),
+        (Type::AAAA, &[]),
+        (Type::NS, &[]),
+        (Type::CNAME, &[]),
+        (Type::PTR, &[]),
+        (Type::MX, &[]),
+        (Type::TXT, &[]),
+        // RFC 4025 §2.3: gateway types 1 and 2 need 4 and 16 gateway octets.
+        (Type::IPSECKEY, &[]),
+        (Type::IPSECKEY, &[1, 1, 2, 192, 0, 2]),
+        (Type::IPSECKEY, &[1, 2, 2, 0x20, 1, 0x0d, 0xb8]),
+        // RFC 8777 §4.2.4: relay types 0, 1 and 2 have 0, 4 and 16 relay octets.
+        (Type::AMTRELAY, &[]),
+        (Type::AMTRELAY, &[10, 0, 1]),
+        (Type::AMTRELAY, &[10, 1, 192, 0, 2]),
+        (Type::AMTRELAY, &[10, 2, 192, 0, 2, 1]),
+        // Types the typed decoder leaves opaque.
+        (Type::L32, &[]),
+        (Type::LOC, &[0, 1, 2]),
+        (Type::CERT, &[0, 1]),
+        (Type::CDS, &[0, 0, 0]),
+        (Type::CDNSKEY, &[0, 0, 3]),
+    ];
+    for &(kind, rdata) in cases {
+        // RFC 2136 §3.4.1: the whole Update section is prescanned before any change.
+        let code = add(
+            &chain,
+            &[
+                ("first.example.org.", Type::A, &[192, 0, 2, 1]),
+                ("bad.example.org.", kind, rdata),
+                ("last.example.org.", Type::A, &[192, 0, 2, 2]),
+            ],
+        )
+        .await;
+        assert_eq!(code, Rcode::FORMERR, "{kind} {rdata:?}");
+        for owner in [
+            "first.example.org.",
+            "bad.example.org.",
+            "last.example.org.",
+        ] {
+            let (code, _) = lookup(&chain, owner, Type::A).await;
+            assert_eq!(code, Rcode::NXDOMAIN, "{kind} {rdata:?} {owner}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unusual_but_valid_rdata_is_still_accepted() {
+    let seed = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/file/example.zone"
+    );
+    let chain = dynamic_chain(&format!("file {seed}"));
+    let cases: &[(Type, &[u8])] = &[
+        // RFC 3597 §3: an unknown type and NULL may be empty; RFC 3123 §4: so may APL.
+        (Type(65280), &[]),
+        (Type::NULL, &[]),
+        (Type::APL, &[]),
+        // RFC 1183 §3.2: the ISDN subaddress is optional.
+        (Type::ISDN, &[1, b'1']),
+        // RFC 8777 §4.2.2: the high bit of the relay type octet is the D flag.
+        (Type::AMTRELAY, &[10, 0x81, 192, 0, 2, 1]),
+        (Type::IPSECKEY, &[1, 1, 2, 192, 0, 2, 1]),
+    ];
+    for (index, &(kind, rdata)) in cases.iter().enumerate() {
+        let owner = format!("valid{index}.example.org.");
+        let code = add(&chain, &[(&owner, kind, rdata)]).await;
+        assert_eq!(code, Rcode::NOERROR, "{kind} {rdata:?}");
+        let (_, answers) = lookup(&chain, &owner, kind).await;
+        assert_eq!(answers, [rdata.to_vec()], "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn cds_and_cdnskey_are_ordinary_data() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("pharos-dynupdate-cds-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("seed"),
+        "@ 60 IN SOA ns.example.org. hostmaster.example.org. 1 60 60 60 60\n@ 60 IN NS ns.example.org.\n@ 60 IN CDS 1 13 2 ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\n@ 60 IN CDNSKEY 257 3 13 AABB\n",
+    )
+    .unwrap();
+    let body = format!(
+        "file {}\n database {}",
+        dir.join("seed").display(),
+        dir.join("db").display()
+    );
+    // RFC 8078 §4: the delete forms are CDS `0 0 0 00` and CDNSKEY `0 3 0 AA==`.
+    let cds = [0, 0, 0, 0, 0];
+    let cdnskey = [0, 0, 3, 0, 0];
+    for restarted in [false, true] {
+        let text = format!(
+            "example.org:53 {{\n dynupdate {{\n {body}\n allow key.example.org. * CDS\n allow key.example.org. * CDNSKEY\n }}\n}}"
+        );
+        let mut configured =
+            configure::<Chain>(&parse("Corefile", &text).unwrap(), directives()).unwrap();
+        let config = configured.remove(0).config;
+        config
+            .lifecycle
+            .run(pharos_server::Phase::Startup)
+            .await
+            .unwrap();
+        let apex = "example.org.";
+        // RFC 9615 §§2, 4.1: bootstrapping publishes these records below the apex too.
+        let signal = "_dsboot.child.example._signal.ns.example.org.";
+        if !restarted {
+            for kind in [Type::CDS, Type::CDNSKEY] {
+                let (code, answers) = lookup(&config, apex, kind).await;
+                assert_eq!((code, answers.len()), (Rcode::NOERROR, 1), "{kind}");
+            }
+            let records: &[(&str, Type, &[u8])] =
+                &[(apex, Type::CDS, &cds), (apex, Type::CDNSKEY, &cdnskey)];
+            assert_eq!(add(&config, records).await, Rcode::NOERROR);
+            let records: &[(&str, Type, &[u8])] =
+                &[(signal, Type::CDS, &cds), (signal, Type::CDNSKEY, &cdnskey)];
+            assert_eq!(add(&config, records).await, Rcode::NOERROR);
+        }
+        for (kind, rdata) in [(Type::CDS, &cds), (Type::CDNSKEY, &cdnskey)] {
+            let (_, answers) = lookup(&config, signal, kind).await;
+            assert_eq!(answers, [rdata.to_vec()], "{kind} restarted={restarted}");
+        }
+        for (kind, delete) in [(Type::CDS, &cds), (Type::CDNSKEY, &cdnskey)] {
+            let (code, answers) = lookup(&config, apex, kind).await;
+            assert_eq!(code, Rcode::NOERROR, "{kind}");
+            assert_eq!(answers.len(), 2, "{kind} restarted={restarted}");
+            assert!(answers.iter().any(|rdata| rdata == delete), "{kind}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn cds_and_cdnskey_need_a_rule_naming_them() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("pharos-dynupdate-cds-rule-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("seed"),
+        "@ 60 IN SOA ns.example.org. hostmaster.example.org. 1 60 60 60 60\n@ 60 IN NS ns.example.org.\nchild 60 IN A 192.0.2.1\nchild 60 IN CDS 1 13 2 ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\nchild 60 IN CDNSKEY 257 3 13 AABB\n",
+    )
+    .unwrap();
+    let seed = format!("file {}", dir.join("seed").display());
+    let child = "child.example.org.";
+    // Each type with the RR the seed publishes and its RFC 8078 §4 delete form.
+    let sha256_cds = [&[0, 1, 13, 2][..], &[0xab; 32]].concat();
+    let published: [(Type, &[u8], &[u8]); 2] = [
+        (Type::CDS, &sha256_cds, &[0, 0, 0, 0, 0]),
+        (Type::CDNSKEY, &[1, 1, 3, 13, 0, 0, 0x41], &[0, 0, 3, 0, 0]),
+    ];
+
+    let chain = dynamic_chain(&seed);
+    for (kind, present, delete_form) in published {
+        // An add, an RRset deletion and a single-RR deletion all name the type.
+        for (class, rdata) in [
+            (Class::IN, delete_form),
+            (Class::ANY, &[][..]),
+            (Class::NONE, present),
+        ] {
+            // RFC 2136 §3.3: one refused RR refuses the whole UPDATE.
+            let records: &[(&str, Type, Class, &[u8])] = &[
+                ("other.example.org.", Type::A, Class::IN, &[192, 0, 2, 2]),
+                (child, kind, class, rdata),
+            ];
+            let code = update(&chain, records).await;
+            assert_eq!(code, Rcode::REFUSED, "{kind} {class:?}");
+            let (code, _) = lookup(&chain, "other.example.org.", Type::A).await;
+            assert_eq!(code, Rcode::NXDOMAIN, "{kind} {class:?}");
+            let (_, answers) = lookup(&chain, child, kind).await;
+            assert_eq!(answers.len(), 1, "{kind} {class:?}");
+        }
+    }
+    // Deleting every RRset at a name is authorised for type ANY alone, as for any other type.
+    let records: &[(&str, Type, Class, &[u8])] = &[(child, Type::ANY, Class::ANY, &[])];
+    assert_eq!(update(&chain, records).await, Rcode::NOERROR);
+    for kind in [Type::A, Type::CDS, Type::CDNSKEY] {
+        let (code, _) = lookup(&chain, child, kind).await;
+        assert_eq!(code, Rcode::NXDOMAIN, "{kind}");
+    }
+
+    let chain = dynamic_chain(&format!(
+        "{seed}\n allow key.example.org. * CDS\n allow key.example.org. * CDNSKEY"
+    ));
+    for (kind, present, _) in published {
+        for (class, rdata, remaining) in [
+            (Class::NONE, present, 0),
+            (Class::IN, present, 1),
+            (Class::ANY, &[][..], 0),
+        ] {
+            let records: &[(&str, Type, Class, &[u8])] = &[(child, kind, class, rdata)];
+            let code = update(&chain, records).await;
+            assert_eq!(code, Rcode::NOERROR, "{kind} {class:?}");
+            let (_, answers) = lookup(&chain, child, kind).await;
+            assert_eq!(answers.len(), remaining, "{kind} {class:?}");
+        }
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

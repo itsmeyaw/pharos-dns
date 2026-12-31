@@ -18,7 +18,7 @@ fn uncompressed_name(data: &[u8], offset: usize) -> io::Result<usize> {
 }
 
 // RFC 1035 §3.3.13: SOA RDATA is two names followed by five 32-bit fields.
-fn validate_names(kind: Type, data: &[u8]) -> io::Result<()> {
+pub(super) fn validate_names(kind: Type, data: &[u8]) -> io::Result<()> {
     if data.is_empty() {
         return Ok(());
     }
@@ -61,7 +61,9 @@ fn validate_names(kind: Type, data: &[u8]) -> io::Result<()> {
                 1 if data.len() >= 7 => return Ok(()),
                 2 if data.len() >= 19 => return Ok(()),
                 3 => (3, 1, None),
-                _ => return Err(invalid()),
+                0..=2 => return Err(invalid()),
+                // RFC 4025 §2.3: gateway types above 3 are undefined, so the record stays opaque.
+                _ => return Ok(()),
             }
         }
         // RFC 8777 §4.2.4: the relay field is empty, 4 octets, 16 octets or one uncompressed name.
@@ -72,7 +74,9 @@ fn validate_names(kind: Type, data: &[u8]) -> io::Result<()> {
                 1 if data.len() == 6 => return Ok(()),
                 2 if data.len() == 18 => return Ok(()),
                 3 => (2, 1, Some(0)),
-                _ => return Err(invalid()),
+                0..=2 => return Err(invalid()),
+                // RFC 8777 §4.2.3: relay types above 3 are undefined, so the record stays opaque.
+                _ => return Ok(()),
             }
         }
         // RFC 8005 §5.6: HIP RVS names follow the HIT and key and must be stored uncompressed.
@@ -146,9 +150,15 @@ pub(super) fn decode(
         offset += 10;
         let end = offset.checked_add(len).ok_or_else(invalid)?;
         let rdata = data.get(offset..end).ok_or_else(invalid)?.to_vec();
-        validate_names(kind, &rdata)?;
+        let owner = owner.to_name();
+        validate_names(kind, &rdata).map_err(|_| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!("invalid stored Zone record: {owner} {kind} has malformed RDATA"),
+            )
+        })?;
         records.push(ZoneRecord {
-            owner: owner.to_name(),
+            owner,
             ttl,
             class,
             rtype: kind,

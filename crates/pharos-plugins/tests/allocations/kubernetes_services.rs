@@ -188,7 +188,8 @@ async fn services_scenario() {
     for (name, kind, code, answers, extra) in [
         ("web.prod.svc.cluster.local.", Type::A, Rcode::NOERROR, 1, 0),
         ("1.0.0.10.in-addr.arpa.", Type::PTR, Rcode::NOERROR, 1, 0),
-        ("1.0.0.10.in-addr.arpa.", Type::A, Rcode::NXDOMAIN, 0, 0),
+        // RFC 2308 §2.2: a known reverse owner has NODATA for other types.
+        ("1.0.0.10.in-addr.arpa.", Type::A, Rcode::NOERROR, 0, 0),
         ("9.0.0.10.in-addr.arpa.", Type::SOA, Rcode::NOERROR, 0, 0),
         ("2.1.0.10.in-addr.arpa.", Type::PTR, Rcode::NOERROR, 1, 0),
         ("3.1.0.10.in-addr.arpa.", Type::PTR, Rcode::NOERROR, 1, 0),

@@ -163,7 +163,7 @@ pub(super) fn external(
     mut callback: impl FnMut(&str, &Port, Option<&[u8]>),
 ) -> Rcode {
     let mut code = Rcode::NXDOMAIN;
-    for ip in &svc.external_ips {
+    for ip in published(&svc.external_ips) {
         for port in &svc.ports {
             if matches(req, port) {
                 code = Rcode::NOERROR;
@@ -172,6 +172,45 @@ pub(super) fn external(
         }
     }
     code
+}
+
+// RFC 1034 §3.6.2: an alias has one CNAME and no other data at its name.
+// So a Service publishes its IP addresses, or else the one hostname that sorts first.
+pub(super) fn published(external_ips: &[String]) -> impl Iterator<Item = &str> {
+    let is_ip = |address: &str| address.parse::<std::net::IpAddr>().is_ok();
+    let alias = if external_ips.iter().any(|address| is_ip(address)) {
+        None
+    } else {
+        // RFC 4343 §3: case-insensitive order; the choice does not depend on the list order.
+        external_ips
+            .iter()
+            .filter(|name| {
+                let mut wire = [0; 255];
+                super::hostname(name, &mut wire).is_some_and(|name| name.labels().next().is_some())
+            })
+            .min_by(|a, b| {
+                a.bytes()
+                    .map(|byte| byte.to_ascii_lowercase())
+                    .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
+            })
+    };
+    external_ips
+        .iter()
+        .filter(move |address| match alias {
+            Some(alias) => std::ptr::eq(*address, alias),
+            None => is_ip(address),
+        })
+        .map(String::as_str)
+}
+
+// RFC 1034 §3.6.2: the hostname the queried Service is an alias for, if it is published as one.
+pub(super) fn alias(snapshot: &Snapshot) -> Option<&str> {
+    let Snapshot::Service(service) = snapshot else {
+        return None;
+    };
+    published(&service.external_ips)
+        .next()
+        .filter(|address| address.parse::<std::net::IpAddr>().is_err())
 }
 
 pub(super) fn snapshot_or_lookup(
