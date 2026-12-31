@@ -116,33 +116,12 @@ pub(super) async fn transfer_on_connection(
     transfer_inner(shared, zone, Some(primary), connection, transfer).await
 }
 
-// RFC 3597 §4: only these types are known to carry no domain names in RDATA.
-fn has_no_names(rtype: Type) -> bool {
-    matches!(
-        rtype,
-        Type::A
-            | Type::AAAA
-            | Type::TXT
-            | Type::HINFO
-            | Type::CAA
-            | Type::URI
-            | Type::DS
-            | Type::CDS
-            | Type::DNSKEY
-            | Type::CDNSKEY
-            | Type::TLSA
-            | Type::SSHFP
-            | Type::NSEC3PARAM
-            | Type::ZONEMD
-    )
-}
-
 // Offset of RDATA in a one-record Message with a root owner: header, owner, TYPE, CLASS, TTL, RDLENGTH.
 const ROOT_RDATA_OFFSET: usize = 12 + 1 + 10;
 
 fn zone_record(record: Record<'_>, scratch: &mut Vec<u8>) -> io::Result<ZoneRecord> {
     let data = record.data().map_err(io::Error::other)?;
-    let rdata = if has_no_names(record.rtype) {
+    let rdata = if record.rtype.has_no_names() {
         record.rdata.to_vec()
     } else {
         // RFC 5936 §3.4: re-encode RDATA without compressed names.

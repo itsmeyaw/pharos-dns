@@ -303,7 +303,7 @@ fn copy_record(
             data.write(writer)
         }),
         // RFC 3597 §4: RDATA without names holds no compression pointer, so its octets can move.
-        Err(_) if has_no_names(rr.rtype) => {
+        Err(_) if rr.rtype.has_no_names() => {
             builder.record(section, rr.name, rr.rtype, rr.class, rr.ttl, rr.rdata)
         }
         Err(_) if section == Section::Answer => return Err(ServerError::InvalidQuery),
@@ -311,31 +311,6 @@ fn copy_record(
         Err(_) => return Ok(()),
     };
     written.map(drop).map_err(ServerError::Build)
-}
-
-// The types `Record::data` can reject whose RDATA holds no domain name.
-fn has_no_names(rtype: Type) -> bool {
-    matches!(
-        rtype,
-        Type::A
-            | Type::AAAA
-            | Type::TXT
-            | Type::HINFO
-            | Type::CAA
-            | Type::URI
-            | Type::DS
-            | Type::CDS
-            | Type::DNSKEY
-            | Type::CDNSKEY
-            | Type::NSEC3
-            | Type::NSEC3PARAM
-            | Type::TLSA
-            | Type::SSHFP
-            | Type::ZONEMD
-            | Type::EUI48
-            | Type::EUI64
-            | Type::CSYNC
-    )
 }
 
 fn filter_excluded_aaaa(cx: &mut Context<'_, '_>, original_wire: &[u8]) -> Result<(), ServerError> {
