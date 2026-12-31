@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/itsmeyaw/pharos-dns/compare/pharos-proto-v0.4.1...pharos-proto-v0.5.0) - 2026-12-31
+
+### Fixed
+
+- *(sign)* serial times, keyless zones, bad records ([#281](https://github.com/itsmeyaw/pharos-dns/pull/281))
+- *(server)* EDNS errors, TKEY and signed relays ([#280](https://github.com/itsmeyaw/pharos-dns/pull/280))
+- *(dnssec)* sign aliases and prove the right name ([#279](https://github.com/itsmeyaw/pharos-dns/pull/279))
+- *(proto)* reject invalid records in zone files ([#268](https://github.com/itsmeyaw/pharos-dns/pull/268))
+- *(proto)* keep TTLs, legacy names and glue intact ([#255](https://github.com/itsmeyaw/pharos-dns/pull/255))
+
 ## [0.4.1](https://github.com/itsmeyaw/pharos-dns/compare/pharos-proto-v0.4.0...pharos-proto-v0.4.1) - 2026-12-27
 
 ### Other

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/itsmeyaw/pharos-dns/compare/pharos-kubernetes-v0.4.1...pharos-kubernetes-v0.5.0) - 2026-12-31
+
+### Fixed
+
+- *(k8s_external)* one alias, class and reverse names ([#276](https://github.com/itsmeyaw/pharos-dns/pull/276))
+- *(kubernetes)* records and SOA serial per DNS spec ([#260](https://github.com/itsmeyaw/pharos-dns/pull/260))
+
 ## [0.4.1](https://github.com/itsmeyaw/pharos-dns/compare/pharos-kubernetes-v0.4.0...pharos-kubernetes-v0.4.1) - 2026-12-27
 
 ### Other

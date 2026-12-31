@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/itsmeyaw/pharos-dns/compare/pharos-dnssec-v0.4.1...pharos-dnssec-v0.5.0) - 2026-12-31
+
+### Fixed
+
+- *(sign)* serial times, keyless zones, bad records ([#281](https://github.com/itsmeyaw/pharos-dns/pull/281))
+- *(dnssec)* sign aliases and prove the right name ([#279](https://github.com/itsmeyaw/pharos-dns/pull/279))
+- *(proto)* keep TTLs, legacy names and glue intact ([#255](https://github.com/itsmeyaw/pharos-dns/pull/255))
+
+### Other
+
+- fix CodeQL hang and integer alerts ([#212](https://github.com/itsmeyaw/pharos-dns/pull/212))
+
 ## [0.4.1](https://github.com/itsmeyaw/pharos-dns/compare/pharos-dnssec-v0.4.0...pharos-dnssec-v0.4.1) - 2026-12-27
 
 ### Other
