@@ -12,6 +12,7 @@
 - CoreDNS checks SOA signature inception and expiration every five hours; it does not check whether the unsigned file changed. The actual expiration window is seven days, despite the upstream README saying 14 days. Like CoreDNS, `key directory` is not implemented.
 
 - CoreDNS shares key records across multiple origins in one Directive and leaves their owner set to the last origin. Pharos follows this behavior: earlier Zones may lack their apex DNSKEY and produce invalid DNSSEC. Configure one `sign` Directive per origin.
+- A record whose RDATA does not decode does not stop signing. If its type holds no names (for example CAA), its RRset is signed over the octets in the Zone (RFC 3597 §7); otherwise (for example A6 or NAPTR) that RRset is written without RRSIG, a warning names it, and validators reject that RRset only.
 - The source file's SOA owner must match the configured origin; otherwise signing fails because the RRSIG Signer's Name would identify a different zone (RFC 4034 §3.1.7).
 - Signing rejects Zones without an apex NS RRset and owners outside the configured Zone (RFC 2181 §6.1; RFC 1034 §4.2).
 - Offline RRSIG TTL and Original TTL use the covered RRset's minimum TTL; mixed-TTL RRsets are normalized to that value (RFC 2181 §5.2).

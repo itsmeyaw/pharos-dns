@@ -2,9 +2,11 @@
 
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use pharos_corefile::{configure, parse};
+use pharos_dnssec::denial::Nsec;
 use pharos_plugins::{Chain, directives};
 use pharos_proto::{
-    Class, Message, MessageBuilder, Name, NameRef, Section, Type, zone::ZoneParser,
+    Class, Message, MessageBuilder, Name, NameRef, Rdata, Section, Type,
+    zone::{ZoneParser, ZoneRecord},
 };
 use pharos_server::{Context, Metadata, Next, Outcome, Phase, Plugin, Protocol, Transport};
 
@@ -109,18 +111,16 @@ fn verify(rrsig: &[u8], rtype: u16, canonical: &[u8]) {
         .unwrap_or_else(|_| panic!("TYPE{rtype} signature is not over its canonical form"));
 }
 
-#[tokio::test]
-async fn sign_covers_every_canonical_name_type() {
+// Runs `sign` once over a master file of `(type, RDATA)` records and returns the signed Zone.
+async fn signed_zone(entries: &[(u16, Vec<u8>)]) -> Vec<ZoneRecord> {
     let directory = tempfile::tempdir().unwrap();
     let mut zone = String::from("$ORIGIN miek.nl.\n$TTL 1H\n");
-    // RFC 1035 §§3.3.4-5: MD and MF are not accepted from a master file.
-    let cases = || CASES.iter().filter(|(rtype, _)| !matches!(rtype, 3 | 4));
-    for &(rtype, parts) in cases() {
-        let raw = rdata(parts, false);
+    for (rtype, raw) in entries {
         let hex: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
+        // RFC 3597 §5: generic RDATA holds any type.
         zone.push_str(&format!(
             "{} IN TYPE{rtype} \\# {} {hex}\n",
-            owner(rtype),
+            owner(*rtype),
             raw.len()
         ));
     }
@@ -150,6 +150,27 @@ async fn sign_covers_every_canonical_name_type() {
     )
     .map(Result::unwrap)
     .collect();
+    // `file` must load what `sign` wrote.
+    pharos_plugins::zone::Zone::load("miek.nl.".parse().unwrap(), &path).unwrap();
+    records
+}
+
+fn signature(records: &[ZoneRecord], rtype: u16) -> Option<&ZoneRecord> {
+    records.iter().find(|rr| {
+        rr.owner == owner(rtype)
+            && rr.rtype == Type::RRSIG
+            && rr.rdata.starts_with(&rtype.to_be_bytes())
+    })
+}
+
+#[tokio::test]
+async fn sign_covers_every_canonical_name_type() {
+    // RFC 1035 §§3.3.4-5: MD and MF are not accepted from a master file.
+    let cases = || CASES.iter().filter(|(rtype, _)| !matches!(rtype, 3 | 4));
+    let entries: Vec<_> = cases()
+        .map(|&(rtype, parts)| (rtype, rdata(parts, false)))
+        .collect();
+    let records = signed_zone(&entries).await;
     for &(rtype, parts) in cases() {
         let mut canonical = rdata(parts, true);
         if rtype == 6 {
@@ -158,17 +179,55 @@ async fn sign_covers_every_canonical_name_type() {
             canonical.truncate(canonical.len() - 20);
             canonical.extend(&soa.rdata[soa.rdata.len() - 20..]);
         }
-        let rrsig = records
-            .iter()
-            .find(|rr| {
-                rr.owner == owner(rtype)
-                    && rr.rtype == Type::RRSIG
-                    && rr.rdata.starts_with(&rtype.to_be_bytes())
-            })
-            .unwrap_or_else(|| panic!("TYPE{rtype} is unsigned"));
+        let rrsig = signature(&records, rtype).unwrap_or_else(|| panic!("TYPE{rtype} is unsigned"));
         verify(&rrsig.rdata, rtype, &canonical);
     }
-    pharos_plugins::zone::Zone::load("miek.nl.".parse().unwrap(), &path).unwrap();
+}
+
+// RFC 3597 §7: RDATA that does not decode is still canonical when its type holds no names.
+#[tokio::test]
+async fn undecodable_rrset_does_not_stop_signing() {
+    // CAA with an empty tag, A6 with prefix 129, NAPTR flags "!".
+    let opaque = [(257, vec![0, 0])];
+    let unsigned = [
+        (38, vec![129; 17]),
+        (35, b"\x00\x01\x00\x02\x01!\x00\x00\x00".to_vec()),
+    ];
+    let mut entries: Vec<_> = CASES
+        .iter()
+        .filter(|(rtype, _)| matches!(rtype, 2 | 6))
+        .map(|&(rtype, parts)| (rtype, rdata(parts, false)))
+        .collect();
+    entries.extend(opaque.iter().chain(&unsigned).cloned());
+    let records = signed_zone(&entries).await;
+    for (rtype, raw) in &opaque {
+        let rrsig =
+            signature(&records, *rtype).unwrap_or_else(|| panic!("TYPE{rtype} is unsigned"));
+        verify(&rrsig.rdata, *rtype, raw);
+    }
+    for (rtype, raw) in &unsigned {
+        assert!(signature(&records, *rtype).is_none(), "TYPE{rtype}");
+        assert!(
+            records
+                .iter()
+                .any(|rr| rr.rtype == Type(*rtype) && rr.rdata == *raw),
+            "TYPE{rtype} record is kept"
+        );
+        // RFC 4035 §2.3: the NSEC bitmap still lists the type.
+        let nsec = records
+            .iter()
+            .filter(|rr| rr.owner == owner(*rtype) && rr.rtype == Type::NSEC)
+            .find_map(|rr| match Rdata::parse(Type::NSEC, &rr.rdata) {
+                Ok(Rdata::Nsec { next, bitmap }) => Some(Nsec {
+                    owner: rr.owner.clone(),
+                    next: next.to_name(),
+                    bitmap: bitmap.to_vec(),
+                }),
+                _ => None,
+            })
+            .unwrap();
+        assert!(nsec.bitmap_contains(Type(*rtype)), "TYPE{rtype}");
+    }
 }
 
 struct Answer(u16, Vec<u8>);

@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, io::BufReader, path::Path};
 
 use pharos_dnssec::{
-    canonical::{CanonicalRecord, canonical_rdata, signed_data},
+    canonical::{CanonicalError, CanonicalRecord, canonical_rdata, signed_data},
     denial::type_bitmap,
     digest::{DigestType, cds_rdata, key_tag},
     keys::KeyPair,
@@ -293,17 +293,19 @@ pub(super) fn sign_with_owner(
         }
         let first = &records[indices[0]];
         let owner_ref = NameRef::parse(owner.as_wire(), 0).map_err(|e| e.to_string())?;
-        let rrset = indices
+        let rrset: Vec<_> = indices
             .iter()
             .map(|&index| {
                 let rr = &records[index];
-                Ok(CanonicalRecord {
+                CanonicalRecord {
                     owner: owner_ref,
                     class: rr.class,
-                    data: Rdata::parse(rr.rtype, &rr.rdata).map_err(|e| e.to_string())?,
-                })
+                    // RFC 3597 §7: sign RDATA that does not decode as the octets the Zone holds.
+                    data: Rdata::parse(rr.rtype, &rr.rdata)
+                        .unwrap_or(Rdata::Unknown(rr.rtype, &rr.rdata)),
+                }
             })
-            .collect::<Result<Vec<_>, String>>()?;
+            .collect();
         // RFC 4034 §3.1.3: wildcard RRSIG labels exclude the wildcard label.
         let labels = owner.label_count() - usize::from(owner.as_wire().starts_with(&[1, b'*']));
         // RFC 4035 §2.2: an RRset may have multiple associated RRSIG records.
@@ -323,7 +325,19 @@ pub(super) fn sign_with_owner(
                 signature: &[],
             };
             // RFC 4034 §3.1.8.1: Sign the RRSIG prefix and canonical RRset.
-            let data = signed_data(&rrsig, &rrset).map_err(|e| e.to_string())?;
+            let data = match signed_data(&rrsig, &rrset) {
+                Ok(data) => data,
+                // One bad record must not stop the Zone: its RRset alone goes without RRSIG.
+                Err(CanonicalError::Rdata) => {
+                    pharos_server::logging::log(
+                        "WARN",
+                        "sign",
+                        &format!("Leaving {owner} {} unsigned: invalid RDATA", Type(rtype)),
+                    );
+                    break;
+                }
+                Err(error) => return Err(error.to_string()),
+            };
             let signature = key.sign(&data).map_err(|e| e.to_string())?;
             let mut rdata = canonical_rdata(&rrsig).map_err(|e| e.to_string())?;
             rdata.extend_from_slice(&signature);

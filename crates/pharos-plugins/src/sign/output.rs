@@ -64,7 +64,10 @@ pub(super) fn write(directory: &Path, target: &Path, records: &[ZoneRecord]) -> 
             .filter(|rr| rr.rtype == Type::SOA)
             .chain(records.iter().filter(|rr| rr.rtype != Type::SOA))
         {
-            if matches!(record.rtype, Type::CAA | Type::URI) {
+            // Invalid RDATA has no text form of its own type, so it is written generically below.
+            if matches!(record.rtype, Type::CAA | Type::URI)
+                && Rdata::parse(record.rtype, &record.rdata).is_ok()
+            {
                 // RFC 8659 §4 and RFC 7553 §4.4 and §4.5: These fields contain literal octets.
                 // CoreDNS writes plain octets as-is and reads backslashes as escapes, so only other octets are escaped.
                 let octets = |bytes: &[u8], plain: bool| {
@@ -87,10 +90,9 @@ pub(super) fn write(directory: &Path, target: &Path, records: &[ZoneRecord]) -> 
                     let length = usize::from(*record.rdata.get(1).ok_or("truncated CAA")?);
                     let tag = record.rdata.get(2..2 + length).ok_or("truncated CAA tag")?;
                     let value = &record.rdata[2 + length..];
-                    let plain_tag = !tag.is_empty() && tag.iter().all(u8::is_ascii_alphanumeric);
                     format!(
                         "CAA {flags} {} \"{}\"",
-                        octets(tag, plain_tag),
+                        octets(tag, true),
                         octets(value, plain_text(value))
                     )
                 } else {

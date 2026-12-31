@@ -57,6 +57,8 @@ fn string(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), CanonicalError> {
 }
 
 /// Returns uncompressed canonical RDATA, rejecting malformed or unsupported data.
+///
+/// [`Rdata::Unknown`] also takes RDATA that does not decode, if its type holds no names.
 pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
     let mut out = Vec::new();
     // RFC 4034 §6.2: only the listed legacy RDATA name types are case-folded.
@@ -350,11 +352,13 @@ pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
     if out.len() > usize::from(u16::MAX) {
         return Err(CanonicalError::Rdata);
     }
-    let parsed = Rdata::parse(data.rtype(), &out).map_err(|_| CanonicalError::Rdata)?;
-    if matches!(data, Rdata::Unknown(..)) && !matches!(parsed, Rdata::Unknown(..)) {
-        return Err(CanonicalError::Rdata);
+    let opaque = matches!(data, Rdata::Unknown(..));
+    match Rdata::parse(data.rtype(), &out) {
+        Ok(parsed) if !opaque || matches!(parsed, Rdata::Unknown(..)) => Ok(out),
+        // RFC 3597 §7: with no name in the RDATA, the wire octets are already canonical.
+        Err(_) if opaque && data.rtype().has_no_names() => Ok(out),
+        _ => Err(CanonicalError::Rdata),
     }
-    Ok(out)
 }
 
 // RFC 2874 §3.1.1: A6 is a prefix length, the address suffix and, unless that length is 0, a name.
