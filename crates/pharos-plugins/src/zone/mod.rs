@@ -64,7 +64,8 @@ pub struct Zone {
     negative_ttl: u32,
     pub(crate) records: Vec<ZoneRecord>,
     names: Vec<ZoneNode>,
-    tree: Vec<usize>,
+    // RFC 4035 §3.1.3.5: `names` indices of the NSEC owners, in canonical order.
+    nsec: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -113,20 +114,11 @@ fn mark_cname_loops(nodes: &mut [ZoneNode], records: &[ZoneRecord]) {
             let Some(target) = target else {
                 break;
             };
-            // RFC 1035 §3.1: Expand the borrowed target into bounded wire form for name lookup.
-            let mut target_wire = [0_u8; 255];
-            let mut target_len = 0;
-            for label in target.labels() {
-                target_wire[target_len] = label.len() as u8;
-                target_len += 1;
-                target_wire[target_len..target_len + label.len()].copy_from_slice(label);
-                target_len += label.len();
-            }
-            target_wire[target_len] = 0;
-            target_len += 1;
-            let Ok(next) = nodes.binary_search_by(|node| {
-                canonical_cmp(node.name.as_wire(), &target_wire[..target_len])
-            }) else {
+            let mut wire = [0; 255];
+            let target = expand(target, &mut wire);
+            let Ok(next) =
+                nodes.binary_search_by(|node| canonical_cmp(node.name.as_wire(), target))
+            else {
                 break;
             };
             if !nodes[next].types.contains_key(&Type::CNAME.0) {
@@ -199,20 +191,32 @@ impl Zone {
 
     /// Build an immutable Zone from owned, uncompressed master-file records.
     pub fn from_records(apex: Name, records: Vec<ZoneRecord>) -> Result<Self, String> {
-        Self::from_records_inner(apex, records, false)
+        // RFC 6672 §2.4: refuse to load data below a DNAME owner.
+        Self::from_records_inner(apex, records, false, false)
+    }
+
+    // RFC 5936 §3.5: a transferred Zone may hold names that a DNAME occludes.
+    #[cfg(feature = "plugin-secondary")]
+    pub(crate) fn from_transferred_records(
+        apex: Name,
+        records: Vec<ZoneRecord>,
+    ) -> Result<Self, String> {
+        Self::from_records_inner(apex, records, false, true)
     }
 
     pub(crate) fn from_dynamic_records(
         apex: Name,
         records: Vec<ZoneRecord>,
     ) -> Result<Self, String> {
-        Self::from_records_inner(apex, records, true)
+        // RFC 6672 §5.2: adding a DNAME occludes the names below it.
+        Self::from_records_inner(apex, records, true, true)
     }
 
     fn from_records_inner(
         apex: Name,
         mut records: Vec<ZoneRecord>,
         allow_empty: bool,
+        allow_occluded: bool,
     ) -> Result<Self, String> {
         // RFC 4343 §4.2: Preserve the supplied apex spelling until SOA owner is known.
         let mut apex = apex;
@@ -483,20 +487,6 @@ impl Zone {
         {
             return Err("DNAME conflicts with other data".into());
         }
-        // RFC 6672 §2.4: A DNAME owner cannot have data at any descendant.
-        let dname_owners: std::collections::HashSet<_> = dnames.keys().cloned().collect();
-        for record in &records {
-            let mut suffix = record.owner.as_wire();
-            while suffix[0] != 0 {
-                suffix = &suffix[1 + usize::from(suffix[0])..];
-                let ancestor = NameRef::parse(suffix, 0)
-                    .map_err(|error| error.to_string())?
-                    .to_name();
-                if dname_owners.contains(&ancestor) {
-                    return Err("Zone data exists below DNAME owner".into());
-                }
-            }
-        }
         for record in &records {
             let (offset, error) = match record.rtype {
                 Type::PTR => (Some(0), "PTR target is a CNAME alias"),
@@ -516,6 +506,7 @@ impl Zone {
                 return Err(error.into());
             }
         }
+        let dname_owners: std::collections::HashSet<_> = dnames.keys().cloned().collect();
         let mut nodes: BTreeMap<Name, ZoneNode> = BTreeMap::new();
         // RFC 1034 §3.1: ancestors may exist as empty nonterminals.
         // RFC 4592 §2.2.2: A node with descendants exists even without RRsets.
@@ -528,6 +519,14 @@ impl Zone {
                             covered == Type::SOA.0.to_be_bytes()
                                 || covered == Type::NS.0.to_be_bytes()
                         }));
+            // RFC 5936 §3.5: occluded records stay in `records` for AXFR, out of the lookup index.
+            if occluded(&record.owner, &dname_owners)? {
+                // RFC 6672 §2.4: A DNAME owner cannot have data at any descendant.
+                if !allow_occluded {
+                    return Err("Zone data exists below DNAME owner".into());
+                }
+                continue;
+            }
             // RFC 4592 §2.1.3: Wildcard names may have descendants and nested asterisks.
             let mut suffix = record.owner.as_wire();
             loop {
@@ -566,10 +565,10 @@ impl Zone {
         }
         let mut names: Vec<_> = nodes.into_values().collect();
         mark_cname_loops(&mut names, &records);
-        let tree = names
+        let nsec = names
             .iter()
             .enumerate()
-            .filter_map(|(index, node)| node.tree.then_some(index))
+            .filter_map(|(index, node)| node.types.contains_key(&Type::NSEC.0).then_some(index))
             .collect();
         Ok(Self {
             apex,
@@ -577,7 +576,7 @@ impl Zone {
             negative_ttl,
             records,
             names,
-            tree,
+            nsec,
         })
     }
 
@@ -599,17 +598,11 @@ impl Zone {
 
     // RFC 1712 §5: Return GPOS data only when stored for the queried owner.
     // RFC 2181 §5.3.2: Keep parent- and child-zone NXT records in separate Zone stores.
-    /// Find the records at an owner and type, without allocating.
+    /// Find the records at an owner and type, without allocating. Records that a DNAME occludes
+    /// are not found.
     pub fn rrset(&self, name: NameRef<'_>, kind: Type) -> impl Iterator<Item = &ZoneRecord> {
-        let mut wire = [0u8; 255];
-        let mut len = 0;
-        for label in name.labels() {
-            wire[len] = label.len() as u8;
-            len += 1;
-            wire[len..len + label.len()].copy_from_slice(label);
-            len += label.len();
-        }
-        self.records_at(&wire[..len + 1], kind)
+        let mut wire = [0; 255];
+        self.records_at(expand(name, &mut wire), kind)
     }
 
     // RFC 4343 §3: Owner lookup compares labels with ASCII case folding.
@@ -706,16 +699,53 @@ impl Zone {
         soa_serial(soa)
     }
 
+    // RFC 4035 §3.1.3.5: the last NSEC owner before `name`; glue has none (§2.3).
+    // RFC 4034 §4.1.1: it denies `name` only if its next name sorts after it, or wraps.
     pub(crate) fn previous_nsec(&self, name: &[u8]) -> Option<&ZoneRecord> {
-        let end = self.tree.partition_point(|index| {
-            canonical_cmp(self.names[*index].name.as_wire(), name) != std::cmp::Ordering::Greater
+        use std::cmp::Ordering::{Greater, Less};
+        let end = self.nsec.partition_point(|index| {
+            canonical_cmp(self.names[*index].name.as_wire(), name) == Less
         });
-        let node = self
-            .tree
-            .get(end.checked_sub(1)?)
-            .map(|index| &self.names[*index])?;
-        self.records_at(node.name.as_wire(), Type::NSEC).next()
+        let owner = self.names[*self.nsec.get(end.checked_sub(1)?)?]
+            .name
+            .as_wire();
+        self.records_at(owner, Type::NSEC).find(|rr| {
+            NameRef::parse(&rr.rdata, 0).is_ok_and(|next| {
+                let mut wire = [0; 255];
+                let next = expand(next, &mut wire);
+                canonical_cmp(name, next) == Less || canonical_cmp(next, owner) != Greater
+            })
+        })
     }
+}
+
+// RFC 1035 §3.1: Expand a borrowed name into bounded wire form for name lookup.
+fn expand<'a>(name: NameRef<'_>, wire: &'a mut [u8; 255]) -> &'a [u8] {
+    let mut len = 0;
+    for label in name.labels() {
+        wire[len] = label.len() as u8;
+        len += 1;
+        wire[len..len + label.len()].copy_from_slice(label);
+        len += label.len();
+    }
+    wire[len] = 0;
+    &wire[..len + 1]
+}
+
+// RFC 6672 §2.4: names strictly below a DNAME owner are occluded.
+fn occluded(owner: &Name, dname_owners: &std::collections::HashSet<Name>) -> Result<bool, String> {
+    if dname_owners.is_empty() {
+        return Ok(false);
+    }
+    let mut suffix = owner.as_wire();
+    while suffix[0] != 0 {
+        suffix = &suffix[1 + usize::from(suffix[0])..];
+        let ancestor = NameRef::parse(suffix, 0).map_err(|error| error.to_string())?;
+        if dname_owners.contains(&ancestor.to_name()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn soa_serial(soa: &ZoneRecord) -> Option<u32> {
@@ -868,7 +898,9 @@ fn write_set(
     dnssec: bool,
 ) -> Result<bool, pharos_server::Error> {
     // RFC 2308 §3: Negative-answer SOA and its RRSIG use min(TTL, MINIMUM).
-    let ttl_cap = (section == Section::Authority && kind == Type::SOA).then_some(zone.negative_ttl);
+    // RFC 9077 §3.2: so does every returned NSEC; the RRSIG Original TTL keeps it verifiable.
+    let ttl_cap = (kind == Type::NSEC || section == Section::Authority && kind == Type::SOA)
+        .then_some(zone.negative_ttl);
     let output_ttl = |ttl: u32| ttl_cap.map_or(ttl, |cap| ttl.min(cap));
     // RFC 2181 §10.2: PTR RRsets may contain multiple records.
     let mut has_records = false;
@@ -881,7 +913,7 @@ fn write_set(
                 owner,
                 rr.rtype,
                 rr.class,
-                // RFC 1035 §6.1.3, RFC 2308 §3: Emit Zone TTLs as relative seconds; cap SOA.
+                // RFC 1035 §6.1.3, RFC 2308 §3: Emit Zone TTLs as relative seconds; cap SOA and NSEC.
                 output_ttl(rr.ttl),
                 &rr.rdata,
             )
@@ -941,15 +973,8 @@ impl Zone {
         let Some(question) = cx.query.questions().next() else {
             return next.run(cx).await;
         };
-        let mut wire = [0u8; 255];
-        let mut len = 0;
-        for label in question.name.labels() {
-            wire[len] = label.len() as u8;
-            len += 1;
-            wire[len..len + label.len()].copy_from_slice(label);
-            len += label.len();
-        }
-        let name = &wire[..len + 1];
+        let mut wire = [0; 255];
+        let name = expand(question.name, &mut wire);
         if !contains(name, &self.apex) {
             return next.run(cx).await;
         }
@@ -1194,6 +1219,25 @@ impl Zone {
         {
             return next.run(cx).await;
         }
+        // RFC 2308 §2.1–2.2: a looked-up chain that ends in a denial brings its Zone's SOA and proof.
+        let denial = external.filter(|response| {
+            matches!(response.rcode(), Rcode::NOERROR | Rcode::NXDOMAIN)
+                && !response
+                    .answers()
+                    .any(|rr| rr.rtype == question.qtype || question.qtype == Type::ANY)
+                && response.authorities().any(|rr| rr.rtype == Type::SOA)
+        });
+        // RFC 2308 §2.2: a chain ending at a name of this Zone without QTYPE data is NODATA.
+        let chain_nodata = (count > 0 || dname.is_some())
+            && cut.is_none()
+            && !chain_limited
+            && !empty_alias
+            && !yxdomain
+            && lookup.is_none()
+            && !lookup_failed
+            && !matches!(question.qtype, Type::CNAME | Type::ANY)
+            && zone.records_at(target, question.qtype).next().is_none()
+            && zone.records_at(target, Type::CNAME).next().is_none();
         // RFC 6604 §3: The xNAME-chain response RCODE reflects the final query cycle.
         let rcode = if yxdomain {
             Rcode::YXDOMAIN
@@ -1202,9 +1246,12 @@ impl Zone {
         } else if let Some(response) = external {
             // RFC 1034 §5.2.2: Preserve an error response when an alias target does not exist.
             match response.rcode() {
-                Rcode::SERVFAIL => Rcode::SERVFAIL,
-                Rcode::NXDOMAIN => Rcode::NXDOMAIN,
-                _ => Rcode::NOERROR,
+                // RFC 1034 §4.3.2: this server does not serve the target; the alias is the answer.
+                Rcode::REFUSED => Rcode::NOERROR,
+                // RFC 6891 §6.1.3: an extended RCODE concerns that lookup, not this Response.
+                rcode if rcode.0 > 15 => Rcode::SERVFAIL,
+                // RFC 6604 §3: the last query cycle sets the chain's RCODE.
+                rcode => rcode,
             }
         // RFC 8659 §6.2: An unknown RR type at an existing name returns RCODE 0.
         // RFC 8020 §3.1: An empty non-terminal returns NOERROR with an empty Answer as NODATA.
@@ -1369,6 +1416,7 @@ impl Zone {
             // RFC 2181 §7.1: Place an SOA added to an authoritative answer in Authority.
             // RFC 2308 §3: Authoritative NODATA responses include the zone SOA in Authority.
             let authority_type = if rcode == Rcode::NXDOMAIN
+                || chain_nodata
                 || external.is_some_and(|response| {
                     response.rcode() == Rcode::NOERROR && response.answer_count() == 0
                 }) {
@@ -1385,32 +1433,55 @@ impl Zone {
                 for rr in response.authorities() {
                     copy_record(&mut builder, Section::Authority, rr)?;
                 }
-            } else if !(cut.is_none()
-                && name.eq_ignore_ascii_case(zone.apex.as_wire())
-                && question.qtype == Type::NS)
-            {
-                let owner = NameRef::parse(authority_owner, 0)
-                    .map_err(|_| pharos_server::Error::InvalidQuery)?;
-                // RFC 9471 §3.3: Referral responses copy delegated NS records to Authority.
-                // RFC 1034 §2.3: Return delegation referrals so clients continue resolving.
-                write_set(
-                    &mut builder,
-                    zone,
-                    authority_owner,
-                    owner,
-                    authority_type,
-                    Section::Authority,
-                    dnssec && cut.is_none(),
-                )?;
+            } else {
+                if denial.is_none()
+                    && !(cut.is_none()
+                        && name.eq_ignore_ascii_case(zone.apex.as_wire())
+                        && question.qtype == Type::NS)
+                {
+                    let owner = NameRef::parse(authority_owner, 0)
+                        .map_err(|_| pharos_server::Error::InvalidQuery)?;
+                    // RFC 9471 §3.3: Referral responses copy delegated NS records to Authority.
+                    // RFC 1034 §2.3: Return delegation referrals so clients continue resolving.
+                    write_set(
+                        &mut builder,
+                        zone,
+                        authority_owner,
+                        owner,
+                        authority_type,
+                        Section::Authority,
+                        dnssec && cut.is_none(),
+                    )?;
+                }
+                // RFC 2308 §2.1.1: a looked-up denial brings its SOA and proof, without NS records.
+                // RFC 4035 §3.1.3.3: a looked-up wildcard answer brings its NSEC too.
+                for rr in external.iter().flat_map(|response| response.authorities()) {
+                    let kind = match rr.rdata.get(..2) {
+                        Some(&[high, low]) if rr.rtype == Type::RRSIG => {
+                            Type(u16::from_be_bytes([high, low]))
+                        }
+                        _ => rr.rtype,
+                    };
+                    if matches!(kind, Type::NSEC | Type::NSEC3)
+                        || kind == Type::SOA && denial.is_some()
+                    {
+                        copy_record(&mut builder, Section::Authority, rr)?;
+                    }
+                }
             }
             // RFC 4035 §3.1.3.1: authenticated NODATA includes the owner's NSEC proof.
-            if dnssec && !found && cut.is_none() && (exact || synthesized) {
+            let nodata_at = if chain_nodata {
+                Some(target)
+            } else {
+                (!found && cut.is_none() && (exact || synthesized)).then_some(source)
+            };
+            if dnssec && let Some(nodata_at) = nodata_at {
                 let owner =
-                    NameRef::parse(source, 0).map_err(|_| pharos_server::Error::InvalidQuery)?;
+                    NameRef::parse(nodata_at, 0).map_err(|_| pharos_server::Error::InvalidQuery)?;
                 write_set(
                     &mut builder,
                     zone,
-                    source,
+                    nodata_at,
                     owner,
                     Type::NSEC,
                     Section::Authority,
@@ -1488,7 +1559,17 @@ impl Zone {
                 && synthesized
                 && let Some(rr) = zone.previous_nsec(name)
                 // RFC 4035 §3.1.3.4: Include a shared wildcard NSEC proof only once.
-                && !source.eq_ignore_ascii_case(rr.owner.as_wire())
+                // RFC 4035 §3.1.3.3: a wildcard answer has no NODATA NSEC to share it with.
+                && (found || !source.eq_ignore_ascii_case(rr.owner.as_wire()))
+                // RFC 4035 §3.1.3.4: nor when the end of the chain has sent the same NSEC.
+                && !(chain_nodata && target.eq_ignore_ascii_case(rr.owner.as_wire()))
+                && !external.is_some_and(|response| {
+                    response.authorities().any(|sent| {
+                        sent.rtype == Type::NSEC
+                            && NameRef::parse(rr.owner.as_wire(), 0)
+                                .is_ok_and(|owner| sent.name == owner)
+                    })
+                })
             {
                 // RFC 4035 §3.1.3.4: Keep denial NSEC and RRSIG owner names literal in Authority.
                 let owner = NameRef::parse(rr.owner.as_wire(), 0)

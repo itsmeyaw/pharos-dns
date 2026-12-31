@@ -1,6 +1,7 @@
 use super::*;
 use crate::{Action, Protocol};
 use std::{
+    net::SocketAddr,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };

@@ -12,7 +12,10 @@ use std::sync::{Arc, Mutex};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::{net::UdpSocket, sync::watch};
 
-use crate::{Action, Handler, Protocol};
+use crate::{
+    Action, Handler, Protocol,
+    udp_source::{self, Reply},
+};
 
 /// Apply the Listener's PROXY settings to one datagram: the payload offset and the client address.
 pub(crate) fn proxied<H: Handler>(
@@ -60,7 +63,7 @@ struct SlotData {
     // PROXY protocol v2 TLVs, hex-encoded; empty when the datagram carried none.
     tlv: String,
     response: Option<Vec<u8>>,
-    peer: Option<(SocketAddr, SocketAddr)>,
+    peer: Option<(Reply, SocketAddr)>,
     done: bool,
 }
 
@@ -98,7 +101,7 @@ impl Slot {
     pub(crate) fn prepare(
         &mut self,
         query: &[u8],
-        (peer, client): (SocketAddr, SocketAddr),
+        (reply, client): (Reply, SocketAddr),
         tlv: &str,
         response: Option<Vec<u8>>,
     ) {
@@ -109,7 +112,7 @@ impl Slot {
         data.tlv.clear();
         data.tlv.push_str(tlv);
         // RFC 4007 §8: Retain the scoped peer address for processing and replies.
-        data.peer = Some((peer, client));
+        data.peer = Some((reply, client));
         if response.is_some() {
             data.response = response;
         }
@@ -134,14 +137,14 @@ async fn serve_slot<H: Handler>(
 ) {
     loop {
         // Rust Future::poll: idle slots are polled explicitly after input is installed.
-        let (query, tlv, response, peer, client) = poll_fn(|_| {
+        let (query, tlv, response, reply, client) = poll_fn(|_| {
             let mut data = data.lock().unwrap();
             match data.peer.take() {
-                Some((peer, client)) => Poll::Ready((
+                Some((reply, client)) => Poll::Ready((
                     std::mem::take(&mut data.query),
                     std::mem::take(&mut data.tlv),
                     data.response.take(),
-                    peer,
+                    reply,
                     client,
                 )),
                 None => Poll::Pending,
@@ -165,29 +168,16 @@ async fn serve_slot<H: Handler>(
         if action == Action::Respond {
             // RFC 2181 §4.2: Preserve the Query's source port for the queued UDP reply.
             if let Some(stack) = response.stack {
-                stack.push(response.data.take().unwrap(), peer);
-            } else {
-                // RFC 2181 §4.2: Send each UDP reply to the Query's source port.
-                // RFC 7766 §5: Send DNS responses over UDP when queries arrive over UDP.
-                #[cfg(target_os = "linux")]
-                let result = socket
-                    .async_io(tokio::io::Interest::WRITABLE, || {
-                        crate::udp_linux::send(&socket, response.data.as_ref().unwrap(), peer)
-                    })
-                    .await;
-                // RFC 7766 §5: Send DNS responses over UDP when queries arrive over UDP.
-                #[cfg(not(target_os = "linux"))]
-                let result = socket
-                    .send_to(response.data.as_ref().unwrap(), peer)
-                    .await
-                    .map(|_| ());
-                if let Err(error) = result {
-                    crate::logging::log(
-                        "ERROR",
-                        "server",
-                        &format!("UDP Response to {peer} failed: {error}"),
-                    );
-                }
+                stack.push(response.data.take().unwrap(), reply);
+            } else if let Err(error) =
+                udp_source::send(&socket, response.data.as_ref().unwrap(), reply).await
+            {
+                let peer = reply.peer;
+                crate::logging::log(
+                    "ERROR",
+                    "server",
+                    &format!("UDP Response to {peer} failed: {error}"),
+                );
             }
         }
         let mut data = data.lock().unwrap();
@@ -272,14 +262,16 @@ async fn receive_probe<H: Handler>(
 ) -> io::Result<()> {
     // RFC 5625 §4.4.3: Receive up to 65,535 octets, exceeding the 4,096-octet requirement.
     let buffer = scratch.get_or_insert_with(|| vec![0; 65535]);
-    let (length, peer) = socket.recv_from(buffer).await?;
+    // Overload path: a bound socket just finds no packet information here.
+    let (length, reply) = udp_source::recv(socket, true, buffer).await?;
+    let peer = reply.peer;
     if let Some(cancelled) = handler.parallel_query(&buffer[..length], crate::canonical_peer(peer))
     {
         spawn_parallel(
             Arc::clone(socket),
             Arc::clone(handler),
             &buffer[..length],
-            peer,
+            reply,
             shutdown,
             cancelled,
             stack.cloned(),
@@ -368,12 +360,13 @@ pub(crate) fn spawn_parallel<H: Handler>(
     socket: Arc<UdpSocket>,
     handler: Arc<H>,
     query: &[u8],
-    peer: SocketAddr,
+    reply: Reply,
     mut shutdown: watch::Receiver<bool>,
     mut cancelled: watch::Receiver<bool>,
     stack: Option<Arc<crate::shed::ShedStack>>,
 ) {
     let query = query.to_vec();
+    let peer = reply.peer;
     tokio::spawn(async move {
         if *cancelled.borrow() {
             return;
@@ -417,9 +410,9 @@ pub(crate) fn spawn_parallel<H: Handler>(
         match action {
             Some(Ok(Action::Respond)) => {
                 if let Some(stack) = &response.stack {
-                    stack.push(response.data.take().unwrap(), peer);
+                    stack.push(response.data.take().unwrap(), reply);
                 } else if let Err(error) =
-                    socket.send_to(response.data.as_ref().unwrap(), peer).await
+                    udp_source::send(&socket, response.data.as_ref().unwrap(), reply).await
                 {
                     crate::logging::log(
                         "ERROR",
@@ -436,6 +429,13 @@ pub(crate) fn spawn_parallel<H: Handler>(
 
 // RFC 1995 §2: Use the normal UDP socket path, which leaves datagram checksums to the system.
 pub(crate) fn bind(address: SocketAddr) -> io::Result<StdUdpSocket> {
+    bind_with(address, udp_source::enable)
+}
+
+fn bind_with(
+    address: SocketAddr,
+    enable: fn(&Socket, bool) -> io::Result<()>,
+) -> io::Result<StdUdpSocket> {
     let socket = Socket::new(
         Domain::for_address(address),
         Type::DGRAM,
@@ -448,8 +448,28 @@ pub(crate) fn bind(address: SocketAddr) -> io::Result<StdUdpSocket> {
     #[cfg(unix)]
     socket.set_reuse_port(true)?;
     socket.set_nonblocking(true)?;
+    // RFC 2181 §4.1: only a wildcard socket must learn each Query's destination address.
+    if address.ip().is_unspecified()
+        && let Err(error) = enable(&socket, address.is_ipv6())
+    {
+        warn_no_destination(address, &error);
+    }
     socket.bind(&address.into())?;
     Ok(socket.into())
+}
+
+// A Listener binds its worker sockets one after another: warn for the first of them only.
+fn warn_no_destination(address: SocketAddr, error: &io::Error) {
+    static WARNED: Mutex<Option<SocketAddr>> = Mutex::new(None);
+    if WARNED.lock().unwrap().replace(address) != Some(address) {
+        crate::logging::log(
+            "WARN",
+            "server",
+            &format!(
+                "UDP Listener {address}: cannot learn the address each Query was sent to ({error}); replies use a source address chosen by the kernel"
+            ),
+        );
+    }
 }
 
 // Growing the descriptor table waits for an RCU grace period once threads exist (~25 ms here).
@@ -502,14 +522,15 @@ fn spawn_shed<H: Handler>(
         let mut free = Vec::new();
         let mut scratch = None;
         let mut proxy = crate::proxyproto::UdpState::default();
+        let wildcard = socket.local_addr()?.ip().is_unspecified();
         loop {
             let received = tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
                 result = pending.join_next(), if !pending.is_empty() => { recycle(result, &mut free); continue; },
-                received = socket.recv_from(&mut query) => received,
+                received = udp_source::recv(&socket, wildcard, &mut query) => received,
             };
-            let (length, peer) = match received {
+            let (length, reply) = match received {
                 Ok(message) => message,
                 Err(error) => {
                     crate::logging::log("ERROR", "server", &format!("UDP receive failed: {error}"));
@@ -517,7 +538,8 @@ fn spawn_shed<H: Handler>(
                     continue;
                 }
             };
-            let Some((start, client)) = proxied(&*handler, &mut proxy, &query[..length], peer)
+            let Some((start, client)) =
+                proxied(&*handler, &mut proxy, &query[..length], reply.peer)
             else {
                 continue;
             };
@@ -529,7 +551,7 @@ fn spawn_shed<H: Handler>(
                     Arc::clone(&socket),
                     Arc::clone(&handler),
                     &query[start..length],
-                    peer,
+                    reply,
                     shutdown.clone(),
                     cancelled,
                     Some(Arc::clone(&stack)),
@@ -557,7 +579,7 @@ fn spawn_shed<H: Handler>(
             take_slot(&mut slot, &mut free, &handler, &socket, Some(&stack));
             slot.as_mut().unwrap().prepare(
                 &query[start..length],
-                (peer, client),
+                (reply, client),
                 &proxy.tlv,
                 Some(response),
             );
@@ -615,13 +637,14 @@ fn spawn_plain<H: Handler>(
         let mut free = Vec::new();
         let mut scratch = None;
         let mut proxy = crate::proxyproto::UdpState::default();
+        let wildcard = socket.local_addr()?.ip().is_unspecified();
         'read: loop {
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => break 'read,
                 result = pending.join_next(), if !pending.is_empty() => { recycle(result, &mut free); continue; },
-                received = socket.recv_from(&mut query) => {
-                    let (length, peer) = match received {
+                received = udp_source::recv(&socket, wildcard, &mut query) => {
+                    let (length, reply) = match received {
                         Ok(message) => message,
                         Err(error) => {
                             crate::logging::log("ERROR", "server", &format!("UDP receive failed: {error}"));
@@ -632,14 +655,14 @@ fn spawn_plain<H: Handler>(
                             continue;
                         }
                     };
-                    let Some((start, client)) = proxied(&*handler, &mut proxy, &query[..length], peer) else { continue };
+                    let Some((start, client)) = proxied(&*handler, &mut proxy, &query[..length], reply.peer) else { continue };
                     if let Some(cancelled) = handler.parallel_query(&query[start..length], client) {
-                        spawn_parallel(Arc::clone(&socket), Arc::clone(&handler), &query[start..length], peer, shutdown.clone(), cancelled, None);
+                        spawn_parallel(Arc::clone(&socket), Arc::clone(&handler), &query[start..length], reply, shutdown.clone(), cancelled, None);
                         continue;
                     }
                     if !capacity(&mut pending, &mut free, &mut shutdown, &socket, &handler, None, &mut scratch).await { break 'read; }
                     take_slot(&mut slot, &mut free, &handler, &socket, None);
-                    slot.as_mut().unwrap().prepare(&query[start..length], (peer, client), &proxy.tlv, None);
+                    slot.as_mut().unwrap().prepare(&query[start..length], (reply, client), &proxy.tlv, None);
                     dispatch(&mut slot, &mut pending, &mut free, &handler, &socket, None).await;
                 }
             }

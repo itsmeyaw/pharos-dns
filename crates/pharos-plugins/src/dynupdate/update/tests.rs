@@ -631,3 +631,22 @@ fn coredns_delete_rrset_and_specific_record() {
             .any(|rr| rr.owner.to_string() == "www.example.org.")
     );
 }
+
+// RFC 6672 §2.4: an UPDATE cannot add data below a DNAME owner.
+#[test]
+fn ignores_data_added_below_a_dname() {
+    let original = zone();
+    let dname = rr(
+        "alias.example.org.",
+        Type::DNAME,
+        Class::IN,
+        "target.example.org.".parse::<Name>().unwrap().as_wire(),
+    );
+    let (with_dname, _) = original.apply_updates(&[dname]).unwrap();
+    let below = rr("x.alias.example.org.", Type::A, Class::IN, &[192, 0, 2, 9]);
+
+    let (unchanged, changed) = with_dname.apply_updates(&[below]).unwrap();
+
+    assert!(!changed);
+    assert_eq!(unchanged.records().len(), with_dname.records().len());
+}

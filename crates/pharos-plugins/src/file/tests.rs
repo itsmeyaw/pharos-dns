@@ -1218,7 +1218,7 @@ async fn nxdomain_below_ent_proves_qname_and_closest_wildcard() {
         }
     }
     let apex: Name = "example.org.".parse().unwrap();
-    let text = "@ 3600 IN SOA ns.example.org. hostmaster.example.org. 1 2 3 4 5\n@ 3600 IN NS ns.example.org.\n@ 3600 IN NSEC *.example.org. SOA NS NSEC\n*.example.org. 60 IN TXT \"wild\"\n*.example.org. 60 IN NSEC a.example.org. TXT NSEC\na 60 IN A 192.0.2.1\na 60 IN NSEC leaf.empty.example.org. A NSEC\nleaf.empty 60 IN A 192.0.2.2\nleaf.empty 60 IN NSEC x.empty.example.org. A NSEC\n";
+    let text = "@ 3600 IN SOA ns.example.org. hostmaster.example.org. 1 2 3 4 5\n@ 3600 IN NS ns.example.org.\n@ 3600 IN NSEC *.example.org. SOA NS NSEC\n*.example.org. 60 IN TXT \"wild\"\n*.example.org. 60 IN NSEC a.example.org. TXT NSEC\na 60 IN A 192.0.2.1\na 60 IN NSEC leaf.empty.example.org. A NSEC\nleaf.empty 60 IN A 192.0.2.2\nleaf.empty 60 IN NSEC example.org. A NSEC\n";
     let records = ZoneParser::new(text.as_bytes(), apex.clone(), "test")
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
@@ -1639,4 +1639,64 @@ fn sticky_open_error_leaves_later_zone_mtime_unset_for_recovery() {
     assert_eq!(*zone.modified.lock().unwrap(), None);
     assert!(zone.reload());
     assert_eq!(zone.current.load().as_ref().unwrap().serial(), Some(1));
+}
+
+// RFC 6672 §5.2 adds a DNAME over existing data; RFC 5936 §3.5 keeps the occluded names in AXFR.
+#[cfg(feature = "plugin-transfer")]
+#[tokio::test]
+async fn dname_occluded_records_are_transferred_but_never_answered() {
+    let apex: Name = "example.org.".parse().unwrap();
+    let text = "@ 60 IN SOA ns.example.org. hostmaster.example.org. 1 2 3 4 5\n@ 60 IN NS ns.example.org.\nchild.d 60 IN A 192.0.2.1\nalias 60 IN CNAME child.d\n";
+    let records = ZoneParser::new(text.as_bytes(), apex.clone(), "test")
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let dname = pharos_proto::zone::ZoneRecord {
+        owner: "d.example.org.".parse().unwrap(),
+        class: Class::IN,
+        rtype: Type::DNAME,
+        ttl: 60,
+        rdata: "elsewhere.test."
+            .parse::<Name>()
+            .unwrap()
+            .as_wire()
+            .to_vec(),
+    };
+    let zone = Zone::from_records(apex.clone(), records)
+        .unwrap()
+        .apply_updates(&[dname])
+        .unwrap()
+        .0;
+
+    let occluded: Name = "child.d.example.org.".parse().unwrap();
+    let (_, wire) = zone_response(&zone, &occluded, Type::A, Class::IN, false).await;
+    let response = Message::parse(&wire).unwrap();
+    assert_eq!(
+        response.answers().map(|rr| rr.rtype).collect::<Vec<_>>(),
+        [Type::DNAME, Type::CNAME]
+    );
+    // A CNAME to the occluded name restarts at the DNAME too.
+    let alias: Name = "alias.example.org.".parse().unwrap();
+    let (_, wire) = zone_response(&zone, &alias, Type::A, Class::IN, false).await;
+    let response = Message::parse(&wire).unwrap();
+    assert!(response.answers().all(|rr| rr.rtype != Type::A));
+
+    let mut stream = Arc::new(zone)
+        .transfer(crate::transfer::TransferRequest {
+            id: 1,
+            flags: 0,
+            zone: NameRef::parse(apex.as_wire(), 0).unwrap(),
+            qtype: Type::AXFR,
+            qclass: Class::IN,
+            serial: 0,
+            protocol: Protocol::Tcp,
+        })
+        .unwrap();
+    let mut message = Vec::new();
+    assert!(stream.next(&mut message).unwrap());
+    let transfer = Message::parse(&message).unwrap();
+    assert!(
+        transfer
+            .answers()
+            .any(|rr| rr.rtype == Type::A && rr.name.to_string() == "child.d.example.org.")
+    );
 }

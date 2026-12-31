@@ -206,7 +206,8 @@ fn build(apex: Name, mut records: Vec<ZoneRecord>, want_catalog: bool) -> Result
         None
     };
     // RFC 1034 §4.3.5: replace the Zone only with a complete, valid transfer.
-    Ok((crate::zone::Zone::from_records(apex, records)?, catalog))
+    let zone = crate::zone::Zone::from_transferred_records(apex, records)?;
+    Ok((zone, catalog))
 }
 
 async fn transfer_inner(

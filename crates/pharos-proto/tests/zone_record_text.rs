@@ -69,7 +69,7 @@ fn supported_types_match_zone_parser() {
         "@ 60 IN A 192.0.2.1",
         "www.example. IN 60 A 192.0.2.1",
         "www.example. A 192.0.2.1",
-        "www.example. 1h30m ch A 192.0.2.1",
+        "www.example. 1h30m ch TXT x",
         "www.example. IN AAAA 2001:db8::1",
         "www.example. 5 IN NS ns1",
         "www.example. 5 IN CNAME target.example.com.",
