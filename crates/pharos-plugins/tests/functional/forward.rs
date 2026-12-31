@@ -12,7 +12,10 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use tokio::net::UdpSocket;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, UdpSocket},
+};
 
 // RFC 2931 §3.1: a SIG(0) is a SIG RR with Type Covered 0, here a root signer and four signature octets.
 const SIG0: [u8; 34] = [
@@ -533,6 +536,35 @@ async fn forward_alone_allows_non_in_queries_through_listener_admission() {
     upstream.await.unwrap();
 }
 
+// RFC 5625 §4.3: TKEY is proxied; RFC 2930 §3: it keeps NOTIMP where no forwarder serves the name.
+#[tokio::test]
+async fn tkey_queries_reach_the_forwarder() {
+    for (from, expected) in [(".", Rcode::NOERROR), ("other.example.", Rcode::NOTIMP)] {
+        let (address, upstream) = fake(0, false).await;
+        let text = format!(".:0 {{\n forward {from} {address}\n}}");
+        let blocks = configure::<Chain>(&parse("Corefile", &text).unwrap(), directives()).unwrap();
+        let (mut listeners, _) = servers(blocks).unwrap();
+        let (_, server) = listeners.drain().next().unwrap();
+        let mut query = QUERY.to_vec();
+        let end = query.len();
+        query[end - 4..].copy_from_slice(&[0, 249, 0, 255]);
+        let mut response = Vec::with_capacity(65535);
+        assert_eq!(
+            server
+                .handle(
+                    &query,
+                    "127.0.0.1:1000".parse().unwrap(),
+                    Protocol::Udp,
+                    &mut response,
+                )
+                .await,
+            Action::Respond
+        );
+        assert_eq!(Message::parse(&response).unwrap().rcode(), expected);
+        upstream.abort();
+    }
+}
+
 #[tokio::test]
 async fn forwards_query_and_restores_client_id() {
     let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -695,6 +727,48 @@ async fn tsig_responses_pass_through_unchanged() {
         // RFC 8945 §5.5: the Message reaches the client as the Upstream signed it.
         assert_eq!(response[2..], task.await.unwrap()[2..], "{signed_query}");
     }
+}
+
+#[tokio::test]
+async fn signed_exchange_with_opt_verifies_through_a_udp_upstream() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = upstream.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut wire = [0; 512];
+        let (len, peer) = upstream.recv_from(&mut wire).await.unwrap();
+        let reply = crate::signed_relay::respond(&wire[..len]);
+        upstream.send_to(&reply, peer).await.unwrap();
+    });
+    let corefile = format!(".:0 {{\n forward . {address}\n}}");
+    let blocks = configure::<Chain>(&parse("Corefile", &corefile).unwrap(), directives()).unwrap();
+    let (mut listeners, _lifecycle) = servers(blocks).unwrap();
+    let (_, server) = listeners.drain().next().unwrap();
+
+    crate::signed_relay::verify_through_listener(server).await;
+
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn signed_exchange_with_opt_verifies_through_a_tcp_upstream() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = upstream.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = upstream.accept().await.unwrap();
+        let mut wire = vec![0; stream.read_u16().await.unwrap() as usize];
+        stream.read_exact(&mut wire).await.unwrap();
+        let reply = crate::signed_relay::respond(&wire);
+        stream.write_u16(reply.len() as u16).await.unwrap();
+        stream.write_all(&reply).await.unwrap();
+    });
+    let corefile = format!(".:0 {{\n forward . {address} {{\n  force_tcp\n }}\n}}");
+    let blocks = configure::<Chain>(&parse("Corefile", &corefile).unwrap(), directives()).unwrap();
+    let (mut listeners, _lifecycle) = servers(blocks).unwrap();
+    let (_, server) = listeners.drain().next().unwrap();
+
+    crate::signed_relay::verify_through_listener(server).await;
+
+    task.await.unwrap();
 }
 
 #[tokio::test]

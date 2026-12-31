@@ -371,6 +371,19 @@ fn main() {
     if enabled.contains(&"dynupdate") {
         code.push_str("fn accepts_update(&self) -> bool { self.dynupdate.is_some() }\n");
     }
+    let forwarders: Vec<String> = ["forward", "grpc"]
+        .iter()
+        .filter(|name| enabled.contains(name))
+        .map(|name| format!("self.{name}.is_some()"))
+        .collect();
+    if !forwarders.is_empty() {
+        writeln!(
+            code,
+            "fn forwards_queries(&self) -> bool {{ {} }}",
+            forwarders.join(" || ")
+        )
+        .unwrap();
+    }
     if enabled.contains(&"view") {
         code.push_str("fn has_view(&self) -> bool { self.view.is_some() }\nfn view_name(&self) -> &str { self.view.as_ref().map_or(\"\", |view| view.name.as_ref()) }\nfn matches_view(&self, cx: &pharos_server::Context<'_>) -> bool { self.view.as_ref().is_none_or(|view| view.matches(cx)) }\n");
     }

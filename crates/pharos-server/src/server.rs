@@ -24,6 +24,10 @@ pub trait Chain: Send + Sync + 'static {
     fn accepts_update(&self) -> bool {
         false
     }
+    /// Whether this Server Block forwards Queries to an Upstream.
+    fn forwards_queries(&self) -> bool {
+        false
+    }
     /// Whether this Chain resets and collects Metadata before its filters.
     fn has_metadata_collector(&self) -> bool {
         false
@@ -82,6 +86,9 @@ impl<C: Chain> Chain for Arc<C> {
     }
     fn accepts_update(&self) -> bool {
         self.as_ref().accepts_update()
+    }
+    fn forwards_queries(&self) -> bool {
+        self.as_ref().forwards_queries()
     }
     fn has_metadata_collector(&self) -> bool {
         self.as_ref().has_metadata_collector()
@@ -569,7 +576,19 @@ impl<C: Chain> Server<C> {
         let mut error_logged = false;
         let mut tsig_signing = None;
         let mut forwarded_response = false;
-        let outcome = if let Some(block) = block {
+        let tkey = query.opcode() == pharos_proto::Opcode::QUERY
+            && query
+                .questions()
+                .next()
+                .is_some_and(|question| question.qtype == pharos_proto::Type::TKEY);
+        let outcome = if tkey
+            && !block
+                .and_then(|block| block.chain())
+                .is_some_and(Chain::forwards_queries)
+        {
+            // RFC 2930 §3: A server without TKEY service returns NOTIMP (or REFUSED).
+            Outcome::Unanswered(Rcode::NOTIMP)
+        } else if let Some(block) = block {
             if let Some(chain) = block.chain() {
                 // RFC 2136 §3: Return NOTIMP when UPDATE is not implemented.
                 if query.opcode() == pharos_proto::Opcode::UPDATE && !chain.accepts_update() {
@@ -645,6 +664,15 @@ impl<C: Chain> Server<C> {
                 // RFC 9520 §2.2: a query outside every configured zone is refused.
                 Outcome::Unanswered(Rcode::REFUSED)
             }
+        };
+        // RFC 5625 §4.3 and RFC 2930 §3: only an Upstream's Response serves TKEY; local data does not.
+        let outcome = match outcome {
+            Outcome::Response | Outcome::Error(Error::NoNextPlugin)
+                if tkey && !forwarded_response =>
+            {
+                Outcome::Unanswered(Rcode::NOTIMP)
+            }
+            outcome => outcome,
         };
         if outcome == Outcome::Response
             && forwarded_response

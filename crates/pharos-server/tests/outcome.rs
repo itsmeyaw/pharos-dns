@@ -282,30 +282,27 @@ fn errors_are_logged_and_answered_and_other_codes_are_dropped() {
     );
 }
 
+// RFC 6891 §6.1.1: OPT may precede other Additional records. They stay while only the OPT's CLASS
+// and TTL change; a change of its options would move the compression targets behind it.
 #[test]
-fn nonfinal_opt_keeps_its_options_and_discards_following_records() {
-    let wire = query(true);
-    let query = Message::parse(&wire).unwrap();
-    let mut response = response(1);
-    response[11] = 2;
-    response.extend_from_slice(&[0, 0, 41, 2, 0, 0, 0, 0, 0, 0, 5, 0, 3, 0, 1, b'x']);
-    response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 127, 0, 0, 1]);
-    assert_eq!(
-        finish_outcome(
-            query,
-            Protocol::Udp,
-            Outcome::Response,
-            &mut response,
-            |_| panic!()
-        ),
-        Action::Respond
-    );
-    let message = Message::parse(&response).unwrap();
-    assert!(!message.tc());
-    assert_eq!(message.additional_count(), 1);
-    let opt = message.opt().unwrap();
-    assert_eq!(opt.udp_payload_size(), 4096);
-    assert_eq!(opt.options().as_bytes(), &[0, 3, 0, 1, b'x']);
+fn nonfinal_opt_keeps_following_records_unless_its_options_change() {
+    let kept = [0, 3, 0, 1, b'x'];
+    let keepalive = [0, 3, 0, 1, b'x', 0, 11, 0, 2, 0, 100];
+    let glue = [0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 127, 0, 0, 1];
+    for (options, additionals) in [(&kept[..], 2), (&keepalive, 1)] {
+        let mut upstream = response_with_options(1, options);
+        upstream[11] += 1;
+        upstream.extend_from_slice(&glue);
+        let response = finished(&query(true), Protocol::Udp, upstream);
+        let message = Message::parse(&response).unwrap();
+        assert!(!message.tc());
+        assert_eq!(message.additional_count(), additionals);
+        assert_eq!(response.ends_with(&glue), additionals == 2);
+        let opt = message.opt().unwrap();
+        assert_eq!(opt.udp_payload_size(), 4096);
+        assert!(opt.dnssec_ok());
+        assert_eq!(opt.options().as_bytes(), &kept);
+    }
 }
 
 #[test]
@@ -647,4 +644,259 @@ fn truncation_omits_whole_additional_rrsets_and_flags_missing_in_domain_glue() {
             "{referral} {server_zone}"
         );
     }
+}
+
+// RFC 6891 §6.1.1: error Responses, including the fallback for a malformed Response, keep the OPT.
+#[test]
+fn error_responses_to_edns_queries_include_opt() {
+    let wire = query(true);
+    let query = Message::parse(&wire).unwrap();
+    for outcome in [
+        Outcome::Unanswered(Rcode::REFUSED),
+        Outcome::Error(Error::NoNextPlugin),
+        Outcome::Response,
+    ] {
+        let mut response = vec![0xff; 7];
+        finish_outcome(query, Protocol::Udp, outcome, &mut response, |_| {});
+        let message = Message::parse(&response).unwrap();
+        assert!(message.opt().unwrap().dnssec_ok());
+        assert_eq!(message.opt().unwrap().udp_payload_size(), 4096);
+    }
+}
+
+const NOW: u64 = 1_000;
+
+fn tsig_key() -> pharos_proto::TsigKey {
+    pharos_proto::TsigKey::new(
+        "key.".parse().unwrap(),
+        pharos_proto::TsigAlgorithm::Sha256,
+        b"secret",
+    )
+}
+
+// RFC 6891 §7: a Response truncated for Pharos's own TSIG still includes the OPT.
+#[test]
+fn truncated_signed_response_keeps_the_opt() {
+    use pharos_server::{TsigSigning, finish_outcome_signed};
+    let key = std::sync::Arc::new(tsig_key());
+    let mut wire = query(true);
+    wire[22..24].copy_from_slice(&512_u16.to_be_bytes());
+    key.sign(&mut wire, NOW, 300, None).unwrap();
+    let mac = key.verify(&wire, NOW, None, 0).unwrap().mac;
+    let mut response = response(8);
+    finish_outcome_signed(
+        Message::parse(&wire).unwrap(),
+        Protocol::Udp,
+        Outcome::Response,
+        &mut response,
+        Some(TsigSigning::Signed {
+            key: std::sync::Arc::clone(&key),
+            time: NOW,
+            fudge: 300,
+            reserved: 5 + 26 + 13 + 32,
+        }),
+        |e| panic!("{e}"),
+    );
+    let message = Message::parse(&response).unwrap();
+    assert!(response.len() <= 512);
+    assert!(message.tc());
+    assert!(message.opt().is_some());
+    key.verify(&response, NOW, Some(mac), 0).unwrap();
+}
+
+/// A Query for `a. IN A` with an OPT carrying `options`, advertising `size`.
+fn edns_query_with(size: u16, options: &[u8]) -> Vec<u8> {
+    let mut wire = query(true);
+    wire[22..24].copy_from_slice(&size.to_be_bytes());
+    wire[28..30].copy_from_slice(&(options.len() as u16).to_be_bytes());
+    wire.extend_from_slice(options);
+    wire
+}
+
+/// Append an OPT with `options` to `response`.
+fn push_opt(response: &mut Vec<u8>, options: &[u8]) {
+    response[11] += 1;
+    response.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0]);
+    response.extend_from_slice(&(options.len() as u16).to_be_bytes());
+    response.extend_from_slice(options);
+}
+
+/// `count` 150-octet TXT Answers followed by an OPT with `options`.
+fn response_with_options(count: usize, options: &[u8]) -> Vec<u8> {
+    let mut wire = response(count);
+    push_opt(&mut wire, options);
+    wire
+}
+
+fn finished(query: &[u8], protocol: Protocol, mut response: Vec<u8>) -> Vec<u8> {
+    let action = finish_outcome(
+        Message::parse(query).unwrap(),
+        protocol,
+        Outcome::Response,
+        &mut response,
+        |e| panic!("{e}"),
+    );
+    assert_eq!(action, Action::Respond);
+    response
+}
+
+fn options_of(response: &[u8]) -> &[u8] {
+    Message::parse(response)
+        .unwrap()
+        .opt()
+        .unwrap()
+        .options()
+        .as_bytes()
+}
+
+// RFC 7828 §3.3.2: the Upstream's keepalive timeout describes another session and is not relayed.
+#[test]
+fn upstream_tcp_keepalive_is_not_relayed() {
+    let other = [0, 3, 0, 1, b'x'];
+    let keepalive = [0, 11, 0, 2, 0, 100];
+    let upstream = [&keepalive[..], &other].concat();
+    for (query_options, protocol) in [
+        (&[][..], Protocol::Udp),
+        (&[0, 11, 0, 0][..], Protocol::Tcp),
+    ] {
+        let response = finished(
+            &edns_query_with(1232, query_options),
+            protocol,
+            response_with_options(1, &upstream),
+        );
+        assert_eq!(options_of(&response), &other);
+    }
+}
+
+// RFC 7871 §6: SCOPE PREFIX-LENGTH is 0 in Queries; an echo of the Query's option carries 0.
+#[test]
+fn echoed_client_subnet_has_scope_zero() {
+    let scoped = [0, 8, 0, 7, 0, 1, 24, 24, 192, 0, 2];
+    let zeroed = [0, 8, 0, 7, 0, 1, 24, 0, 192, 0, 2];
+    let tailored = [0, 8, 0, 7, 0, 1, 24, 16, 192, 0, 2];
+    let query = edns_query_with(1232, &scoped);
+    for upstream in [
+        response(1),
+        response_with_options(1, &[]),
+        response_with_options(1, &scoped),
+    ] {
+        let response = finished(&query, Protocol::Udp, upstream);
+        assert_eq!(options_of(&response), &zeroed);
+    }
+    // RFC 7871 §7.3.1: the Upstream's own scope is relayed to a valid Query.
+    let response = finished(
+        &edns_query_with(1232, &zeroed),
+        Protocol::Udp,
+        response_with_options(1, &tailored),
+    );
+    assert_eq!(options_of(&response), &tailored);
+    let mut error = Vec::with_capacity(512);
+    finish_outcome(
+        Message::parse(&query).unwrap(),
+        Protocol::Udp,
+        Outcome::Unanswered(Rcode::REFUSED),
+        &mut error,
+        |_| panic!(),
+    );
+    assert_eq!(options_of(&error), &zeroed);
+}
+
+fn ede(text_len: usize) -> Vec<u8> {
+    let mut option = vec![0, 15];
+    option.extend_from_slice(&(text_len as u16 + 2).to_be_bytes());
+    option.extend_from_slice(&[0, 6]);
+    option.extend(std::iter::repeat_n(b'e', text_len));
+    option
+}
+
+// RFC 8914 §3: EDE is dropped, EXTRA-TEXT first, before other data.
+#[test]
+fn oversized_ede_loses_its_text_before_any_answer() {
+    let query = edns_query_with(512, &[]);
+    let response = finished(&query, Protocol::Udp, response_with_options(2, &ede(200)));
+    let message = Message::parse(&response).unwrap();
+    assert!(response.len() <= 512);
+    assert!(!message.tc());
+    assert_eq!(message.answer_count(), 2);
+    assert_eq!(options_of(&response), &[0, 15, 0, 2, 0, 6]);
+}
+
+// RFC 8914 §3: dropping the EDE option itself sets TC.
+#[test]
+fn ede_that_does_not_fit_without_text_is_dropped_and_sets_tc() {
+    // Three answers take 512 - 19 - 3 * 162 = 7 octets short of room for an OPT with a bare EDE.
+    let mut upstream = response(2);
+    let name = NameRef::parse(&[1, b'a', 0], 0).unwrap();
+    let used = upstream.len();
+    let rdata = vec![42; 512 - 11 - used - name.wire_len() - 10 - 3];
+    upstream[7] = 3;
+    upstream.extend_from_slice(&[1, b'a', 0, 0, 16, 0, 1, 0, 0, 0, 10]);
+    upstream.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    upstream.extend_from_slice(&rdata);
+    push_opt(&mut upstream, &ede(4));
+    let response = finished(&edns_query_with(512, &[]), Protocol::Udp, upstream);
+    let message = Message::parse(&response).unwrap();
+    assert!(response.len() <= 512);
+    assert_eq!(message.answer_count(), 3);
+    assert!(options_of(&response).is_empty());
+    assert!(message.tc());
+}
+
+// RFC 8914 §3: an EDE larger than the whole UDP budget never turns into SERVFAIL.
+#[test]
+fn ede_larger_than_the_udp_limit_does_not_fail_the_response() {
+    let response = finished(
+        &edns_query_with(512, &[]),
+        Protocol::Udp,
+        response_with_options(1, &ede(600)),
+    );
+    let message = Message::parse(&response).unwrap();
+    assert_eq!(message.rcode(), Rcode::NOERROR);
+    assert_eq!(message.answer_count(), 1);
+}
+
+/// A signed Query and the Upstream's Response signed for it, with an OPT and `count` Answers.
+fn signed_exchange(qtype: u8, sign_query: bool, count: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let key = tsig_key();
+    let mut query = query(true);
+    query[16] = qtype;
+    let mac = if sign_query {
+        key.sign(&mut query, NOW, 300, None).unwrap();
+        key.verify(&query, NOW, None, 0).unwrap().mac.to_vec()
+    } else {
+        vec![0; 32]
+    };
+    let mut upstream = response_with_options(count, &[0, 11, 0, 2, 0, 100]);
+    upstream[3] |= 0x20;
+    key.sign(&mut upstream, NOW, 300, Some(&mac)).unwrap();
+    (query, upstream, mac)
+}
+
+// RFC 8945 §5.5: a signed Response relayed to a signed Query is passed on unchanged.
+#[test]
+fn relayed_signed_response_is_unchanged() {
+    for (qtype, sign_query) in [(1, true), (249, false)] {
+        let (query, upstream, mac) = signed_exchange(qtype, sign_query, 1);
+        let response = finished(&query, Protocol::Udp, upstream.clone());
+        assert_eq!(response, upstream, "{qtype}");
+        tsig_key().verify(&response, NOW, Some(&mac), 0).unwrap();
+    }
+}
+
+// RFC 8945 §5.3: a forwarder without the key answers an oversized signed Response with TC so the
+// client retries over TCP, where the signed Response fits.
+#[test]
+fn oversized_relayed_signed_response_is_truncated_to_the_question_and_opt() {
+    let (query, upstream, _) = signed_exchange(1, true, 8);
+    let response = finished(&query, Protocol::Udp, upstream.clone());
+    let message = Message::parse(&response).unwrap();
+    assert!(response.len() <= 1232);
+    assert!(message.tc());
+    assert!(!message.ad());
+    assert_eq!(message.rcode(), Rcode::NOERROR);
+    assert_eq!(message.question_count(), 1);
+    assert_eq!(message.answer_count(), 0);
+    assert_eq!(message.additional_count(), 1);
+    assert!(message.opt().is_some());
+    assert_eq!(finished(&query, Protocol::Tcp, upstream.clone()), upstream);
 }

@@ -302,3 +302,108 @@ fn malformed_update_without_enabled_handler_returns_notimp() {
     assert_eq!(message.opcode().0, 5);
     assert_eq!(message.rcode(), Rcode::NOTIMP);
 }
+
+const OPT: [u8; 11] = [0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0];
+
+/// `valid()` with opcode, QCLASS, Question count and an OPT of the given version.
+fn edns_query(opcode: u8, qtype: u8, qclass: u8, questions: u8, version: u8) -> Vec<u8> {
+    let mut wire = valid();
+    wire[2] = opcode << 3;
+    wire[16] = qtype;
+    wire[18] = qclass;
+    wire[5] = questions;
+    wire[11] = 1;
+    let question = wire[12..].to_vec();
+    for _ in 1..questions {
+        wire.extend_from_slice(&question);
+    }
+    wire.extend_from_slice(&OPT);
+    let version_offset = wire.len() - 5;
+    wire[version_offset] = version;
+    wire
+}
+
+fn rejection(wire: &[u8]) -> Vec<u8> {
+    let mut response = Vec::with_capacity(512);
+    assert!(matches!(
+        admit(wire, false, &mut response),
+        Admission::Respond
+    ));
+    response
+}
+
+// RFC 6891 §6.1.1: every Response to a Query with OPT includes an OPT.
+#[test]
+fn admission_errors_to_edns_queries_include_opt() {
+    for (label, wire, rcode) in [
+        ("class", edns_query(0, 1, 3, 1, 0), Rcode::REFUSED),
+        ("opcode", edns_query(2, 1, 1, 1, 0), Rcode::NOTIMP),
+        ("update", edns_query(5, 6, 1, 1, 0), Rcode::NOTIMP),
+        ("questions", edns_query(0, 1, 1, 2, 0), Rcode::FORMERR),
+    ] {
+        let response = rejection(&wire);
+        let message = Message::parse(&response).unwrap();
+        assert_eq!(message.rcode(), rcode, "{label}");
+        assert!(message.opt().is_some(), "{label}");
+    }
+}
+
+// RFC 6891 §6.1.3: an unsupported EDNS version gets BADVERS before any other check.
+#[test]
+fn unsupported_edns_version_gets_badvers_before_other_checks() {
+    for (label, wire) in [
+        ("class", edns_query(0, 1, 3, 1, 1)),
+        ("tkey", edns_query(0, 249, 255, 1, 1)),
+        ("opcode", edns_query(2, 1, 1, 1, 1)),
+        ("update", edns_query(5, 6, 1, 1, 1)),
+        ("notify", edns_query(4, 6, 1, 1, 1)),
+        ("notify class", edns_query(4, 6, 3, 1, 1)),
+        ("questions", edns_query(0, 1, 1, 2, 1)),
+    ] {
+        let response = rejection(&wire);
+        let message = Message::parse(&response).unwrap();
+        assert_eq!(message.rcode(), Rcode::BADVERS, "{label}");
+        assert_eq!(message.opt().unwrap().version(), 0, "{label}");
+        assert!(message.question_count() <= 1, "{label}");
+    }
+}
+
+// RFC 6891 §7: an OPT that cannot be processed is FORMERR, and the Response includes an OPT.
+#[test]
+fn malformed_opt_is_formerr_with_opt_for_every_opcode() {
+    for opcode in [0, 4, 5] {
+        // An option whose length runs past the RDATA.
+        let mut bad_option = edns_query(opcode, 6, 1, 1, 0);
+        *bad_option.last_mut().unwrap() = 4;
+        bad_option.extend_from_slice(&[0, 3, 0, 9]);
+        // An OPT whose RDLENGTH runs past the Message.
+        let mut truncated = edns_query(opcode, 6, 1, 1, 0);
+        *truncated.last_mut().unwrap() = 4;
+        // RFC 1996 §3.9: a NOTIFY's unreadable Additional record is ignored, OPT or not.
+        let readable = if opcode == 4 { 1 } else { 2 };
+        for wire in [bad_option, truncated].into_iter().take(readable) {
+            let mut response = Vec::with_capacity(512);
+            assert!(matches!(
+                admit_with_update(&wire, false, true, &mut response),
+                Admission::Respond
+            ));
+            let message = Message::parse(&response).unwrap();
+            assert_eq!(message.rcode(), Rcode::FORMERR, "opcode {opcode}");
+            assert!(message.opt().is_some(), "opcode {opcode}");
+        }
+    }
+}
+
+// RFC 9619 §4: QDCOUNT above one is FORMERR; no Question is echoed, as in BIND and CoreDNS.
+#[test]
+fn over_count_query_is_formerr_without_a_question() {
+    let mut wire = valid();
+    wire[5] = 2;
+    wire.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1]);
+    for wire in [wire, edns_query(0, 1, 1, 2, 0)] {
+        let response = rejection(&wire);
+        let message = Message::parse(&response).unwrap();
+        assert_eq!(message.rcode(), Rcode::FORMERR);
+        assert_eq!(message.question_count(), 0);
+    }
+}
