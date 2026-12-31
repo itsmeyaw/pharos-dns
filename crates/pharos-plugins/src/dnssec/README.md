@@ -43,6 +43,7 @@
 - Cache-miss/RSA allocation removal is tracked in [#106](https://github.com/itsmeyaw/pharos-dns/issues/106).
 - Cache byte budget, mutex gauge scan, RRset TTL rescans, and Additional grouping scans are tracked in [#107](https://github.com/itsmeyaw/pharos-dns/issues/107).
 - Unlike CoreDNS's periodic cleanup, expired cache entries remain until the same Response is re-signed or arbitrary eviction removes them.
+- A DO Query whose Response holds RDATA that does not decode gets SERVFAIL; other RRsets and Queries without DO are still answered. `sign` differs: see its README.
 - Signing errors return a plugin error, which the Listener turns into SERVFAIL. CoreDNS ignores `d.sign` errors and can return unsigned or partially signed Responses instead.
 - RRsets are grouped by case-insensitive owner, class and type (RFC 2181 §5; RFC 4343 §3). CoreDNS groups by case-sensitive owner and type, so mixed-class or mixed-case Responses can differ.
 - With all Plugin features enabled, the debug `cache::cache_stale::prefer_positive_retains_last_good_answer_after_nonanswer_prefetch` test overflows the default macOS test-thread stack. It passes with `RUST_MIN_STACK=4194304`, and in the release profile without that setting; production impact has not been established.

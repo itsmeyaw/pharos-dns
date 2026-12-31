@@ -575,6 +575,8 @@
 - With `dnssec`, the NSEC owned by the denied name is the whole denial: stored NSEC, NSEC3 and wildcard signatures of that Zone are removed. DS and the NSEC of a DS NODATA are signed by the parent Zone only (RFC 9824 §3.1; RFC 4035 §§2.4, 3.1.3).
 - With `dnssec`, a Referral after a CNAME has signed CNAMEs, unsigned delegation NS and glue, and a DS or NSEC only when this server signs the parent Zone. CoreDNS v1.15.0 signs it as a positive answer, NS and glue included (RFC 4035 §§2.2, 2.4).
 - With `dnssec`, an unsigned Referral's NSEC is owned by the delegation, asserts only NS, RRSIG and NSEC, follows the NS RRset, and takes its TTL from the Zone's SOA through a Self Lookup (0 if none). CoreDNS owns it by the QNAME, asserts more types and uses the NS TTL (RFC 9824 §3.4; RFC 4035 §§2.3, 3.1.4; RFC 9077 §3.2).
+- For a record whose RDATA does not decode, `sign` signs the octets when the type holds no names, and otherwise writes that RRset without RRSIG and warns (RFC 3597 §7; see the `sign` README).
+- `sign` and `dnssec` lowercase the A6 Prefix Name; CoreDNS keeps its case (RFC 4034 §6.2).
 - `sign` fails on a zone file holding NXNAME (TYPE128) records, as for other meta-types (RFC 9824 §7.1; RFC 4034 §4.1.2).
 - Synthetic black-lie NSEC spans are not checked against authoritative zone contents and may cover existing descendant names; the signer lacks a zone inventory (RFC 4470 §3; DNSSEC README; conf/dnssec #100).
 - A DO negative response without SOA fails with SERVFAIL rather than returning an unsigned denial. CoreDNS returns the upstream negative response.
