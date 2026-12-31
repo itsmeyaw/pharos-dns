@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/itsmeyaw/pharos-dns/compare/pharos-server-v0.4.1...pharos-server-v0.5.0) - 2026-12-31
+
+### Fixed
+
+- *(server)* EDNS errors, TKEY and signed relays ([#280](https://github.com/itsmeyaw/pharos-dns/pull/280))
+- *(dnssec)* sign aliases and prove the right name ([#279](https://github.com/itsmeyaw/pharos-dns/pull/279))
+- *(tls)* [**breaking**] answer transfers over TLS only for XoT ([#272](https://github.com/itsmeyaw/pharos-dns/pull/272))
+- *(server)* reply from the queried UDP address ([#267](https://github.com/itsmeyaw/pharos-dns/pull/267))
+- *(proto)* keep TTLs, legacy names and glue intact ([#255](https://github.com/itsmeyaw/pharos-dns/pull/255))
+- *(quic)* bound handshakes, streams and padding ([#257](https://github.com/itsmeyaw/pharos-dns/pull/257))
+- *(transfer)* validate AXFR and repeat OPT ([#248](https://github.com/itsmeyaw/pharos-dns/pull/248))
+- *(doh)* bound and privatize HTTP freshness ([#244](https://github.com/itsmeyaw/pharos-dns/pull/244))
+- *(file)* answer child-apex DS across zone cut ([#243](https://github.com/itsmeyaw/pharos-dns/pull/243))
+
+### Other
+
+- remove timing flakes in DoH and NOTIFY tests ([#245](https://github.com/itsmeyaw/pharos-dns/pull/245))
+
 ## [0.4.1](https://github.com/itsmeyaw/pharos-dns/compare/pharos-server-v0.4.0...pharos-server-v0.4.1) - 2026-12-27
 
 ### Other

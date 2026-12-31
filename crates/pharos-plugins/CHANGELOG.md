@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/itsmeyaw/pharos-dns/compare/pharos-plugins-v0.4.1...pharos-plugins-v0.5.0) - 2026-12-31
+
+### Fixed
+
+- *(sign)* serial times, keyless zones, bad records ([#281](https://github.com/itsmeyaw/pharos-dns/pull/281))
+- *(server)* EDNS errors, TKEY and signed relays ([#280](https://github.com/itsmeyaw/pharos-dns/pull/280))
+- *(dnssec)* sign aliases and prove the right name ([#279](https://github.com/itsmeyaw/pharos-dns/pull/279))
+- *(secondary)* expiry, retries and primary failover ([#278](https://github.com/itsmeyaw/pharos-dns/pull/278))
+- *(forward)* keep signed Messages and client options intact ([#277](https://github.com/itsmeyaw/pharos-dns/pull/277))
+- *(k8s_external)* one alias, class and reverse names ([#276](https://github.com/itsmeyaw/pharos-dns/pull/276))
+- *(dynupdate)* reject malformed RDATA, accept CDS ([#273](https://github.com/itsmeyaw/pharos-dns/pull/273))
+- *(tls)* [**breaking**] answer transfers over TLS only for XoT ([#272](https://github.com/itsmeyaw/pharos-dns/pull/272))
+- *(dns64)* handle failures, CNAME chains and PTR ([#270](https://github.com/itsmeyaw/pharos-dns/pull/270))
+- *(zone)* RCODEs and NSEC proofs behind aliases ([#269](https://github.com/itsmeyaw/pharos-dns/pull/269))
+- *(proto)* keep TTLs, legacy names and glue intact ([#255](https://github.com/itsmeyaw/pharos-dns/pull/255))
+- *(quic)* bound handshakes, streams and padding ([#257](https://github.com/itsmeyaw/pharos-dns/pull/257))
+- *(cache)* stop refreshes while a failure is cached ([#258](https://github.com/itsmeyaw/pharos-dns/pull/258))
+- *(kubernetes)* records and SOA serial per DNS spec ([#260](https://github.com/itsmeyaw/pharos-dns/pull/260))
+- *(etcd,nomad)* answer dead CNAMEs and misses ([#249](https://github.com/itsmeyaw/pharos-dns/pull/249))
+- *(transfer)* validate AXFR and repeat OPT ([#248](https://github.com/itsmeyaw/pharos-dns/pull/248))
+- *(grpc)* handle ECS and omit IPv6 zone ([#247](https://github.com/itsmeyaw/pharos-dns/pull/247))
+- ENT, negative TTL and CNAME RCODE answers ([#246](https://github.com/itsmeyaw/pharos-dns/pull/246))
+- *(doh)* bound and privatize HTTP freshness ([#244](https://github.com/itsmeyaw/pharos-dns/pull/244))
+- *(file)* answer child-apex DS across zone cut ([#243](https://github.com/itsmeyaw/pharos-dns/pull/243))
+
+### Other
+
+- remove timing flakes in DoH and NOTIFY tests ([#245](https://github.com/itsmeyaw/pharos-dns/pull/245))
+- fix CodeQL hang and integer alerts ([#212](https://github.com/itsmeyaw/pharos-dns/pull/212))
+
 ## [0.4.1](https://github.com/itsmeyaw/pharos-dns/compare/pharos-plugins-v0.4.0...pharos-plugins-v0.4.1) - 2026-12-27
 
 ### Other
