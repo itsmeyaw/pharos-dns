@@ -202,6 +202,10 @@ mod errors {
     mod errors_setup;
 }
 
+#[cfg(any(feature = "plugin-forward", feature = "plugin-grpc"))]
+#[path = "support/signed_relay.rs"]
+mod signed_relay;
+
 #[path = "functional"]
 mod forward {
     #[path = "forward.rs"]

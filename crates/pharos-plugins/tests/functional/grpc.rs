@@ -901,7 +901,6 @@ async fn a_client_cookie_does_not_reach_the_upstream() {
 // RFC 8945 §5.5, RFC 2931 §3.1: the signature covers AD, so a signed exchange is relayed unchanged.
 #[tokio::test]
 async fn a_reply_to_a_signed_query_keeps_its_signature_and_ad() {
-    // Without OPT, which the Listener would re-encode after the signature.
     let mut tsig = query("www.example.org.", Type::A);
     let key = TsigKey::new(
         "key.example.".parse().unwrap(),
@@ -920,6 +919,16 @@ async fn a_reply_to_a_signed_query_keeps_its_signature_and_ad() {
         };
         assert_eq!(ask_wire(&server, &wire).await, reply);
     }
+}
+
+#[tokio::test]
+async fn signed_exchange_with_opt_verifies_through_a_grpc_upstream() {
+    let upstream = stub(|query| Reply::Message(crate::signed_relay::respond(query))).await;
+    let (server, _, _lifecycle) = front(&grpc_block(&upstream.address.to_string(), ""));
+
+    crate::signed_relay::verify_through_listener(server).await;
+
+    assert_eq!(upstream.calls(), 1);
 }
 
 // RFC 8945 §5.3.1: clearing AD breaks the MAC, so a TSIG the client never asked for goes with it.
