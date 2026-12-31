@@ -246,3 +246,60 @@ async fn coredns_refresh_checks_again_after_five_hours() {
     lifecycle.run(Phase::Shutdown).await.unwrap();
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+// Runs the signer's first check, over `coredns-miek.zone` into `directory`.
+async fn sign_once(directory: &std::path::Path, key: &str) {
+    use pharos_server::Phase;
+    let source = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/file/coredns-miek.zone"
+    );
+    let text = format!(
+        "miek.nl {{\n sign {source} {{\n {key}\n directory {}\n }}\n}}",
+        directory.display()
+    );
+    let configured = configure::<Chain>(&parse("Corefile", &text).unwrap(), directives()).unwrap();
+    let lifecycle = &configured[0].config.lifecycle;
+    lifecycle.run(Phase::Startup).await.unwrap();
+    // Let the signer task start; Shutdown then waits for its first run.
+    tokio::task::yield_now().await;
+    lifecycle.run(Phase::Shutdown).await.unwrap();
+}
+
+// CoreDNS v1.15.0 `plugin/sign`: `sign` without `key` is accepted, keeps a signed file until it is
+// due for re-signing, then writes an unsigned Zone.
+#[tokio::test]
+async fn keyless_sign_replaces_a_signed_zone_only_when_due() {
+    let key = concat!(
+        "key file ",
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/dnssec/Kmiek.nl.+013+59725"
+    );
+    // Its signatures are years old.
+    let expired = include_str!("../fixtures/file/coredns-miek-signed.zone");
+    let fresh = tempfile::tempdir().unwrap();
+    sign_once(fresh.path(), key).await;
+    let fresh = std::fs::read_to_string(fresh.path().join("db.miek.nl.signed")).unwrap();
+    // A short unsigned file is never due, as in CoreDNS.
+    let unsigned = "miek.nl. 60 IN SOA ns. host. 1 4 1 7 4\n";
+    for (previous, kept) in [
+        (None, false),
+        (Some(expired), false),
+        (Some(fresh.as_str()), true),
+        (Some(unsigned), true),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("db.miek.nl.signed");
+        if let Some(previous) = previous {
+            std::fs::write(&path, previous).unwrap();
+        }
+        sign_once(directory.path(), "").await;
+        let written = std::fs::read_to_string(&path).unwrap();
+        if kept {
+            assert_eq!(Some(written.as_str()), previous);
+        } else {
+            assert!(written.contains("TYPE6 "), "{written}");
+            assert!(!written.contains("TYPE46 "), "{written}");
+        }
+    }
+}

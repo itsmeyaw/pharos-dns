@@ -57,6 +57,8 @@ fn string(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), CanonicalError> {
 }
 
 /// Returns uncompressed canonical RDATA, rejecting malformed or unsupported data.
+///
+/// [`Rdata::Unknown`] also takes RDATA that does not decode, if its type holds no names.
 pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
     let mut out = Vec::new();
     // RFC 4034 §6.2: only the listed legacy RDATA name types are case-folded.
@@ -341,9 +343,8 @@ pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
             }
             out.extend_from_slice(suffix);
         }
-        // shortcut: A6 is not signed; add its typed format first.
-        // RFC 3597 §7: Reject name-bearing RDATA with uncanonicalizable embedded names.
-        Rdata::Unknown(Type(38), _) => return Err(CanonicalError::Rdata),
+        // RFC 4034 §6.2 item 3: A6 is listed, so its Prefix Name is lowercased.
+        Rdata::Unknown(Type(38), bytes) => write_a6(&mut out, bytes)?,
         // RFC 3597 §7: Other RR types retain embedded-name case in canonical RDATA.
         Rdata::Unknown(_, bytes) => out.extend_from_slice(bytes),
     }
@@ -351,11 +352,37 @@ pub fn canonical_rdata(data: &Rdata<'_>) -> Result<Vec<u8>, CanonicalError> {
     if out.len() > usize::from(u16::MAX) {
         return Err(CanonicalError::Rdata);
     }
-    let parsed = Rdata::parse(data.rtype(), &out).map_err(|_| CanonicalError::Rdata)?;
-    if matches!(data, Rdata::Unknown(..)) && !matches!(parsed, Rdata::Unknown(..)) {
-        return Err(CanonicalError::Rdata);
+    let opaque = matches!(data, Rdata::Unknown(..));
+    match Rdata::parse(data.rtype(), &out) {
+        Ok(parsed) if !opaque || matches!(parsed, Rdata::Unknown(..)) => Ok(out),
+        // RFC 3597 §7: with no name in the RDATA, the wire octets are already canonical.
+        Err(_) if opaque && data.rtype().has_no_names() => Ok(out),
+        _ => Err(CanonicalError::Rdata),
     }
-    Ok(out)
+}
+
+// RFC 2874 §3.1.1: A6 is a prefix length, the address suffix and, unless that length is 0, a name.
+fn write_a6(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), CanonicalError> {
+    let (&length, rest) = bytes.split_first().ok_or(CanonicalError::Rdata)?;
+    let suffix = 128_u8.checked_sub(length).ok_or(CanonicalError::Rdata)?;
+    let (address, name) = rest
+        .split_at_checked(usize::from(suffix).div_ceil(8))
+        .ok_or(CanonicalError::Rdata)?;
+    out.push(length);
+    out.extend_from_slice(address);
+    if length != 0 {
+        write_name(
+            out,
+            NameRef::parse(name, 0).map_err(|_| CanonicalError::Rdata)?,
+            true,
+        );
+    }
+    // RFC 2874 §3.1.1: the name is not compressed, so its canonical form has the same length.
+    if out.len() == bytes.len() {
+        Ok(())
+    } else {
+        Err(CanonicalError::Rdata)
+    }
 }
 
 // RFC 4034 §3.1.8.1: the signature covers this prefix but not the Signature field.

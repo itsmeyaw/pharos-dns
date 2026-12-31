@@ -13,6 +13,10 @@ mod on_setup;
 #[path = "functional/sign.rs"]
 mod sign;
 
+#[cfg(all(feature = "plugin-sign", feature = "plugin-dnssec"))]
+#[path = "functional/canonical_types.rs"]
+mod canonical_types;
+
 #[cfg(feature = "plugin-auto")]
 #[path = "functional/auto.rs"]
 mod auto;

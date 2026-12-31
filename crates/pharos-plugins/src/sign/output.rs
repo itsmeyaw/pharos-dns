@@ -1,50 +1,63 @@
 use std::{
     fmt::Write as _,
-    fs::OpenOptions,
-    io::{BufReader, Write as _},
+    fs::{File, OpenOptions},
+    io::{BufReader, ErrorKind, Write as _},
     path::Path,
 };
 
+use pharos_dnssec::digest::signature_valid_at;
 use pharos_proto::{
     Name, Rdata, Type,
     zone::{ZoneParser, ZoneRecord},
 };
 
-pub(super) fn needs_resign(path: &Path, now: u32) -> bool {
-    let Ok(file) = std::fs::File::open(path) else {
-        return true;
-    };
+fn read(path: &Path, file: File) -> ZoneParser<BufReader<File>> {
     let root: Name = ".".parse().expect("root");
     let mut parser = ZoneParser::new(BufReader::new(file), root, path.to_string_lossy());
     parser.set_include_allowed(true);
+    parser
+}
+
+/// Whether `path` holds signatures, or cannot be read far enough to tell.
+pub(super) fn may_be_signed(path: &Path) -> bool {
+    match File::open(path) {
+        Ok(file) => {
+            read(path, file).any(|record| record.map_or(true, |record| record.rtype == Type::RRSIG))
+        }
+        Err(error) => error.kind() != ErrorKind::NotFound,
+    }
+}
+
+/// Seconds until `path` is due for re-signing: `None` if it is due now, `u32::MAX` if it has no SOA
+/// signature that ages.
+pub(super) fn due_in(path: &Path, now: u32) -> Option<u32> {
+    let file = File::open(path).ok()?;
+    let mut due = u32::MAX;
     let mut count = 0;
-    for record in parser {
-        let Ok(record) = record else {
-            return true;
-        };
+    for record in read(path, file) {
+        let record = record.ok()?;
         if record.rtype == Type::RRSIG {
-            let Some(data) = record.rdata.get(..18) else {
-                return true;
-            };
+            let data = record.rdata.get(..18)?;
             if data[..2] != Type::SOA.0.to_be_bytes() {
                 continue;
             }
             let expiration = u32::from_be_bytes(data[8..12].try_into().unwrap());
             let inception = u32::from_be_bytes(data[12..16].try_into().unwrap());
             // RFC 6781 §4.4.2.2: Re-sign when under seven days of validity remain.
-            if inception > now
-                || now - inception > 6 * 86400
-                || expiration.saturating_sub(now) < 7 * 86400
-            {
-                return true;
+            // RFC 4034 §3.1.5; RFC 1982 §3: signature times compare and subtract modulo 2^32.
+            if !signature_valid_at(inception, expiration, now) {
+                return None;
             }
+            let young = (6 * 86400_u32).checked_sub(now.wrapping_sub(inception))?;
+            let left = expiration.wrapping_sub(now).checked_sub(7 * 86400)?;
+            due = due.min(young).min(left);
         }
         count += 1;
         if count > 100 {
-            return true;
+            return None;
         }
     }
-    false
+    Some(due)
 }
 
 pub(super) fn write(directory: &Path, target: &Path, records: &[ZoneRecord]) -> Result<(), String> {
@@ -62,7 +75,10 @@ pub(super) fn write(directory: &Path, target: &Path, records: &[ZoneRecord]) -> 
             .filter(|rr| rr.rtype == Type::SOA)
             .chain(records.iter().filter(|rr| rr.rtype != Type::SOA))
         {
-            if matches!(record.rtype, Type::CAA | Type::URI) {
+            // Invalid RDATA has no text form of its own type, so it is written generically below.
+            if matches!(record.rtype, Type::CAA | Type::URI)
+                && Rdata::parse(record.rtype, &record.rdata).is_ok()
+            {
                 // RFC 8659 §4 and RFC 7553 §4.4 and §4.5: These fields contain literal octets.
                 // CoreDNS writes plain octets as-is and reads backslashes as escapes, so only other octets are escaped.
                 let octets = |bytes: &[u8], plain: bool| {
@@ -85,10 +101,9 @@ pub(super) fn write(directory: &Path, target: &Path, records: &[ZoneRecord]) -> 
                     let length = usize::from(*record.rdata.get(1).ok_or("truncated CAA")?);
                     let tag = record.rdata.get(2..2 + length).ok_or("truncated CAA tag")?;
                     let value = &record.rdata[2 + length..];
-                    let plain_tag = !tag.is_empty() && tag.iter().all(u8::is_ascii_alphanumeric);
                     format!(
                         "CAA {flags} {} \"{}\"",
-                        octets(tag, plain_tag),
+                        octets(tag, true),
                         octets(value, plain_text(value))
                     )
                 } else {
@@ -142,29 +157,38 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pharos-sign-resign-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("zone");
-        let now = 1_600_000_000_u32;
-        for (inception, expiration, expected) in [
-            (now - 86400, now + 8 * 86400, false),
-            (now - 6 * 86400, now + 7 * 86400, false),
-            (now - 6 * 86400 - 1, now + 7 * 86400, true),
-            (now - 86400, now + 7 * 86400 - 1, true),
-            (now + 1, now + 8 * 86400, true),
-            (now - 7 * 86400, now + 8 * 86400, true),
-            (now - 86400, now + 6 * 86400, true),
-        ] {
-            let mut data = vec![0, 6, 13, 2, 0, 0, 0, 60];
-            data.extend_from_slice(&expiration.to_be_bytes());
-            data.extend_from_slice(&inception.to_be_bytes());
-            data.extend_from_slice(&[0, 1, 0, 1]);
-            let record = ZoneRecord {
-                owner: "example.org.".parse().unwrap(),
-                ttl: 60,
-                class: pharos_proto::Class::IN,
-                rtype: Type::RRSIG,
-                rdata: data,
-            };
-            write(&dir, &path, &[record]).unwrap();
-            assert_eq!(needs_resign(&path, now), expected);
+        // RFC 4034 §3.1.5: the same ages hold when either time is across the 2^32 wrap from `now`.
+        for now in [1_600_000_000_u32, u32::MAX - 3600, 3600] {
+            let before = |seconds: u32| now.wrapping_sub(seconds);
+            let after = |seconds: u32| now.wrapping_add(seconds);
+            for (inception, expiration, expected) in [
+                (before(86400), after(8 * 86400), Some(86400)),
+                (before(6 * 86400), after(7 * 86400), Some(0)),
+                (before(6 * 86400 + 1), after(7 * 86400), None),
+                (before(86400), after(7 * 86400 - 1), None),
+                (after(1), after(8 * 86400), None),
+                (before(7 * 86400), after(8 * 86400), None),
+                (before(86400), after(6 * 86400), None),
+                (before(2 * 86400), before(86400), None),
+            ] {
+                let mut data = vec![0, 6, 13, 2, 0, 0, 0, 60];
+                data.extend_from_slice(&expiration.to_be_bytes());
+                data.extend_from_slice(&inception.to_be_bytes());
+                data.extend_from_slice(&[0, 1, 0, 1]);
+                let record = ZoneRecord {
+                    owner: "example.org.".parse().unwrap(),
+                    ttl: 60,
+                    class: pharos_proto::Class::IN,
+                    rtype: Type::RRSIG,
+                    rdata: data,
+                };
+                write(&dir, &path, &[record]).unwrap();
+                assert_eq!(
+                    due_in(&path, now),
+                    expected,
+                    "now {now} inception {inception} expiration {expiration}"
+                );
+            }
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -241,9 +265,9 @@ mod tests {
         let path = dir.join("zone");
         let row = "example.org. 60 IN A 192.0.2.1\n";
         std::fs::write(&path, row.repeat(100)).unwrap();
-        assert!(!needs_resign(&path, 1_600_000_000));
+        assert_eq!(due_in(&path, 1_600_000_000), Some(u32::MAX));
         std::fs::write(&path, row.repeat(101)).unwrap();
-        assert!(needs_resign(&path, 1_600_000_000));
+        assert_eq!(due_in(&path, 1_600_000_000), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

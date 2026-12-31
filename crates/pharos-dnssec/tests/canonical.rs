@@ -153,6 +153,40 @@ fn rejects_malformed_and_unsupported_rdata() {
     assert!(canonical_rdata(&Rdata::Txt(b"\x05x")).is_err());
     assert!(canonical_rdata(&Rdata::Unknown(Type::DNAME, b"\x01A\0")).is_err());
     assert!(canonical_rdata(&Rdata::Unknown(Type::A, &[1, 2, 3, 4])).is_err());
+    // RFC 3597 §7: undecodable octets are canonical only if the type holds no names.
+    let caa = Rdata::Unknown(Type::CAA, &[0, 0]);
+    assert_eq!(canonical_rdata(&caa).unwrap(), [0, 0]);
+    for (rtype, bytes) in [
+        (Type::MX, &[0][..]),
+        // A name that is not lowercased is still a name: SVCB, NSEC, NSAP-PTR.
+        (Type::SVCB, b"\x00\x01\x05x"),
+        (Type::NSEC, b"\0"),
+        (Type::NSAP_PTR, b"\x05x"),
+    ] {
+        let data = Rdata::Unknown(rtype, bytes);
+        assert!(canonical_rdata(&data).is_err(), "{rtype}");
+    }
+}
+
+// RFC 2874 §3.1.1; RFC 4034 §6.2: only the A6 Prefix Name is folded, and RDATA must be well formed.
+#[test]
+fn canonical_a6_folds_the_prefix_name() {
+    let a6 = |bytes: &[u8]| canonical_rdata(&Rdata::Unknown(Type(38), bytes));
+    assert_eq!(a6(b"\x40ABCDEFGH\x01P\0").unwrap(), b"\x40ABCDEFGH\x01p\0");
+    assert_eq!(a6(b"\x80\x01P\0").unwrap(), b"\x80\x01p\0");
+    let address = [&[0][..], &[b'A'; 16]].concat();
+    assert_eq!(a6(&address).unwrap(), address);
+    for malformed in [
+        &b""[..],
+        b"\x81\x01p\0",
+        b"\x40ABCD",
+        b"\x80",
+        b"\x80\x01p\0x",
+        b"\x80\xc0\x00",
+        &[0; 18],
+    ] {
+        assert!(a6(malformed).is_err(), "{malformed:02x?}");
+    }
 }
 
 #[test]

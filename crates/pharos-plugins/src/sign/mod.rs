@@ -49,7 +49,25 @@ impl Signer {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |time| time.as_secs()) as u32;
         let target = self.directory.join(format!("db.{}signed", self.apex));
-        if !output::needs_resign(&target, now) {
+        let keyless = self.keys.is_empty();
+        let signed = keyless && output::may_be_signed(&target);
+        if let Some(seconds) = output::due_in(&target, now) {
+            if keyless {
+                self.warn_keyless(&if signed && seconds != u32::MAX {
+                    format!(
+                        "the signed {} is replaced by an unsigned Zone at the first check after {}h, \
+                         and Zone file changes wait until then; remove the DS at the parent first",
+                        target.display(),
+                        seconds / 3600
+                    )
+                } else {
+                    format!(
+                        "{} is kept, so Zone file changes are not published; delete it to publish \
+                         them, and remove any DS at the parent",
+                        target.display()
+                    )
+                });
+            }
             return;
         }
         let result = signer::sign_with_owner(
@@ -62,13 +80,32 @@ impl Signer {
             self.expiration_jitter,
         )
         .and_then(|records| output::write(&self.directory, &target, &records));
-        if let Err(error) = result {
-            pharos_server::logging::log(
+        match result {
+            Err(error) => pharos_server::logging::log(
                 "WARN",
                 "sign",
                 &format!("Error signing {}: {error}", self.apex),
-            );
+            ),
+            Ok(()) if signed => self.warn_keyless(&format!(
+                "replaced the signed {} with an unsigned Zone; validators reject it while the \
+                 parent has a DS, so remove the DS",
+                target.display()
+            )),
+            Ok(()) if keyless => self.warn_keyless(&format!(
+                "wrote an unsigned {}; remove any DS at the parent first",
+                target.display()
+            )),
+            Ok(()) => {}
         }
+    }
+
+    // RFC 4035 §5.2: a DS at the parent makes validators require a signed child Zone.
+    fn warn_keyless(&self, state: &str) {
+        pharos_server::logging::log(
+            "WARN",
+            "sign",
+            &format!("No key configured for {}: {state}", self.apex),
+        );
     }
 }
 

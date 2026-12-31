@@ -308,6 +308,33 @@ impl Type {
     /// Type code zero has no RR mnemonic and displays as `TYPE0`.
     pub const NONE: Self = Self(0);
 
+    /// Returns whether the type is known to hold no domain name in its RDATA.
+    #[must_use]
+    pub const fn has_no_names(self) -> bool {
+        // RFC 3597 §4: a type not listed may hold names, so its RDATA is not taken as opaque.
+        matches!(
+            self,
+            Self::A
+                | Self::AAAA
+                | Self::TXT
+                | Self::HINFO
+                | Self::CAA
+                | Self::URI
+                | Self::DS
+                | Self::CDS
+                | Self::DNSKEY
+                | Self::CDNSKEY
+                | Self::NSEC3
+                | Self::NSEC3PARAM
+                | Self::TLSA
+                | Self::SSHFP
+                | Self::ZONEMD
+                | Self::EUI48
+                | Self::EUI64
+                | Self::CSYNC
+        )
+    }
+
     /// Returns whether records of this type exist in class IN only.
     #[must_use]
     pub const fn is_in_only(self) -> bool {
