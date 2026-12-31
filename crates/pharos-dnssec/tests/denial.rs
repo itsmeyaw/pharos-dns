@@ -26,10 +26,21 @@ fn bitmap_windows_are_sorted_compact_and_deduplicated() {
     );
     assert_eq!(type_bitmap(&[Type::ANY]), Err(DenialError::InvalidType));
     assert_eq!(type_bitmap(&[Type(130)]), Err(DenialError::InvalidType));
+}
+
+// RFC 9824 §7.1; RFC 4034 §4.1.2: NXNAME appears only in a response for a nonexistent name.
+#[test]
+fn nxname_only_appears_in_name_error_bitmaps() {
+    assert_eq!(type_bitmap(&[Type::NXNAME]), Err(DenialError::InvalidType));
+    let apex = name("example.");
+    let names = [entry("example.", &[Type::SOA, Type::NXNAME])];
+    assert_eq!(nsec_chain(&apex, &names), Err(DenialError::InvalidType));
     assert_eq!(
-        type_bitmap(&[Type::NXNAME]).unwrap(),
-        [0, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80]
+        nsec3_chain(&apex, &names, 0, &[]),
+        Err(DenialError::InvalidType)
     );
+    let lie = black_lie(&name("a.example."), &apex, Type::A, BlackLieKind::NameError).unwrap();
+    assert!(lie.bitmap_contains(Type::NXNAME));
 }
 
 #[test]
@@ -110,8 +121,11 @@ fn black_lies_match_coredns_denial_and_referral() {
     )
     .unwrap();
     assert_eq!(referral.next, name("child\\000.example."));
-    assert!(referral.bitmap_contains(Type::NS));
-    assert!(!referral.bitmap_contains(Type::DS));
+    // RFC 4035 §2.3: the parent asserts only NS, RRSIG and NSEC at an unsigned delegation.
+    assert_eq!(
+        referral.bitmap,
+        type_bitmap(&[Type::NS, Type::RRSIG, Type::NSEC]).unwrap()
+    );
     let root = black_lie(&name("."), &name("."), Type::AAAA, BlackLieKind::Negative).unwrap();
     assert_eq!(root.next, name("\\000."));
     assert!(root.bitmap_contains(Type::SOA));
@@ -227,14 +241,47 @@ fn generated_denial_rdata_is_accepted_by_proto() {
     assert_eq!(Rdata::parse(Type::NSEC3, &wire).unwrap(), record.rdata());
 }
 
+// RFC 9824 §3.1, §3.4: a name with no room for a zero octet still gets the next name after it.
 #[test]
-fn black_lies_reject_overlong_synthetic_names() {
-    let long_label = "a".repeat(63);
-    let qname = name(&format!("{long_label}.example."));
+fn black_lies_pick_a_successor_when_a_zero_octet_does_not_fit() {
+    let apex = name("example.");
+    let next = |qname: &str, kind| {
+        let qname = name(qname);
+        let lie = black_lie(&qname, &apex, Type::DS, kind).unwrap();
+        assert!(qname < lie.next, "{qname}: {}", lie.next);
+        lie.next
+    };
+    let full = "a".repeat(63);
     assert_eq!(
-        black_lie(&qname, &name("example."), Type::DS, BlackLieKind::Referral),
-        Err(DenialError::NameTooLong)
+        next(&format!("{full}.example."), BlackLieKind::Referral),
+        name(&format!("{}b.example.", "a".repeat(62)))
     );
+    // 255 octets: three 63-octet labels, a 53-octet first label and `example.`.
+    let label = "b".repeat(63);
+    let rest = format!("{label}.{label}.{label}.example.");
+    for (first, successor) in [
+        (
+            format!("{}@", "a".repeat(52)),
+            format!("{}[", "a".repeat(52)),
+        ),
+        (
+            format!("{}Z\\255", "a".repeat(51)),
+            format!("{}{{", "a".repeat(51)),
+        ),
+    ] {
+        assert_eq!(
+            next(&format!("{first}.{rest}"), BlackLieKind::NameError),
+            name(&format!("{successor}.{rest}"))
+        );
+    }
+    assert_eq!(
+        next(
+            &format!("{}.{rest}", "\\255".repeat(53)),
+            BlackLieKind::NameError
+        ),
+        name(&format!("{}c.{label}.{label}.example.", "b".repeat(62)))
+    );
+
     let long_apex = name(&format!(
         "{}.{}.{}.{}.",
         "a".repeat(63),
@@ -242,10 +289,8 @@ fn black_lies_reject_overlong_synthetic_names() {
         "c".repeat(63),
         "d".repeat(61)
     ));
-    assert_eq!(
-        black_lie(&long_apex, &long_apex, Type::A, BlackLieKind::Negative),
-        Err(DenialError::NameTooLong)
-    );
+    let lie = black_lie(&long_apex, &long_apex, Type::A, BlackLieKind::Negative).unwrap();
+    assert_eq!(lie.next, long_apex);
     assert_eq!(
         nsec3_chain(
             &long_apex,

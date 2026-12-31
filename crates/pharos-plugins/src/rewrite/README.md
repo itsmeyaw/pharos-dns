@@ -8,6 +8,7 @@
 - The CNAME rewrite depth limit counts all Self Lookups, including those from other Plugins; CoreDNS counts only CNAME rewrites.
 - A rewritten CNAME Response takes the final lookup's 12-bit RCODE (RFC 6604 §3; RFC 6891 §6.1.3); CoreDNS v1.15.0 keeps the first Response's RCODE.
 - Reaching that depth limit now returns SERVFAIL instead of a partial NOERROR chain (RFC 1034 §3.6.2).
+- After a `cname` rewrite in Answer, RCODE, TC, Authority and Additional (except OPT) come from the lookup of the new target. CoreDNS takes only Answer and TC from it, and keeps the rest of the old target's Response (RFC 1034 §4.3.2; RFC 6604 §3). With `dnssec`, a DO client gets NOERROR with the target's compact denial for a missing target, and a client without DO gets NXDOMAIN (RFC 9824 §§5, 5.1). The CNAME records that `rewrite` writes have no RRSIG.
 - EDNS rewrites use preallocated scratch storage and serialize Queries at the same Self Lookup depth; independent depths use separate buffers.
 - If the original Query had no OPT record, Pharos omits OPT from the Response as required by RFC 6891 §7. CoreDNS can return an OPT created by `rewrite edns0` to that client.
 - Regex rules use Rust regex syntax rather than Go RE2; character classes such as `\d` and `\w` are Unicode-aware by default, unlike Go. Regex captures allocate per Query.

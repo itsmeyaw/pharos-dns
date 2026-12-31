@@ -175,3 +175,44 @@ fn a_bare_cname_chain_is_classified_by_its_authority() {
         assert_eq!(typify(&wire, 100), expected, "{qtype} {authority:?}");
     }
 }
+
+// RFC 6604 §3: a chain has a last name only when the whole chain was followed.
+#[test]
+fn chain_end_gives_no_name_for_a_loop_or_a_chain_it_cannot_finish() {
+    // `n0.` CNAME `n1.` and so on, `links` times.
+    let chain = |links: usize| (0..links).map(|i| (i, i + 1)).collect::<Vec<_>>();
+    let reversed = |links| chain(links).into_iter().rev().collect::<Vec<_>>();
+    let name = |i: usize| format!("n{i}.").parse::<Name>().unwrap();
+    for (links, end) in [
+        (chain(0), Some(0)),
+        (chain(100), Some(100)),
+        (reversed(8), Some(8)),
+        (reversed(9), None),
+        (vec![(0, 0)], None),
+        (vec![(0, 1), (1, 0)], None),
+        (vec![(1, 0), (0, 1)], None),
+    ] {
+        let start = name(0);
+        let mut wire = Vec::with_capacity(4096);
+        let mut builder = MessageBuilder::new(&mut wire, 4096, 1, 0x8000).unwrap();
+        builder
+            .question(start.as_name_ref(), Type::A, Class::IN)
+            .unwrap();
+        for &(owner, target) in &links {
+            builder
+                .record(
+                    Section::Answer,
+                    name(owner).as_name_ref(),
+                    Type::CNAME,
+                    Class::IN,
+                    60,
+                    name(target).as_wire(),
+                )
+                .unwrap();
+        }
+        let _ = builder.finish();
+        let message = Message::parse(&wire).unwrap();
+        let last = pharos_proto::chain_end(&message, start.as_name_ref());
+        assert_eq!(last.map(|last| last.to_name()), end.map(name), "{links:?}");
+    }
+}

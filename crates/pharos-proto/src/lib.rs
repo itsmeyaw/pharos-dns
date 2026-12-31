@@ -27,7 +27,7 @@ pub use rdata::{Rdata, RdataError, SvcParams};
 pub mod zone;
 
 mod response;
-pub use response::{ResponseClass, ResponseType, classify_response, typify_response};
+pub use response::{ResponseClass, ResponseType, chain_end, classify_response, typify_response};
 
 mod tsig;
 pub use tsig::{TsigAlgorithm, TsigError, TsigKey, TsigRecord, TsigStream};

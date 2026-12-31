@@ -479,8 +479,11 @@ impl Plugin for Dns64 {
             }
             cname_hops += 1;
             // RFC 6147 §5.1.5: Continue A lookup at the end of the chain until terminal data.
-            // shortcut: following a CNAME allocates the chain Vec; skipped for direct A answers.
-            let next = match within(deadline, cx.self_lookup_ref(target, Type::A)).await {
+            // shortcut: following a CNAME allocates the target Name and chain Vec; skipped for direct A answers.
+            // RFC 9824 §5.1: this reply goes to the client, so DO keeps a compact denial's NOERROR.
+            let target = target.to_name();
+            let lookup_next = cx.self_lookup_with_query(cx.query, &target, Type::A);
+            let next = match within(deadline, lookup_next).await {
                 Some(Ok(wire)) => wire,
                 Some(Err(error)) => return Outcome::Error(error),
                 None => return outcome,
