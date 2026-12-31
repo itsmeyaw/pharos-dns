@@ -1,5 +1,5 @@
 use pharos_plugins::proxy::{Doq, Error, Health, HealthConfig, Options, Proxy, Tls, Transport};
-use pharos_proto::{Message, Type};
+use pharos_proto::{Message, TsigAlgorithm, TsigKey, Type};
 use pharos_server::{
     metrics::Registry,
     tls::{ClientOptions, ServerName, ServerOptions, ServerTls, client_config},
@@ -41,6 +41,21 @@ fn query(id: u16, name: &[u8], options: &[u8]) -> Vec<u8> {
 }
 
 const EXAMPLE: &[u8] = b"\x07example\x03org\0";
+
+// RFC 7873 §4: COOKIE is option 10, here an 8-octet Client Cookie.
+const COOKIE: &[u8] = &[0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8];
+
+fn signed(options: &[u8]) -> (TsigKey, Vec<u8>) {
+    let key = TsigKey::new(
+        "key.example.".parse().unwrap(),
+        TsigAlgorithm::Sha256,
+        b"secret",
+    );
+    let mut wire = query(0x1234, EXAMPLE, options);
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    key.sign(&mut wire, now, 300, None).unwrap();
+    (key, wire)
+}
 
 fn reply(query: &[u8], id: u16) -> Vec<u8> {
     let mut response = query.to_vec();
@@ -203,6 +218,56 @@ async fn exchanges_a_query_with_a_doq_upstream() {
     // RFC 9250 §5.5.2: DoQ messages MUST NOT carry edns-tcp-keepalive; the proxy strips option 11.
     let upstream = Message::parse(upstream).unwrap();
     assert_eq!(upstream.opt().unwrap().options().iter().count(), 0);
+}
+
+// RFC 8945 §4.2: TSIG carries the Original ID, so the MAC survives the zero DoQ Message ID.
+#[tokio::test]
+async fn a_tsig_query_with_a_cookie_verifies_at_the_upstream() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let server = serve(move |_, _, query, send| {
+        let log = Arc::clone(&log);
+        async move {
+            log.lock().unwrap().extend_from_slice(&query);
+            answer(send, &frame(&reply(&query, 0))).await;
+        }
+    });
+    let (key, request) = signed(COOKIE);
+    let (response, _) = exchange(&proxy(&server, "localhost"), &request)
+        .await
+        .unwrap();
+    assert_eq!(&response[..2], &[0x12, 0x34]);
+    let upstream = seen.lock().unwrap();
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    key.verify(&upstream, now, None, 0).unwrap();
+    // RFC 9250 §4.2.1: the Message ID is the only change.
+    assert_eq!(&upstream[..2], &[0, 0]);
+    assert_eq!(upstream[2..], request[2..]);
+}
+
+// RFC 9250 §5.5.2 forbids the option and RFC 8945 §5.5 forbids removing it, so nothing is sent.
+#[tokio::test]
+async fn a_tsig_query_with_keepalive_is_refused_before_dialing() {
+    let server = echo();
+    let (_, request) = signed(KEEPALIVE);
+    let result = exchange(&proxy(&server, "localhost"), &request).await;
+    assert!(matches!(result, Err(Error::UnsupportedRequest)));
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 0);
+}
+
+// RFC 9250 §4.2.1, RFC 2931 §3.1: the zero Message ID would break a SIG(0).
+#[tokio::test]
+async fn a_sig0_query_is_refused_before_dialing() {
+    let server = echo();
+    // ARCOUNT 1: a root SIG RR with Type Covered 0, a root signer and four signature octets.
+    let mut request = query(0x1234, EXAMPLE, &[]);
+    request[11] = 1;
+    request.extend_from_slice(&[0, 0, 24, 0, 255, 0, 0, 0, 0, 0, 23]);
+    request.extend_from_slice(&[0; 19]);
+    request.extend_from_slice(&[1; 4]);
+    let result = exchange(&proxy(&server, "localhost"), &request).await;
+    assert!(matches!(result, Err(Error::UnsupportedRequest)));
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

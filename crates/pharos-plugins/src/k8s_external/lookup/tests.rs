@@ -176,8 +176,6 @@ fn retained_external_service_keeps_order_and_port_filter_after_update() {
         [
             ("192.0.2.1".into(), 80),
             ("192.0.2.1".into(), 443),
-            ("old.example".into(), 80),
-            ("old.example".into(), 443),
             ("192.0.2.2".into(), 80),
             ("192.0.2.2".into(), 443)
         ]
@@ -189,14 +187,7 @@ fn retained_external_service_keeps_order_and_port_filter_after_update() {
             .push((host.to_owned(), port.port))),
         Rcode::NOERROR
     );
-    assert_eq!(
-        rows,
-        [
-            ("192.0.2.1".into(), 80),
-            ("old.example".into(), 80),
-            ("192.0.2.2".into(), 80)
-        ]
-    );
+    assert_eq!(rows, [("192.0.2.1".into(), 80), ("192.0.2.2".into(), 80)]);
 }
 
 #[test]

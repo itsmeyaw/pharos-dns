@@ -186,6 +186,10 @@ fn over_limit(name: &str, limit: usize) -> io::Error {
     )
 }
 
+fn older_serial() -> io::Error {
+    io::Error::other("Primary Server serial is older than the local copy")
+}
+
 type Built = (crate::zone::Zone, Option<super::catalog::Catalog>);
 
 fn build(apex: Name, mut records: Vec<ZoneRecord>, want_catalog: bool) -> Result<Built, String> {
@@ -297,7 +301,13 @@ async fn transfer_inner(
                     && serial_at_least(local, fetched)
                     && !zone.expired.load(Ordering::Relaxed)
                 {
-                    return Ok(());
+                    // RFC 1982 §3.2: only an equal serial confirms the copy.
+                    if local == fetched {
+                        confirm(zone, None);
+                        return Ok(());
+                    }
+                    error = older_serial();
+                    continue;
                 }
                 let apex = zone.config.apex.clone();
                 let want_catalog = zone.config.catalog.is_some();
@@ -321,9 +331,7 @@ async fn transfer_inner(
                         continue;
                     }
                 };
-                // RFC 1035 §6.1.2: Publish a complete refreshed Zone snapshot atomically.
-                zone.current.store(Some(Arc::new(next)));
-                zone.expired.store(false, Ordering::Relaxed);
+                confirm(zone, Some(Arc::new(next)));
                 if let Some(catalog) = catalog {
                     super::catalog::apply(shared, zone, catalog);
                 }
@@ -347,28 +355,42 @@ async fn transfer_inner(
     Err(error)
 }
 
-// RFC 1034 §4.3.5: poll the primary SOA serial to detect Zone changes.
-pub(super) async fn should_transfer(
-    zone: &SecondaryZone,
-) -> io::Result<Option<(SocketAddr, tokio::net::TcpStream)>> {
-    let mut error = None;
+// RFC 1034 §4.3.5: one round asks each Primary Server in turn until one confirms or transfers the Zone.
+async fn refresh_round(shared: &Arc<Shared>, zone: &SecondaryZone) -> io::Result<()> {
+    let mut last = io::Error::other("no Primary Server");
     for primary in &zone.config.from {
-        match tokio::net::lookup_host(primary).await {
-            Ok(addresses) => {
-                for address in addresses {
-                    match should_transfer_at(zone, address).await {
-                        Ok((true, socket)) => return Ok(Some((address, socket))),
-                        Ok((false, _)) => return Ok(None),
-                        Err(err) => error = Some(err),
-                    }
+        let addresses = match tokio::net::lookup_host(primary).await {
+            Ok(addresses) => addresses,
+            Err(error) => {
+                last = error;
+                continue;
+            }
+        };
+        for address in addresses {
+            let result = match should_transfer_from(zone, address).await {
+                // RFC 9103 §6.3.1: Reuse the checked socket when the Zone lock is available.
+                Ok(Some(socket)) => {
+                    transfer_on_connection(shared, zone, address, socket, None).await
+                }
+                checked => checked.map(drop),
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    pharos_server::logging::log(
+                        "WARN",
+                        "secondary",
+                        &format!("Refresh {} from {address}: {error}", zone.config.apex),
+                    );
+                    last = error;
                 }
             }
-            Err(err) => error = Some(err),
         }
     }
-    error.map_or(Ok(None), Err)
+    Err(last)
 }
 
+// RFC 1034 §4.3.5: poll the primary SOA serial to detect Zone changes.
 pub(super) async fn should_transfer_from(
     zone: &SecondaryZone,
     primary: SocketAddr,
@@ -428,13 +450,25 @@ async fn should_transfer_at(
                 && answer.class == Class::IN
                 && let Ok(pharos_proto::Rdata::Soa { serial, .. }) = answer.data()
             {
-                let current = zone.current.load();
-                let changed = current
-                    .as_ref()
-                    .and_then(|zone| zone.serial())
-                    // RFC 1982 §3.2: transfer only when the Primary's serial is newer.
+                let local = zone.current.load().as_ref().and_then(|zone| zone.serial());
+                let changed = match local {
+                    // RFC 1034 §4.3.5: A successful unchanged SOA check renews this secondary copy.
+                    // A newer serial does not: RFC 1035 §3.3.13 makes EXPIRE an upper limit until the transfer completes.
+                    Some(local) if local == serial => {
+                        confirm(zone, None);
+                        false
+                    }
+                    // RFC 1982 §3.2: an older serial confirms nothing, so the check failed.
+                    // RFC 1034 §4.3.5: an expired copy is obsolete; take whatever the Primary holds.
+                    Some(local)
+                        if serial_at_least(local, serial)
+                            && !zone.expired.load(Ordering::Relaxed) =>
+                    {
+                        return Err(older_serial());
+                    }
                     // RFC 1996 §3.11: Compare the master SOA serial after NOTIFY.
-                    .is_none_or(|local| !serial_at_least(local, serial));
+                    _ => true,
+                };
                 return Ok((changed, socket));
             }
         }
@@ -470,6 +504,53 @@ pub(super) fn timers(zone: &SecondaryZone) -> (Duration, Duration, Duration) {
     )
 }
 
+// RFC 1034 §4.3.5; RFC 1996 §3.11: a check or transfer confirming the copy restarts EXPIRE, NOTIFY ones too.
+// The `expire_at` lock keeps the copy, its deadline and `expired` one state.
+pub(super) fn confirm(zone: &SecondaryZone, next: Option<Arc<crate::zone::Zone>>) {
+    let mut expire_at = zone.expire_at.lock().unwrap();
+    if let Some(next) = next {
+        // RFC 1035 §6.1.2: Publish a complete refreshed Zone snapshot atomically.
+        zone.current.store(Some(next));
+    }
+    let expire = timers(zone).2;
+    *expire_at = tokio::time::Instant::now() + expire;
+    zone.expired.store(false, Ordering::Relaxed);
+    zone.confirmed.notify_one();
+}
+
+// RFC 1034 §4.3.5: a migrated copy keeps its deadline and expiry.
+pub(super) fn preserve(old: &SecondaryZone, new: &SecondaryZone) {
+    let expire_at = old.expire_at.lock().unwrap();
+    new.current.store(old.current.load_full());
+    new.expired
+        .store(old.expired.load(Ordering::Relaxed), Ordering::Relaxed);
+    *new.expire_at.lock().unwrap() = *expire_at;
+}
+
+/// Expire a copy that is due; otherwise return its deadline.
+pub(super) fn expire_if_due(zone: &SecondaryZone) -> Option<tokio::time::Instant> {
+    let expire_at = zone.expire_at.lock().unwrap();
+    zone.current.load().as_ref()?;
+    if tokio::time::Instant::now() < *expire_at {
+        return Some(*expire_at);
+    }
+    zone.expired.store(true, Ordering::Relaxed);
+    None
+}
+
+// RFC 1035 §3.3.13: EXPIRE is an upper limit, so its timer runs beside the refresh loop and its work in flight.
+async fn expire(zone: &SecondaryZone) {
+    loop {
+        match expire_if_due(zone) {
+            Some(deadline) => tokio::select! {
+                () = tokio::time::sleep_until(deadline) => {}
+                () = zone.confirmed.notified() => {}
+            },
+            None => zone.confirmed.notified().await,
+        }
+    }
+}
+
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -478,10 +559,14 @@ impl Drop for AbortOnDrop {
     }
 }
 
-// RFC 5936 §1.2: maintain zone coherence through periodic AXFR and NOTIFY-triggered transfers.
 pub(super) async fn run(shared: Arc<Shared>, zone: Arc<SecondaryZone>) {
-    let notify_shared = Arc::clone(&shared);
-    let notify_zone = Arc::clone(&zone);
+    tokio::join!(expire(&zone), refresh(&shared, &zone));
+}
+
+// RFC 5936 §1.2: maintain zone coherence through periodic AXFR and NOTIFY-triggered transfers.
+async fn refresh(shared: &Arc<Shared>, zone: &Arc<SecondaryZone>) {
+    let notify_shared = Arc::clone(shared);
+    let notify_zone = Arc::clone(zone);
     let _notify_task = AbortOnDrop(tokio::spawn(async move {
         loop {
             notify_zone.notify.notified().await;
@@ -531,72 +616,63 @@ pub(super) async fn run(shared: Arc<Shared>, zone: Arc<SecondaryZone>) {
     }));
     let mut delay = Duration::from_millis(250);
     // RFC 9432 §5.1: Retry transfers so catalog processing resumes after success.
-    while let Err(error) = transfer(&shared, &zone).await {
+    loop {
+        let kept = zone.current.load().is_some();
+        // RFC 1034 §4.3.5: a copy kept over a Restart or migration is transferred only if the serial changed.
+        let result = if kept {
+            refresh_round(shared, zone).await
+        } else {
+            transfer(shared, zone).await
+        };
+        let Err(error) = result else { break };
+        // RFC 1035 §3.3.13: a kept copy backs off up to RETRY, so a short outage ends soon after a Restart.
+        let limit = if zone.current.load().is_some() {
+            timers(zone).1
+        } else {
+            Duration::from_secs(10)
+        };
+        let wait = delay.min(limit);
+        // RFC 1034 §4.3.5 sets no jitter; it keeps Zones that share a dead Primary Server apart.
+        let spread = u16::try_from(wait.as_millis()).unwrap_or(u16::MAX);
+        let wait = wait + Duration::from_millis(random_delay(spread.clamp(1, 2000)).into());
         // RFC 9432 §5.1: Log transfer failures with errors to identify broken catalogs.
         pharos_server::logging::log(
             "WARN",
             "secondary",
             &format!(
-                "Transfer {} failed; retrying in {delay:?}: {error}",
+                "Transfer {} failed; retrying in {wait:?}: {error}",
                 zone.config.apex
             ),
         );
-        tokio::time::sleep(delay).await;
-        delay = (delay * 2).min(Duration::from_secs(10));
+        tokio::time::sleep(wait).await;
+        delay = (delay * 2).min(limit);
     }
     'restart: loop {
-        let (refresh, retry, expire) = timers(&zone);
-        let mut refresh = tokio::time::interval_at(tokio::time::Instant::now() + refresh, refresh);
-        let mut retry = tokio::time::interval_at(tokio::time::Instant::now() + retry, retry);
-        // RFC 1034 §4.3.5: EXPIRE is measured from the last successful SOA check.
-        let expire_at = tokio::time::Instant::now() + expire;
+        let (refresh, retry, _) = timers(zone);
+        // RFC 1034 §4.3.5: wait REFRESH before checking for a new serial.
+        let mut next = tokio::time::Instant::now() + refresh;
         let mut retry_active = false;
         loop {
-            // RFC 9432 §5.1: Expired catalog zones lose catalog meaning until refreshed.
             let jitter = tokio::select! {
-                _ = refresh.tick(), if !retry_active => 5000,
-                _ = retry.tick(), if retry_active => 2000,
+                _ = tokio::time::sleep_until(next) => if retry_active { 2000 } else { 5000 },
                 _ = zone.retry.notified() => {
-                    retry_active = true;
-                    continue;
-                }
-                _ = tokio::time::sleep_until(expire_at), if retry_active && !zone.expired.load(Ordering::Relaxed) => {
-                    zone.expired.store(true, Ordering::Relaxed);
-                    super::catalog::invalidate(&shared, &zone);
+                    // RFC 1035 §3.3.13: RETRY elapses after the failure; a later NOTIFY does not postpone it.
+                    if !retry_active {
+                        retry_active = true;
+                        next = tokio::time::Instant::now() + retry;
+                    }
                     continue;
                 }
             };
             if jitter > 0 {
                 tokio::time::sleep(Duration::from_millis(u64::from(random_delay(jitter)))).await;
             }
-            match should_transfer(&zone).await {
-                Ok(Some((primary, socket))) => {
-                    // RFC 9103 §6.3.1: Reuse the checked socket when the Zone lock is available.
-                    if let Err(error) =
-                        transfer_on_connection(&shared, &zone, primary, socket, None).await
-                    {
-                        pharos_server::logging::log(
-                            "WARN",
-                            "secondary",
-                            &format!("Transfer {}: {error}", zone.config.apex),
-                        );
-                        retry_active = true;
-                        continue;
-                    }
-                }
-                // RFC 1034 §4.3.5: A successful unchanged SOA check renews this secondary copy.
-                Ok(None) => zone.expired.store(false, Ordering::Relaxed),
-                Err(error) => {
-                    pharos_server::logging::log(
-                        "WARN",
-                        "secondary",
-                        &format!("SOA check {}: {error}", zone.config.apex),
-                    );
-                    retry_active = true;
-                    continue;
-                }
+            if refresh_round(shared, zone).await.is_ok() {
+                continue 'restart;
             }
-            continue 'restart;
+            // RFC 1034 §4.3.5: start the next check RETRY seconds after this failure.
+            retry_active = true;
+            next = tokio::time::Instant::now() + retry;
         }
     }
 }

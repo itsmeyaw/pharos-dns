@@ -81,18 +81,15 @@ impl External {
         ip: &str,
     ) -> Option<Outcome> {
         let q = cx.query.questions().next()?;
-        let services = || {
-            index
-                .services_by_external_ip_unfiltered(ip)
-                // Pharos divergence from CoreDNS: PTR follows the forward namespace filter, including `namespace_labels`.
-                .filter(|service| index.namespace_exposed(&service.namespace))
-        };
+        let services = || reverse_services(index, ip);
         let code = if services().next().is_some() {
             pharos_proto::Rcode::NOERROR
         } else {
             pharos_proto::Rcode::NXDOMAIN
         };
-        if code == pharos_proto::Rcode::NXDOMAIN
+        // ADR 0003: `fallthrough` also passes on a QTYPE that the PTR records do not answer,
+        // so the next Plugin keeps serving its records there.
+        if (code == pharos_proto::Rcode::NXDOMAIN || !matches!(q.qtype, Type::PTR | Type::ANY))
             && self.fallthrough.iter().any(|zone| contains(q.name, zone))
         {
             return None;
@@ -114,12 +111,13 @@ impl External {
                 cx.response,
                 max,
                 cx.query.id(),
-                0x8400 | (cx.query.flags() & 0x7910) | code.0,
+                response_flags(cx.query.flags(), q.qclass, code),
             )?;
             b.question(q.name, q.qtype, q.qclass)?;
             let mut answers = 0usize;
             let first_zone = NameRef::parse(self.zones[0].name.as_wire(), 0).unwrap();
-            for service in services() {
+            // RFC 1035 §3.2.3: only PTR and ANY match the PTR records.
+            for service in services().filter(|_| matches!(q.qtype, Type::PTR | Type::ANY)) {
                 let mut wire = [0; 255];
                 let Some(target) = child_name(
                     &[service.name.as_bytes(), service.namespace.as_bytes()],
@@ -188,7 +186,27 @@ impl External {
             return Outcome::Unanswered(pharos_proto::Rcode::SERVFAIL);
         };
         let zone_ref = NameRef::parse(zone.name.as_wire(), 0).unwrap();
-        let serial = store.with_read(|index| index.external_serial());
+        let mut alias_wire = [0; 255];
+        let mut alias = false;
+        let serial = store.with_read(|index| {
+            // RFC 1034 §4.3.2: an alias owner answers every other QTYPE with its CNAME.
+            if let Some(request) = request
+                && request.port.is_empty()
+                && !matches!(q.qtype, Type::A | Type::AAAA)
+            {
+                let captured;
+                let snapshot = match snapshot {
+                    Some(snapshot) => snapshot,
+                    None => {
+                        captured = lookup::capture(index, request, self.config.headless);
+                        &captured
+                    }
+                };
+                alias = lookup::alias(snapshot)
+                    .is_some_and(|name| hostname(name, &mut alias_wire).is_some());
+            }
+            index.external_serial()
+        });
         let max = cx.max_response_size.max(512);
         if cx.response.capacity() < max {
             if cx.protocol == pharos_server::Protocol::Tcp {
@@ -204,10 +222,24 @@ impl External {
                 cx.response,
                 max,
                 cx.query.id(),
-                0x8400 | (cx.query.flags() & 0x7910) | code.0,
+                response_flags(cx.query.flags(), q.qclass, code),
             )?;
             b.question(q.name, q.qtype, q.qclass)?;
             let mut answers = 0usize;
+            if alias
+                && let Ok(target) = NameRef::parse(&alias_wire, 0)
+                // RFC 1035 §3.3.1: CNAME RDATA identifies the canonical name.
+                && b.record_with(
+                    Section::Answer,
+                    q.name,
+                    Type::CNAME,
+                    Class::IN,
+                    kubernetes.ttl(),
+                    |w| w.write_name(target),
+                )?
+            {
+                answers += 1;
+            }
             if let Some(request) = request
                 && matches!(q.qtype, Type::A | Type::AAAA)
             {
@@ -242,11 +274,7 @@ impl External {
                                             return;
                                         };
                                         // RFC 1034 §3.6.2: emit one CNAME RR per target name.
-                                        if !scratch.extra.insert(
-                                            key,
-                                            &entry.ordinal.to_be_bytes(),
-                                            0,
-                                        ) {
+                                        if !scratch.extra.insert(key, b"", 0) {
                                             return;
                                         }
                                         truncated |= entry.answers.iter().flatten().any(|wire| {
@@ -311,6 +339,7 @@ impl External {
             // RFC 2782 §The format of the SRV RR: Add target addresses to Additional.
             if let Some(request) = request
                 && q.qtype == Type::SRV
+                && !alias
             {
                 let mut error = None;
                 let mut scratch = scratch::lease();
@@ -819,6 +848,10 @@ impl Plugin for External {
 impl External {
     async fn answer(&self, cx: &mut Context<'_, '_>) -> Option<Outcome> {
         let q = cx.query.questions().next()?;
+        // RFC 1035 §3.2.5: this data is IN class, which only QCLASS IN and ANY match.
+        if !matches!(q.qclass, Class::IN | Class::ANY) {
+            return None;
+        }
         // RFC 1034 §4.3.2: Answer from the nearest authoritative ancestor zone.
         let zone = self
             .zones
@@ -858,13 +891,15 @@ impl External {
                 *slot = label;
             }
             // RFC 1035 §3.5 and RFC 3596 §2.5: Reverse names encode octets or nibbles in reverse.
-            let reverse_ip = if q.qtype == Type::PTR {
+            let reverse_ip =
                 crate::kubernetes::reverse::address(&labels[..normalized.labels().count()])
-                    .map(crate::kubernetes::scratch::IpText::new)
-            } else {
-                None
-            };
-            if let Some(ip) = &reverse_ip {
+                    .map(crate::kubernetes::scratch::IpText::new);
+            // RFC 1034 §4.3.2: a known reverse owner exists for every QTYPE: NODATA, not NXDOMAIN.
+            if let Some(ip) = &reverse_ip
+                && (q.qtype == Type::PTR
+                    || store
+                        .with_read(|index| reverse_services(index, ip.as_str()).next().is_some()))
+            {
                 return store
                     .with_read(|index| self.reverse_response(index, cx, zone, ip.as_str()));
             }
@@ -886,20 +921,26 @@ impl External {
                             |address, port, _| {
                                 let current = ordinal;
                                 ordinal += 1;
-                                if address.parse::<std::net::IpAddr>().is_ok()
-                                    || q.qtype == Type::SRV && !port.has_srv()
-                                {
+                                // RFC 1034 §3.6.2: only the alias owner follows the CNAME for
+                                // A/AAAA, and SRV at that owner is the CNAME alone.
+                                let skip = if q.qtype == Type::SRV {
+                                    !port.has_srv() || request.port.is_empty()
+                                } else {
+                                    !request.port.is_empty()
+                                };
+                                if skip || address.parse::<std::net::IpAddr>().is_ok() {
                                     return;
                                 }
                                 let mut wire = [0; 255];
                                 if let Some(target) =
                                     service_target(request, None, address, zone_ref, &mut wire)
                                     && let Ok(name) = target.to_string().parse::<Name>()
-                                    && (q.qtype != Type::SRV || {
+                                    && {
+                                        // RFC 1034 §3.6.2: one CNAME and one lookup per target.
                                         let mut key = [0; 255];
                                         canonical_wire(target, &mut key)
                                             .is_some_and(|key| scratch.extra.insert(key, b"", 0))
-                                    })
+                                    }
                                 {
                                     chased.push(Chased {
                                         ordinal: current,
@@ -998,7 +1039,7 @@ impl External {
                 cx.response,
                 max,
                 cx.query.id(),
-                0x8400 | (cx.query.flags() & 0x7910) | code.0,
+                response_flags(cx.query.flags(), q.qclass, code),
             )?;
             b.question(q.name, q.qtype, q.qclass)?;
             if is_apex && q.qtype == Type::NS {
@@ -1115,6 +1156,22 @@ impl External {
             Err(error) => Outcome::Error(pharos_server::Error::Build(error)),
         })
     }
+}
+
+fn response_flags(query: u16, qclass: Class, code: Rcode) -> u16 {
+    // RFC 1035 §6.2: a QCLASS ANY Response is never authoritative.
+    let aa = if qclass == Class::ANY { 0 } else { 0x0400 };
+    0x8000 | aa | (query & 0x7910) | code.0
+}
+
+fn reverse_services<'a>(
+    index: &'a pharos_kubernetes::store::Index,
+    ip: &'a str,
+) -> impl Iterator<Item = &'a pharos_kubernetes::object::Service> {
+    index
+        .services_by_external_ip_unfiltered(ip)
+        // Pharos divergence from CoreDNS: PTR follows the forward namespace filter, including `namespace_labels`.
+        .filter(|service| index.namespace_exposed(&service.namespace))
 }
 
 fn write_soa(

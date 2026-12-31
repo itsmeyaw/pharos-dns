@@ -324,6 +324,24 @@ async fn a_signed_query_keeps_its_id() {
 }
 
 #[tokio::test]
+async fn a_sig0_query_reaches_the_upstream_unchanged() {
+    let server = doh_server(H2, StatusCode::OK).await;
+    let proxy = proxy(&server, "localhost", Method::POST);
+    // ARCOUNT 1: a root SIG RR with Type Covered 0, a root signer and four signature octets.
+    let mut signed = QUERY.to_vec();
+    signed[11] = 1;
+    signed.extend_from_slice(&[0, 0, 24, 0, 255, 0, 0, 0, 0, 0, 23]);
+    signed.extend_from_slice(&[0; 19]);
+    signed.extend_from_slice(&[1; 4]);
+    let mut response = [0; 512];
+    let _ = proxy
+        .exchange(&signed, &mut response, Transport::Udp, Options::default())
+        .await;
+    // RFC 2931 §3.1: the signature covers the ID, which DoH would otherwise zero.
+    assert_eq!(server.seen()[0].wire, signed);
+}
+
+#[tokio::test]
 async fn connection_cache_metrics_use_the_https_label() {
     let server = doh_server(H2, StatusCode::OK).await;
     let registry = Registry::new("v", "r", "rust");

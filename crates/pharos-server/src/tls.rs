@@ -34,6 +34,9 @@ pub use quinn::crypto::rustls::QuicServerConfig;
 pub use rustls::{ClientConfig, pki_types::ServerName};
 pub use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream as ClientStream};
 
+// RFC 7858 §3.1; RFC 9103 §7.1: the ALPN token "dot" identifies DNS over TLS.
+pub const DOT_ALPN: &[u8] = b"dot";
+
 /// Whether and how a Listener asks its clients for a certificate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClientAuth {

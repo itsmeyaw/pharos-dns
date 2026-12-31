@@ -4,6 +4,7 @@
 
 ## transfer
 
+- Over `tls://` an AXFR or IXFR Query is answered only on a TLS 1.3 connection with ALPN `dot` (RFC 9103 §§7.1–7.2). On any other connection the Listener answers REFUSED before Plugin dispatch, with EDE 21 (Not Supported) when the Query has OPT (RFC 9103 §7.8). This applies to every Plugin, `forward` included, and to Zones Pharos does not serve. The refusal is not signed with TSIG, and the `log` Plugin does not see it. CoreDNS v1.15.0 passes these Queries to its Plugins on any TLS connection. A Secondary Server that sends no ALPN or uses TLS 1.2 no longer transfers: configure ALPN `dot` and TLS 1.3 on it, or transfer over `dns://` with TSIG. No option restores the old behaviour. Other Queries on such a connection are answered as before.
 - UDP IXFR returns the current SOA rather than REFUSED, as decided in the Server compatibility notes (RFC 1995 §2).
 - Kubernetes sends NOTIFY after initial sync and when its data changes (RFC 1996 §§3.1, 4.1); CoreDNS's Kubernetes Plugin does not send NOTIFY.
 - `to` accepts CIDR prefixes as a Pharos extension for incoming AXFR/IXFR ACLs only. CIDR entries are not NOTIFY recipients: setup logs one WARN per entry and NOTIFY skips it, succeeding when every IP address succeeds. Use explicit IP addresses for NOTIFY.

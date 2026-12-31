@@ -157,7 +157,7 @@ fn rrset_minimum_ttls<'a>(message: &Message<'a>) -> RrsetTtls<'a> {
             }
             let key = RrsetKey {
                 owner: record.name,
-                rtype: record.rtype,
+                rtype: crate::proxy::ttl_type(record.rtype, record.rdata),
                 class: record.class,
             };
             minimums.insert_min(key, record.ttl, capacity);
@@ -2226,10 +2226,12 @@ fn build_reverted_response<'q>(
         for rr in records.filter(|rr| copied_in_place(rr.rtype, opt)) {
             let key = RrsetKey {
                 owner: rr.name,
-                rtype: rr.rtype,
+                rtype: crate::proxy::ttl_type(rr.rtype, rr.rdata),
                 class: rr.class,
             };
-            let mut ttl = if !rewrites_ttl {
+            // RFC 8945 §4.2: the TSIG TTL stays 0.
+            let clamps = rewrites_ttl && rr.rtype != Type::TSIG;
+            let mut ttl = if !clamps {
                 rr.ttl
             } else {
                 rrset_ttls
@@ -2237,7 +2239,7 @@ fn build_reverted_response<'q>(
                     .and_then(|ttls| ttls.get(&key))
                     .unwrap_or(rr.ttl)
             };
-            if rewrites_ttl {
+            if clamps {
                 // RFC 2181 §5.2: Apply the same TTL clamp to each RRSet member.
                 for (index, rule) in rules[..end].iter().enumerate().rev() {
                     let active = recorded.map_or_else(
@@ -2359,6 +2361,7 @@ impl Plugin for Rewrite {
         let mut response_rules = false;
         let mut rewrite_edns = false;
         let mut name_history = Vec::new();
+        let mut query_rewritten = false;
         // shortcut: EDNS Queries serialize per Self Lookup depth until slot-based buffers are available.
         let mut scratch = if self.edns_buffers.is_empty() {
             None
@@ -2446,6 +2449,10 @@ impl Plugin for Rewrite {
                 matches[index] = u8::from(matched);
             }
             if matched {
+                query_rewritten |= matches!(
+                    rule.action,
+                    Action::Name(..) | Action::Type(..) | Action::Class(..) | Action::Edns(..)
+                );
                 if matches!(rule.action, Action::Name(_, _, Some(_), _)) {
                     // shortcut: matched metadata regex rules retain snapshots alongside regex captures.
                     name_history.push((index, before, cx.query));
@@ -2699,6 +2706,13 @@ impl Plugin for Rewrite {
             let mut new = response.rcode().0;
             for _ in 0..records.max(1) {
                 new = rewrite_rcode(new);
+            }
+            // RFC 8945 §5.5, RFC 2931 §3.1: the signature covers every TTL, so TTL rules leave the Response alone.
+            if !query_rewritten
+                && new == response.rcode().0
+                && crate::proxy::has_transaction_security(&response)
+            {
+                return outcome;
             }
             let result = if let Some(scratch) = &mut revert {
                 build_reverted_response(

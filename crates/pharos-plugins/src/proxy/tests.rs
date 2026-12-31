@@ -95,6 +95,18 @@ fn removes_udp_keepalive_without_losing_ecs() {
 }
 
 #[test]
+fn a_sig0_query_has_no_rewritable_ecs() {
+    let mut wire = query_with_options(&[0, 8, 0, 7, 0, 1, 24, 8, 192, 0, 2]);
+    assert!(has_unsigned_ecs_message(&Message::parse(&wire).unwrap()));
+    // RFC 2931 §3.1: a root SIG RR with Type Covered 0 signs the Message.
+    wire[11] = 2;
+    wire.extend_from_slice(&[0, 0, 24, 0, 255, 0, 0, 0, 0, 0, 23]);
+    wire.extend_from_slice(&[0; 19]);
+    wire.extend_from_slice(&[1; 4]);
+    assert!(!has_unsigned_ecs_message(&Message::parse(&wire).unwrap()));
+}
+
+#[test]
 fn strips_ecs_for_refused_retry_and_honors_zero_keepalive() {
     let query = query_with_options(KEEPALIVE_AND_ECS);
     let mut retry = Vec::new();
