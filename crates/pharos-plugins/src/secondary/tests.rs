@@ -281,6 +281,41 @@ async fn secondary_axfr_keeps_legacy_name_bearing_records() {
     }
 }
 
+// RFC 5936 §3.5: an AXFR client accepts occluded names; a DNAME occludes what is below it.
+#[tokio::test]
+async fn secondary_axfr_keeps_dname_occluded_records() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let zone = plain_zone(listener.local_addr().unwrap());
+    let primary = tokio::spawn(serve_axfr(listener, 1, |builder, _| {
+        for (owner, rtype, rdata) in [
+            ("d.example.org.", Type::DNAME, &b"\x04test\x00"[..]),
+            ("child.d.example.org.", Type::A, &[192, 0, 2, 1]),
+        ] {
+            let owner: Name = owner.parse().unwrap();
+            builder
+                .record(
+                    pharos_proto::Section::Answer,
+                    NameRef::parse(owner.as_wire(), 0).unwrap(),
+                    rtype,
+                    Class::IN,
+                    60,
+                    rdata,
+                )
+                .unwrap();
+        }
+    }));
+    let (shared, _, _) = catalog_shared();
+    update::transfer(&shared, &zone).await.unwrap();
+    primary.await.unwrap();
+    let snapshot = zone.current.load_full().unwrap();
+    assert!(
+        snapshot
+            .records()
+            .iter()
+            .any(|record| record.owner.to_string() == "child.d.example.org.")
+    );
+}
+
 #[test]
 fn secondary_setup_applies_transfer_limits() {
     let corefile = "example.org:53 {\n secondary {\n transfer from 127.0.0.1\n max_records 10\n max_bytes 4096\n }\n}";

@@ -128,12 +128,18 @@
   - SOA serial 0 is valid for initial load and refresh (RFC 1982 §7); CoreDNS's file loader uses 0 as its initial no-change sentinel.
   - When an SVCB/HTTPS RRset contains AliasMode and ServiceMode, Zone queries ignore ServiceMode records as RFC 9460 §2.4.1 requires; CoreDNS can return the mixed RRset.
   - Overlong DNAME substitution returns YXDOMAIN with exactly one DNAME and no Self Lookup (RFC 6672 §2.2); the older Pharos path returned SERVFAIL and could recurse through Self Lookup.
+  - A chain found by Self Lookup takes the last lookup's RCODE, so YXDOMAIN, NOTIMP and FORMERR are not turned into NOERROR (RFC 6604 §3); an extended RCODE becomes SERVFAIL. REFUSED stays NOERROR: the target is not served here, so the resolver restarts there (RFC 1034 §4.3.2). CoreDNS v1.15.0 keeps only NXDOMAIN and SERVFAIL.
+  - A chain that ends in a looked-up NXDOMAIN or NODATA returns the SOA, NSEC, NSEC3 and their RRSIGs of that lookup, and a looked-up wildcard answer keeps its NSEC (RFC 2308 §2.1; RFC 4035 §3.1.3). CoreDNS v1.15.0 returns the SOA of the Zone holding the alias, without proof.
+  - A CNAME or DNAME to a name of the same Zone without the queried type returns the SOA and, with DO, that name's NSEC (RFC 2308 §2.2; RFC 4035 §3.1.3.1). CoreDNS v1.15.0 returns the apex NS RRset.
+  - Stored NSEC records and their RRSIGs are answered with at most min(SOA TTL, SOA.MINIMUM) (RFC 9077 §3.2). Zone Transfers keep the stored TTL. CoreDNS v1.15.0 answers with the stored TTL.
+  - An NSEC is sent as a denial only if its owner and next name cover the denied name (RFC 4035 §3.1.3.5); a broken or minimally covering chain yields a Response without that proof. Names occupied only by glue are skipped. CoreDNS v1.15.0 sends the preceding name's NSEC unchecked.
   - A DS Query at a child Apex goes to the nearest ancestor `file` Zone of the same Server Block that holds a Zone Cut at or above that Apex, for the DS RRset, parent-side NODATA or a Referral (RFC 4035 §3.1.4.1, Erratum 5226). A cut at or above a nearer configured Zone does not count, also while that Zone has failed to load, so the Referral never points back to this server. Without such a cut the child answers NODATA. CoreDNS v1.15.0 always asks the child Zone.
 
 ## secondary
 
 - [secondary Plugin notes](../pharos-plugins/src/secondary/README.md)
 - AXFR snapshots without apex NS or with out-of-zone owners are rejected before publish (RFC 1034 §4.2; RFC 2181 §6.1; see RFC 5936 §3.1 for AXFR processing); CoreDNS v1.15.0's file Zone insertion does not enforce those boundaries.
+- Names below a DNAME owner in a transfer are kept and transferred onwards, but never answered (RFC 5936 §3.5; RFC 6672 §2.4). Only master-file loading refuses them.
 - RFC 4007 §11.2: secondary primary matching accepts ASCII-decimal zone IDs, including `%0` and leading-zero spellings, and compares the numeric index to the peer scope ID. This RFC behavior differs from CoreDNS's interface-name-only matching (ADR 0002).
 
 ## forward
