@@ -1151,9 +1151,14 @@ async fn concurrent_cache_misses_produce_valid_signatures() {
 // The whole chain: `dnssec` signs what `file` serves from `denial.zone`, after `directives`.
 #[cfg(feature = "plugin-file")]
 fn zone_server(directives_text: &str) -> impl pharos_server::Handler {
+    fixture_server("denial.zone", directives_text)
+}
+
+#[cfg(feature = "plugin-file")]
+fn fixture_server(zone: &str, directives_text: &str) -> impl pharos_server::Handler {
     let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dnssec");
     let text = format!(
-        "miek.nl:0 {{\n {directives_text}\n dnssec {{\n key file {fixtures}/Kmiek.nl.+013+59725\n }}\n file {fixtures}/denial.zone\n}}"
+        "miek.nl:0 {{\n {directives_text}\n dnssec {{\n key file {fixtures}/Kmiek.nl.+013+59725\n }}\n file {fixtures}/{zone}\n}}"
     );
     let blocks = configure::<Chain>(&parse("Corefile", &text).unwrap(), directives()).unwrap();
     let (mut listeners, _) = pharos_plugins::servers(blocks).unwrap();
@@ -1290,19 +1295,19 @@ async fn cname_chain_to_a_missing_name_signs_cnames_and_denies_the_target() {
 #[tokio::test]
 async fn cname_chain_to_a_name_without_the_type_has_no_nxname() {
     // `tame` points below a wildcard, so `file` follows it with a Self Lookup; `alias` does not.
-    for (qname, target, followed) in [
-        ("alias.miek.nl.", "www.miek.nl.", false),
-        ("tame.miek.nl.", "x.wild.miek.nl.", true),
+    for (qname, target) in [
+        ("alias.miek.nl.", "www.miek.nl."),
+        ("tame.miek.nl.", "x.wild.miek.nl."),
     ] {
         let wire = signed_zone_query(&name(qname), Type::AAAA).await;
         let reply = Message::parse(&wire).unwrap();
         assert_eq!(reply.rcode(), pharos_proto::Rcode::NOERROR);
-        let proofs = nsec_records(&reply);
-        assert_eq!(proofs.len(), usize::from(followed), "{qname}");
-        for (owner, _, bitmap, ..) in proofs {
-            assert_eq!(owner, name(target));
-            assert!(bitmap.len() < NXNAME_BITMAP.len(), "{qname}: {bitmap:?}");
-        }
+        let [(owner, _, bitmap, ..)] = &nsec_records(&reply)[..] else {
+            panic!("{qname}: expected one NSEC")
+        };
+        assert_eq!(*owner, name(target));
+        assert!(bitmap.len() < NXNAME_BITMAP.len(), "{qname}: {bitmap:?}");
+        verify_signatures(&reply.authorities().collect::<Vec<_>>());
     }
 }
 
@@ -2033,20 +2038,6 @@ async fn cname_into_a_delegation_signs_the_cname_and_proves_the_cut() {
     }
 }
 
-// RFC 4035 §2.2: the apex NS `file` adds after an in-Zone CNAME is authoritative, not a delegation.
-#[cfg(feature = "plugin-file")]
-#[tokio::test]
-async fn cname_with_the_apex_ns_still_signs_it() {
-    let wire = signed_zone_query(&name("alias.miek.nl."), Type::AAAA).await;
-    let reply = Message::parse(&wire).unwrap();
-    assert_eq!(
-        types(reply.authorities().map(|rr| rr.rtype)),
-        [Type::NS, Type::RRSIG]
-    );
-    verify_signatures(&reply.answers().collect::<Vec<_>>());
-    verify_signatures(&reply.authorities().collect::<Vec<_>>());
-}
-
 /// A CNAME from the QNAME to `x.` below `cut`, the NS of `cut`, its DS when `ds` is set, and glue.
 struct AliasReferral {
     cut: &'static str,
@@ -2162,4 +2153,63 @@ async fn a_ds_after_a_cname_is_signed_by_the_parent_zone() {
         })
         .collect();
     assert_eq!(signers, [name("miek.nl.")]);
+}
+
+// RFC 4035 §2.2: the apex NS after a CNAME is authoritative data, not a delegation. `file` sends it
+// when it stops following a long chain.
+#[tokio::test]
+async fn cname_with_the_apex_ns_still_signs_it() {
+    let next = AliasReferral {
+        cut: "miek.nl.",
+        ds: false,
+    };
+    let wire = stub_reply(&name("www.miek.nl."), next).await;
+    let reply = Message::parse(&wire).unwrap();
+    assert_eq!(
+        types(reply.authorities().map(|rr| rr.rtype)),
+        [Type::NS, Type::RRSIG]
+    );
+    verify_signatures(&reply.answers().collect::<Vec<_>>());
+    verify_signatures(&reply.authorities().collect::<Vec<_>>());
+}
+
+// RFC 9824 §3.1; RFC 4035 §3.1.3: a compact NSEC is the whole denial. The stored NSEC records that
+// say the name is absent are not sent with it, and no wildcard signature is left to need them.
+#[cfg(feature = "plugin-file")]
+#[tokio::test]
+async fn compact_denial_replaces_the_stored_wildcard_proofs() {
+    let server = fixture_server("wildcard.zone", "");
+    for (qname, qtype, terminal, chain, missing) in [
+        ("x.wild.miek.nl.", Type::AAAA, "x.wild.miek.nl.", 0, false),
+        ("alias.miek.nl.", Type::AAAA, "x.wild.miek.nl.", 1, false),
+        ("a.w.miek.nl.", Type::AAAA, "x.wild.miek.nl.", 1, false),
+        ("nothere.miek.nl.", Type::A, "nothere.miek.nl.", 0, true),
+        ("gone.miek.nl.", Type::A, "nothere.miek.nl.", 1, true),
+    ] {
+        let wire = ask(&server, &do_query(&name(qname), qtype, Class::IN)).await;
+        let reply = Message::parse(&wire).unwrap();
+        assert_eq!(reply.rcode(), pharos_proto::Rcode::NOERROR, "{qname}");
+        // A Self Lookup brings signatures that are signed again, so only the data is counted.
+        let data = reply.authorities().filter(|rr| rr.rtype != Type::RRSIG);
+        assert_eq!(
+            types(data.map(|rr| rr.rtype)),
+            [Type::SOA, Type::NSEC],
+            "{qname}"
+        );
+        let [(owner, _, bitmap, ..)] = &nsec_records(&reply)[..] else {
+            panic!("{qname}: expected one NSEC")
+        };
+        assert_eq!(*owner, name(terminal), "{qname}");
+        assert_eq!(bitmap[..] == NXNAME_BITMAP, missing, "{qname}");
+        let data = reply.answers().filter(|rr| rr.rtype != Type::RRSIG);
+        assert_eq!(
+            types(data.map(|rr| rr.rtype)),
+            vec![Type::CNAME; chain],
+            "{qname}"
+        );
+        if chain > 0 {
+            verify_signatures(&reply.answers().collect::<Vec<_>>());
+        }
+        verify_signatures(&reply.authorities().collect::<Vec<_>>());
+    }
 }

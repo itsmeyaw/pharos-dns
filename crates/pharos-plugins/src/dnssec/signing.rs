@@ -288,7 +288,9 @@ impl Dnssec {
         } else {
             None
         };
-        let denied = denial && proof.is_some();
+        // The Zone whose compact NSEC denies `last`, made here or by the signer of a Self Lookup.
+        let denial_zone = proof.filter(|_| denial).map(|(_, zone)| zone);
+        let denied = denial_zone.is_some();
         // RFC 2308 §2.1: a CNAME chain may end in a denial without SOA.
         if denied && soa.is_none() && last == Some(question.name) {
             // RFC 2308 §3: Missing SOA invalidates denial context; report internal response state, not bad query.
@@ -394,13 +396,34 @@ impl Dnssec {
                     && owner == question.name
                     && dname_owner.is_some_and(|dname| strict_subdomain(owner, dname)))
         };
+        // RFC 9824 §3.1; RFC 4035 §3.1.3: the NSEC owned by `last` is the whole denial. Other NSEC
+        // and NSEC3 records of that Zone can say the name is absent, so they are not sent with it.
+        // RFC 4035 §5.3.4: a wildcard signature needs one of them; ours signs the expanded name.
+        let replaced = |section, rr: &Record<'_>| {
+            let Some(zone) = denial_zone else {
+                return false;
+            };
+            let found = match (section, rr.data()) {
+                (Section::Authority, Ok(Rdata::Rrsig { type_covered, .. })) => {
+                    matches!(type_covered, Type::NSEC | Type::NSEC3) && last != Some(rr.name)
+                }
+                (Section::Authority, _) => {
+                    matches!(rr.rtype, Type::NSEC | Type::NSEC3) && last != Some(rr.name)
+                }
+                (Section::Answer, Ok(Rdata::Rrsig { labels, .. })) => {
+                    usize::from(labels) < rr.name.labels().count()
+                }
+                _ => false,
+            };
+            found && self.zone_for(rr.name) == Some(zone)
+        };
         // RFC 4035 §3.1.1: Keep each Answer/Authority signature beside its covered RRset.
         for (section, records) in [
             (Section::Answer, message.answers()),
             (Section::Authority, message.authorities()),
             (Section::Additional, message.additionals()),
         ] {
-            let records: Vec<_> = records.collect();
+            let records: Vec<_> = records.filter(|rr| !replaced(section, rr)).collect();
             if section == Section::Additional {
                 // RFC 2181 §9: Emit each optional Additional RRset whole or omit it whole.
                 for (i, rr) in records.iter().enumerate() {
