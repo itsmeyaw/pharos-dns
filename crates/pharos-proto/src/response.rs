@@ -31,6 +31,31 @@ pub const fn classify_response(response_type: ResponseType) -> ResponseClass {
     }
 }
 
+/// The last name of the Answer's CNAME chain that starts at `name`, or `None` when the chain loops
+/// or its records are too far out of order to follow it to the end.
+// RFC 6604 §3: a CNAME chain's status belongs to its last name.
+#[must_use]
+pub fn chain_end<'a>(message: &Message<'a>, mut name: NameRef<'a>) -> Option<NameRef<'a>> {
+    // A chain in Answer order takes one pass, and one more to see its end. The limit of eight
+    // moving passes bounds a loop or a reordered Answer, which a remote server controls.
+    for _ in 0..=8 {
+        let mut moved = false;
+        for rr in message.answers() {
+            if rr.rtype == Type::CNAME
+                && rr.name == name
+                && let Ok(Rdata::Cname(target)) = rr.data()
+            {
+                name = target;
+                moved = true;
+            }
+        }
+        if !moved {
+            return Some(name);
+        }
+    }
+    None
+}
+
 // RFC 2308 §2: classify NXDOMAIN and NODATA as CoreDNS does.
 /// Classifies a Response at a Unix timestamp in seconds.
 #[must_use]

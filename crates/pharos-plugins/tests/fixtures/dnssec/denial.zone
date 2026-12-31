@@ -1,0 +1,18 @@
+$ORIGIN miek.nl.
+@         3600 IN SOA   ns.miek.nl. hostmaster.miek.nl. 1 7200 900 1209600 120
+@         3600 IN NS    ns.miek.nl.
+ns        3600 IN A     192.0.2.1
+www       3600 IN A     192.0.2.2
+sub       1800 IN NS    ns.sub.miek.nl.
+ns.sub    1800 IN A     192.0.2.3
+dangling  300  IN CNAME missing.miek.nl.
+chain     300  IN CNAME dangling.miek.nl.
+alias     300  IN CNAME www.miek.nl.
+*.wild    300  IN A     192.0.2.4
+tame      300  IN CNAME x.wild.miek.nl.
+gone      300  IN DNAME nowhere.miek.nl.
+moved     300  IN DNAME wild.miek.nl.
+into      300  IN CNAME x.sub.miek.nl.
+secure    1800 IN NS    ns.sub.miek.nl.
+secure    1800 IN DS    12345 13 2 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+intosec   300  IN CNAME x.secure.miek.nl.

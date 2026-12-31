@@ -9,8 +9,8 @@ use pharos_dnssec::{
     digest::key_tag,
 };
 use pharos_proto::{
-    Class, Message, MessageBuilder, NameRef, Rdata, Record, ResponseType, Section, Type,
-    typify_response,
+    Class, Message, MessageBuilder, Name, NameRef, Rdata, Record, ResponseType, Section, Type,
+    chain_end, typify_response,
 };
 use pharos_server::{Context, Error};
 
@@ -184,9 +184,41 @@ fn strict_subdomain(name: NameRef<'_>, parent: NameRef<'_>) -> bool {
             .all(|(name, parent)| name.eq_ignore_ascii_case(parent))
 }
 
+// RFC 9077 §3.2: the NSEC TTL is the lesser of the SOA TTL and SOA.MINIMUM.
+fn negative_ttl(soa: &Record<'_>) -> Option<u32> {
+    match soa.data() {
+        Ok(Rdata::Soa { minimum, .. }) => Some(soa.ttl.min(minimum)),
+        _ => None,
+    }
+}
+
+// RFC 9077 §3.2: with no SOA in the Response, ask the Plugin Chain for the Zone's.
+// shortcut: one uncached SOA lookup per new signed QNAME without an SOA; cache the TTL with the
+// Zone's signatures if profiles show it under Referral load.
+async fn zone_negative_ttl(cx: &Context<'_, '_>, zone: &Name) -> Option<u32> {
+    let wire = cx.self_lookup(zone, Type::SOA).await.ok()?;
+    let reply = Message::parse(&wire).ok()?;
+    let apex = NameRef::parse(zone.as_wire(), 0).ok()?;
+    let soa = reply
+        .answers()
+        .find(|rr| rr.rtype == Type::SOA && rr.name == apex)?;
+    negative_ttl(&soa)
+}
+
 impl Dnssec {
+    // The longest signed Zone strictly above a delegation.
+    fn parent_zone(&self, cut: NameRef<'_>) -> Option<&Name> {
+        self.zones
+            .iter()
+            .filter(|zone| {
+                let apex = NameRef::parse(zone.as_wire(), 0).expect("valid zone");
+                strict_subdomain(cut, apex) && self.has_key(zone)
+            })
+            .max_by_key(|zone| zone.label_count())
+    }
+
     // RFC 4033 §3.1: Sign RRsets in configured zones for origin authentication and integrity.
-    pub(super) fn sign_response(&self, cx: &mut Context<'_, '_>) -> Result<(), Error> {
+    pub(super) async fn sign_response(&self, cx: &mut Context<'_, '_>) -> Result<(), Error> {
         let max_size =
             Self::ensure_response_capacity(cx.response, cx.protocol, cx.max_response_size)?;
         let now = SystemTime::now()
@@ -219,35 +251,69 @@ impl Dnssec {
         // shortcut: cache misses allocate parser/canonical/cache buffers; reuse bounded scratch after measuring miss cost.
         let original = cx.response.clone();
         let message = Message::parse(&original).map_err(|_| Error::InvalidQuery)?;
-        // RFC 4035 §3.1: sign a CNAME chain as data; a compact denial would deny the alias itself.
+        let soa = message.authorities().find(|rr| rr.rtype == Type::SOA);
+        let question = message.questions().next().ok_or(Error::InvalidQuery)?;
+        // RFC 4035 §2.2: NS at or above an alias is the apex RRset of its Zone, not a delegation;
+        // `file` adds it after an in-Zone CNAME.
         let kind = match typify_response(Some(&message), now as i64) {
-            ResponseType::NoData | ResponseType::Referral if message.answer_count() > 0 => {
+            ResponseType::Referral
+                if message.answer_count() > 0
+                    && message.authorities().any(|rr| {
+                        rr.rtype == Type::NS && question.name.is_subdomain_of(rr.name)
+                    }) =>
+            {
                 ResponseType::Positive
             }
             kind => kind,
         };
+        // The name whose status the Response reports, unless its chain cannot be followed to the end.
+        let last = chain_end(&message, question.name);
         let denial = matches!(kind, ResponseType::NxDomain | ResponseType::NoData);
-        let soa = message.authorities().find(|rr| rr.rtype == Type::SOA);
-        if denial && soa.is_none() {
+        let referral = kind == ResponseType::Referral && message.authority_count() > 0;
+        // The name an NSEC must prove, with the signed Zone able to prove it.
+        let proof = if denial {
+            // RFC 9824 §3.1: compact denial covers names in a Zone this server signs.
+            // RFC 6604 §3: with no known last name there is none to prove; a name in the middle of
+            // the chain has a CNAME.
+            last.and_then(|last| {
+                // RFC 4035 §3.1.4.1: the parent Zone denies a DS; with no signed parent here, the
+                // child's Apex does.
+                let parent = (question.qtype == Type::DS)
+                    .then(|| self.parent_zone(last))
+                    .flatten();
+                let zone = parent.or_else(|| self.zone_for(last).filter(|z| self.has_key(z)))?;
+                Some((last, zone))
+            })
+        } else if referral && !message.authorities().any(|rr| rr.rtype == Type::DS) {
+            // RFC 9824 §3.4: the referral NSEC is owned by the delegation, not a name below it.
+            message
+                .authorities()
+                .find(|rr| rr.rtype == Type::NS)
+                .and_then(|ns| Some((ns.name, self.parent_zone(ns.name)?)))
+        } else {
+            None
+        };
+        // The Zone whose compact NSEC denies `last`, made here or by the signer of a Self Lookup.
+        let denial_zone = proof.filter(|_| denial).map(|(_, zone)| zone);
+        let denied = denial_zone.is_some();
+        // RFC 2308 §2.1: a CNAME chain may end in a denial without SOA.
+        if denied && soa.is_none() && last == Some(question.name) {
             // RFC 2308 §3: Missing SOA invalidates denial context; report internal response state, not bad query.
             return Err(Error::Internal);
         }
-        let referral = kind == ResponseType::Referral && message.authority_count() > 0;
-        let question = message.questions().next().ok_or(Error::InvalidQuery)?;
-        let zone = self.zone_for(question.name).ok_or(Error::InvalidQuery)?;
         // RFC 4035 §3.1.3.1: Exact-name NODATA uses its authoritative NSEC proof.
         // RFC 4470 §3: An existing exact-owner NSEC replaces a synthetic one (RFC 4035 §3.1.3.1).
-        let existing_nsec = kind == ResponseType::NoData
-            && message
+        let proof = proof.filter(|(name, _)| {
+            !message
                 .authorities()
-                .any(|rr| rr.rtype == Type::NSEC && rr.name == question.name);
-        let make_lie = (denial && !existing_nsec)
-            || (referral && !message.authorities().any(|rr| rr.rtype == Type::DS));
+                .any(|rr| rr.rtype == Type::NSEC && rr.name == *name)
+        });
         let mut lie_wire = Vec::new();
-        if make_lie {
+        let mut cacheable = true;
+        if let Some((name, zone)) = proof {
             // shortcut: CoreDNS-style spans are not checked against zone inventory; validate when authoritative names are available.
             let lie = black_lie(
-                &question.name.to_name(),
+                &name.to_name(),
                 zone,
                 question.qtype,
                 if referral {
@@ -259,14 +325,14 @@ impl Dnssec {
                 },
             )
             .map_err(|_| Error::InvalidQuery)?;
-            // RFC 9077 §3.2: Synthetic NSEC TTL is min(SOA TTL, SOA.MINIMUM).
-            let ttl = if let Some(soa) = soa {
-                match soa.data().map_err(|_| Error::InvalidQuery)? {
-                    Rdata::Soa { minimum, .. } => soa.ttl.min(minimum),
-                    _ => return Err(Error::InvalidQuery),
-                }
-            } else {
-                message.authorities().next().ok_or(Error::InvalidQuery)?.ttl
+            let ttl = match soa {
+                Some(soa) => negative_ttl(&soa).ok_or(Error::InvalidQuery)?,
+                // A Referral, and some CNAME chains, carry no SOA.
+                // RFC 9077 §3.2: with no SOA to read, TTL 0 never outlives the negative TTL.
+                None => zone_negative_ttl(cx, zone).await.unwrap_or_else(|| {
+                    cacheable = false;
+                    0
+                }),
             };
             let mut lie_builder =
                 MessageBuilder::new(&mut lie_wire, 65535, 0, 0).map_err(Error::Build)?;
@@ -276,22 +342,26 @@ impl Dnssec {
                     Section::Answer,
                     owner,
                     Type::NSEC,
-                    question.qclass,
+                    // RFC 1035 §3.2.5: ANY is a QCLASS only; the signed data is class IN.
+                    Class::IN,
                     ttl,
                     |writer| lie.rdata().write(writer),
                 )
                 .map_err(Error::Build)?;
             let _ = lie_builder.finish();
         }
-        let lie = if make_lie {
-            Some(Message::parse(&lie_wire).map_err(|_| Error::InvalidQuery)?)
-        } else {
-            None
+        let lie = match proof {
+            Some((_, zone)) => Some((
+                Message::parse(&lie_wire).map_err(|_| Error::InvalidQuery)?,
+                zone,
+            )),
+            None => None,
         };
         // RFC 4035 §3.1.3: Keep denial proofs in Authority; preserve the documented RCODE change.
+        // RFC 6604 §3: without a proof for the chain's last name, its NXDOMAIN stands.
         // RFC 6604 §2.2: Preserve AD from the response without asserting authenticity.
         // RFC 9824 §3.1: Compact denial returns NOERROR for a nonexistent name.
-        let flags = if denial {
+        let flags = if denied {
             message.flags() & !0xf
         } else {
             message.flags()
@@ -312,7 +382,7 @@ impl Dnssec {
         let mut required_tc = message.flags() & 0x0200 != 0;
         let mut additional_data_omitted = false;
         let mut additional_signature_omitted = false;
-        // RFC 4035 §3.1.4: Referral signatures cover DS, not delegation NS or glue.
+        // RFC 4035 §3.1.4: Referral signatures cover DS or NSEC, not delegation NS or glue.
         let dname_owner = message
             .answers()
             .find(|rr| rr.rtype == Type::DNAME)
@@ -320,12 +390,52 @@ impl Dnssec {
         // RFC 6672 §5.3.1: A DNAME-synthesized CNAME is never signed.
         // RFC 4035 §3: Do not sign CNAME records synthesized from DNAME RRs.
         let signs_section = |section, rtype, owner| {
-            (!referral || (section == Section::Authority && rtype == Type::DS))
-                && (!denial || section == Section::Authority)
+            // RFC 4035 §§2.2, 3.1.1: the CNAMEs before a Referral are signed in Answer.
+            (!referral
+                || section == Section::Answer
+                || (section == Section::Authority && matches!(rtype, Type::DS | Type::NSEC)))
+                // RFC 4035 §3.1.1: a CNAME chain before a denial is signed in Answer.
+                && (!denial || section != Section::Additional)
                 && !(section == Section::Answer
                     && rtype == Type::CNAME
                     && owner == question.name
                     && dname_owner.is_some_and(|dname| strict_subdomain(owner, dname)))
+        };
+        // RFC 9824 §3.1; RFC 4035 §3.1.3: the NSEC owned by `last` is the whole denial. Other NSEC
+        // and NSEC3 records of that Zone can say the name is absent, so they are not sent with it.
+        // RFC 4035 §5.3.4: a wildcard signature needs one of them; ours signs the expanded name.
+        let replaced = |section, rr: &Record<'_>| {
+            let Some(zone) = denial_zone else {
+                return false;
+            };
+            let found = match (section, rr.data()) {
+                (Section::Authority, Ok(Rdata::Rrsig { type_covered, .. })) => {
+                    matches!(type_covered, Type::NSEC | Type::NSEC3) && last != Some(rr.name)
+                }
+                (Section::Authority, _) => {
+                    matches!(rr.rtype, Type::NSEC | Type::NSEC3) && last != Some(rr.name)
+                }
+                (Section::Answer, Ok(Rdata::Rrsig { labels, .. })) => {
+                    usize::from(labels) < rr.name.labels().count()
+                }
+                _ => false,
+            };
+            found && self.zone_for(rr.name) == Some(zone)
+        };
+        // RFC 4035 §2.4: the parent Zone signs DS, and the NSEC that denies it, as for a Referral.
+        let zone_of = |section, rtype, owner: NameRef<'_>| {
+            let at_cut = referral && section == Section::Authority;
+            let denies_ds = question.qtype == Type::DS
+                && section == Section::Authority
+                && rtype == Type::NSEC
+                && last == Some(owner);
+            if rtype == Type::DS || at_cut {
+                self.parent_zone(owner)
+            } else if denies_ds {
+                self.parent_zone(owner).or_else(|| self.zone_for(owner))
+            } else {
+                self.zone_for(owner)
+            }
         };
         // RFC 4035 §3.1.1: Keep each Answer/Authority signature beside its covered RRset.
         for (section, records) in [
@@ -333,27 +443,7 @@ impl Dnssec {
             (Section::Authority, message.authorities()),
             (Section::Additional, message.additionals()),
         ] {
-            let records: Vec<_> = records.collect();
-            // RFC 4035 §3.1.3: Put denial proofs and their signatures in Authority, not Answer.
-            // RFC 9824 §3.1: Place the synthetic NSEC owned by the QNAME in Authority and sign it.
-            if section == Section::Authority
-                && let Some(lie) = &lie
-            {
-                let rr = lie.answers().next().ok_or(Error::InvalidQuery)?;
-                let data = rr.data().map_err(|_| Error::InvalidQuery)?;
-                let added = builder
-                    .record_with(section, rr.name, rr.rtype, rr.class, rr.ttl, |writer| {
-                        data.write(writer)
-                    })
-                    .map_err(Error::Build)?;
-                required_tc |= !added;
-                // RFC 4470 §3: Sign each generated NSEC with every DNSKEY algorithm.
-                let (signed, omitted) =
-                    self.sign_set(&mut builder, section, &[rr], zone, now, rr.ttl)?;
-                required_tc |= omitted;
-                signed_sets += usize::from(signed);
-                attempted_sets += 1;
-            }
+            let records: Vec<_> = records.filter(|rr| !replaced(section, rr)).collect();
             if section == Section::Additional {
                 // RFC 2181 §9: Emit each optional Additional RRset whole or omit it whole.
                 for (i, rr) in records.iter().enumerate() {
@@ -462,7 +552,7 @@ impl Dnssec {
                         {
                             continue;
                         }
-                        let Some(zone) = self.zone_for(rr.name) else {
+                        let Some(zone) = zone_of(section, rr.rtype, rr.name) else {
                             continue;
                         };
                         let group: Vec<_> = records
@@ -547,7 +637,7 @@ impl Dnssec {
                 if rrset_complete
                     && !matches!(rr.rtype, Type::RRSIG | Type::OPT | Type::TSIG)
                     && signs_section(section, rr.rtype, rr.name)
-                    && let Some(zone) = self.zone_for(rr.name)
+                    && let Some(zone) = zone_of(section, rr.rtype, rr.name)
                 {
                     let (signed, omitted) = self.sign_set(
                         &mut builder,
@@ -561,6 +651,27 @@ impl Dnssec {
                     required_tc |= omitted;
                     attempted_sets += 1;
                 }
+            }
+            // RFC 4035 §3.1.3: Put denial proofs and their signatures in Authority, not Answer.
+            // RFC 9824 §3.1: Place the synthetic NSEC in Authority and sign it.
+            // RFC 4035 §3.1.4: the NS RRset precedes the NSEC RRset and its RRSIGs.
+            if section == Section::Authority
+                && let Some((lie, zone)) = &lie
+            {
+                let rr = lie.answers().next().ok_or(Error::InvalidQuery)?;
+                let data = rr.data().map_err(|_| Error::InvalidQuery)?;
+                let added = builder
+                    .record_with(section, rr.name, rr.rtype, rr.class, rr.ttl, |writer| {
+                        data.write(writer)
+                    })
+                    .map_err(Error::Build)?;
+                required_tc |= !added;
+                // RFC 4470 §3: Sign each generated NSEC with every DNSKEY algorithm.
+                let (signed, omitted) =
+                    self.sign_set(&mut builder, section, &[rr], zone, now, rr.ttl)?;
+                required_tc |= omitted;
+                signed_sets += usize::from(signed);
+                attempted_sets += 1;
             }
         }
         let clear_additional_tc = !required_tc;
@@ -577,7 +688,7 @@ impl Dnssec {
             metrics.miss(attempted_sets);
         }
         // CoreDNS plugin/dnssec: cache only RRsets that produced signatures.
-        if signed_sets > 0 {
+        if signed_sets > 0 && cacheable {
             let mut cache = self.cache.lock().map_err(|_| Error::PluginPanic)?;
             cache.insert(
                 &original[2..],
@@ -602,7 +713,7 @@ impl Dnssec {
         builder: &mut MessageBuilder<'_>,
         section: Section,
         records: &[Record<'_>],
-        zone: &pharos_proto::Name,
+        zone: &Name,
         now: u64,
         ttl: u32,
     ) -> Result<(bool, bool), Error> {

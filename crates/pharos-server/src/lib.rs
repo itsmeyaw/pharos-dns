@@ -15,7 +15,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use pharos_proto::{BuildError, Message, Name, NameRef, Rcode, Type};
+use pharos_proto::{BuildError, Message, Name, NameRef, Rcode, Rdata, Type, chain_end};
 use tokio::{
     net::{TcpListener, UdpSocket},
     sync::watch,
@@ -700,7 +700,7 @@ impl<'q, 'a> Context<'q, 'a> {
     /// Route a new Query through this Query's Listener and capture its Response.
     pub async fn self_lookup(&self, name: &Name, qtype: Type) -> Result<LookupResponse, Error> {
         let name = NameRef::parse(name.as_wire(), 0).expect("validated name");
-        self.self_lookup_inner(self.query, name, qtype, false, false)
+        self.self_lookup_inner(self.query, name, qtype, false, false, true)
             .await
     }
 
@@ -710,11 +710,14 @@ impl<'q, 'a> Context<'q, 'a> {
         name: NameRef<'_>,
         qtype: Type,
     ) -> Result<LookupResponse, Error> {
-        self.self_lookup_inner(self.query, name, qtype, false, false)
+        self.self_lookup_inner(self.query, name, qtype, false, false, true)
             .await
     }
 
     /// Route a Self Lookup using a temporary Query's fields and options.
+    ///
+    /// Unlike the other Self Lookups, a compact denial keeps its NOERROR: use this when the reply
+    /// is answered to the client, not passed up through `dnssec`.
     pub async fn self_lookup_with_query(
         &self,
         query: Message<'_>,
@@ -722,7 +725,8 @@ impl<'q, 'a> Context<'q, 'a> {
         qtype: Type,
     ) -> Result<LookupResponse, Error> {
         let name = NameRef::parse(name.as_wire(), 0).expect("validated name");
-        self.self_lookup_inner(query, name, qtype, false, false)
+        // RFC 9824 §5.1: without the CO flag, a DO client gets NOERROR with a compact denial.
+        self.self_lookup_inner(query, name, qtype, false, false, false)
             .await
     }
 
@@ -732,7 +736,7 @@ impl<'q, 'a> Context<'q, 'a> {
         name: NameRef<'_>,
         qtype: Type,
     ) -> Result<LookupResponse, Error> {
-        self.self_lookup_inner(self.query, name, qtype, true, false)
+        self.self_lookup_inner(self.query, name, qtype, true, false, true)
             .await
     }
 
@@ -742,7 +746,7 @@ impl<'q, 'a> Context<'q, 'a> {
         name: NameRef<'_>,
         qtype: Type,
     ) -> Result<LookupResponse, Error> {
-        self.self_lookup_inner(self.query, name, qtype, false, true)
+        self.self_lookup_inner(self.query, name, qtype, false, true, true)
             .await
     }
 
@@ -769,6 +773,7 @@ impl<'q, 'a> Context<'q, 'a> {
         qtype: Type,
         siit: bool,
         autopath: bool,
+        restore: bool,
     ) -> Result<LookupResponse, Error> {
         let state = self
             .metadata
@@ -781,6 +786,14 @@ impl<'q, 'a> Context<'q, 'a> {
         }
         let server = state.server.owned().ok_or(Error::SelfLookupUnavailable)?;
         let pools = Arc::clone(server.pools());
+        // A Self Lookup of another name is a CNAME or search step.
+        // RFC 9824 §5: only a DO Query gets a compact denial, so only its steps read NXNAME.
+        let restore = restore
+            && source.opt().is_some_and(|opt| opt.dnssec_ok())
+            && source
+                .questions()
+                .next()
+                .is_some_and(|question| question.name != name);
         let mut wire = pools.take_wire();
         if let Err(error) = source.with_question_into(name, qtype, &mut wire) {
             pools.put_wire(wire);
@@ -809,12 +822,43 @@ impl<'q, 'a> Context<'q, 'a> {
             server.lookup(request).await
         };
         match output.action {
-            Action::Respond => Ok(LookupResponse::new(output.response, pools)),
+            Action::Respond => {
+                let mut response = output.response;
+                if restore {
+                    restore_nxdomain(&mut response, name);
+                }
+                Ok(LookupResponse::new(response, pools))
+            }
             Action::Drop | Action::Stream(_) => {
                 pools.put_response(output.response);
                 Err(Error::SelfLookupDropped)
             }
         }
+    }
+}
+
+// RFC 9824 §5: NXNAME (type 128) in a compact denial says its owner does not exist. A step to
+// another name reads it, so its caller reports that NXDOMAIN (RFC 6604 §3).
+fn restore_nxdomain(wire: &mut [u8], name: NameRef<'_>) {
+    let nxname = Message::parse(wire).is_ok_and(|message| {
+        let mut denied = message
+            .authorities()
+            .filter(|rr| {
+                // RFC 4034 §4.1.2: type 128 is the top bit of octet 16 in window 0.
+                rr.rtype == Type::NSEC
+                    && matches!(rr.data(), Ok(Rdata::Nsec { bitmap: [0, len, bits @ ..], .. })
+                        if *len > 16 && bits.get(16).is_some_and(|octet| octet & 0x80 != 0))
+            })
+            .peekable();
+        message.rcode() == Rcode::NOERROR && denied.peek().is_some() && {
+            // RFC 6604 §3: an NXNAME NSEC for any other name says nothing about this lookup.
+            // With no known end of the chain, the RCODE stays.
+            chain_end(&message, name).is_some_and(|last| denied.any(|rr| rr.name == last))
+        }
+    });
+    if nxname {
+        // RFC 1035 §4.1.1: RCODE 3 is Name Error.
+        wire[3] |= 3;
     }
 }
 

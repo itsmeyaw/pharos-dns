@@ -39,9 +39,8 @@ impl Plugin for Dnssec {
         }
         let matching = cx.query.questions().next().and_then(|question| {
             let zone = self.zone_for(question.name)?;
-            let has_zone_key = self.keys.iter().any(|key| key.public.owner == *zone);
             // RFC 4035 §3.1: DNSSEC proof processing applies only to signed zones.
-            has_zone_key.then_some((question, zone))
+            self.has_key(zone).then_some((question, zone))
         });
         // RFC 1035 §3.2.5: QCLASS=CH requests Chaos data, not the configured IN signing key.
         let class_matches = matching
@@ -65,7 +64,7 @@ impl Plugin for Dnssec {
         // RFC 4035 §3.1: DO responses from signed zones include required DNSSEC records.
         // RFC 9824 §5: Queries without DO get no compact denial, so NXDOMAIN is preserved.
         if do_bit && outcome == Outcome::Response {
-            return match self.sign_response(cx) {
+            return match self.sign_response(cx).await {
                 Ok(()) => Outcome::Response,
                 Err(error) => Outcome::Error(error),
             };
@@ -125,6 +124,9 @@ impl Dnssec {
                         .all(|(a, b)| a.eq_ignore_ascii_case(b))
             })
             .max_by_key(|zone| zone.label_count())
+    }
+    fn has_key(&self, zone: &Name) -> bool {
+        self.keys.iter().any(|key| key.public.owner == *zone)
     }
     fn ensure_response_capacity(
         response: &mut Vec<u8>,
