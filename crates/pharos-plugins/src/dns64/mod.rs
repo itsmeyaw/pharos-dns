@@ -3,16 +3,24 @@
 pub(crate) mod setup;
 
 use std::{
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use pharos_corefile::{Cursor, Error};
-use pharos_proto::{Class, Message, MessageBuilder, Opcode, Rcode, Rdata, Section, Type};
+use pharos_proto::{
+    Class, Message, MessageBuilder, NameRef, Opcode, Rcode, Rdata, Record, Section, Type,
+};
 use pharos_server::{Context, Error as ServerError, Next, Outcome, Plugin, Protocol};
+use tokio::time::{Instant, timeout_at};
+
+// RFC 1034 §5.2.3: after a failed lookup, further ones end this long after it started; the failed
+// one is timed by its own Plugin, and five seconds is also the `forward` Query deadline.
+const FAILURE_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub struct Dns64 {
@@ -63,6 +71,104 @@ impl Dns64 {
         Ok(result)
     }
 
+    // RFC 6147 §5.3.1: match the configured Pref64 and the Well-Known Prefix.
+    fn embedded_ipv4(&self, ip: Ipv6Addr) -> Option<Ipv4Addr> {
+        crate::rfc6052::extract(&self.prefix, self.prefix_len, ip)
+            .or_else(|| crate::rfc6052::extract(&crate::rfc6052::WELL_KNOWN_PREFIX, 96, ip))
+    }
+
+    // RFC 6147 §5.3.1: a PTR Query under a Pref64 gets a CNAME to the IN-ADDR.ARPA name.
+    async fn serve_ptr<N: Next + Send>(
+        &self,
+        name: NameRef<'_>,
+        cx: &mut Context<'_, '_>,
+        next: N,
+    ) -> Outcome {
+        let query = cx.query;
+        let ipv4 = match crate::reverse_address(name) {
+            Some(IpAddr::V6(ip)) if query.opcode() == Opcode::QUERY => self.embedded_ipv4(ip),
+            _ => None,
+        };
+        let Some(ipv4) = ipv4 else {
+            return next.run(cx).await;
+        };
+        let start = Instant::now();
+        let outcome = next.run(cx).await;
+        // Only a failed lookup limits the time for the next one, as on the AAAA path.
+        let mut failed = false;
+        // A real answer wins: records, or an authoritative NODATA for a name that exists.
+        // A recursive NODATA says neither, so IN-ADDR.ARPA is still checked.
+        match outcome {
+            Outcome::Response => match Message::parse(cx.response) {
+                // RFC 1035 §4.1.1: AA marks an answer from the owner of the name.
+                Ok(message)
+                    if message.rcode() == Rcode::NOERROR
+                        && (message.answer_count() > 0 || message.flags() & 0x0400 != 0) =>
+                {
+                    return outcome;
+                }
+                Ok(message) => {
+                    failed = !matches!(message.rcode(), Rcode::NOERROR | Rcode::NXDOMAIN);
+                }
+                Err(_) => return Outcome::Error(ServerError::InvalidQuery),
+            },
+            Outcome::Unanswered(Rcode::SERVFAIL) => failed = true,
+            // No Plugin serves the IP6.ARPA name.
+            Outcome::Error(ServerError::NoNextPlugin) => {}
+            _ => return outcome,
+        }
+        let mut wire = [0; 32];
+        let target = in_addr_arpa(ipv4, &mut wire);
+        let deadline = failed.then(|| start + FAILURE_BUDGET);
+        let Some(Ok(lookup)) = within(deadline, cx.self_lookup_ref(target, Type::PTR)).await else {
+            return outcome;
+        };
+        let Ok(response) = Message::parse(&lookup) else {
+            return outcome;
+        };
+        // RFC 6147 §5.3.1: only point the CNAME at a name that has PTR data.
+        if response.rcode() != Rcode::NOERROR || !response.answers().any(|rr| rr.rtype == Type::PTR)
+        {
+            return outcome;
+        }
+        let ttl = response.answers().map(|rr| rr.ttl).min().unwrap_or(0);
+        let result = (|| {
+            let max = response_capacity(cx)?;
+            // RFC 1035 §4.1.1: AA, TC and RA come from the IN-ADDR.ARPA Response.
+            let flags = 0x8000 | (query.flags() & 0x0110) | (response.flags() & 0x0680);
+            let mut builder = MessageBuilder::new(cx.response, max, query.id(), flags)
+                .map_err(ServerError::Build)?;
+            builder
+                .question(name, Type::PTR, Class::IN)
+                .map_err(ServerError::Build)?;
+            builder
+                .record_with(
+                    Section::Answer,
+                    name,
+                    Type::CNAME,
+                    Class::IN,
+                    ttl,
+                    |writer| Rdata::Cname(target).write(writer),
+                )
+                .map_err(ServerError::Build)?;
+            for (section, records) in [
+                (Section::Answer, response.answers()),
+                (Section::Authority, response.authorities()),
+                (Section::Additional, response.additionals()),
+            ] {
+                for rr in records {
+                    copy_record(&mut builder, section, &rr)?;
+                }
+            }
+            let _ = builder.finish();
+            Ok(())
+        })();
+        match result {
+            Ok(()) => Outcome::Response,
+            Err(error) => Outcome::Error(error),
+        }
+    }
+
     pub(crate) fn set_metrics(
         &mut self,
         registry: &pharos_server::metrics::Registry,
@@ -93,6 +199,50 @@ fn parse_prefix(cursor: &Cursor<'_>, value: &str) -> Result<([u8; 16], u8), Erro
     })
 }
 
+// RFC 1035 §3.5: the IN-ADDR.ARPA name holds the octets in reverse order.
+fn in_addr_arpa(ip: Ipv4Addr, wire: &mut [u8; 32]) -> NameRef<'_> {
+    let mut len = 0;
+    for octet in ip.octets().into_iter().rev() {
+        let digits = [
+            b'0' + octet / 100,
+            b'0' + octet / 10 % 10,
+            b'0' + octet % 10,
+        ];
+        let label = &digits[match octet {
+            100.. => 0,
+            10.. => 1,
+            _ => 2,
+        }..];
+        wire[len] = label.len() as u8;
+        wire[len + 1..=len + label.len()].copy_from_slice(label);
+        len += 1 + label.len();
+    }
+    let suffix = b"\x07in-addr\x04arpa\x00";
+    wire[len..len + suffix.len()].copy_from_slice(suffix);
+    NameRef::parse(&wire[..len + suffix.len()], 0).expect("IN-ADDR.ARPA name")
+}
+
+/// The size limit for a rebuilt Response, growing the TCP buffer to it.
+fn response_capacity(cx: &mut Context<'_, '_>) -> Result<usize, ServerError> {
+    let max = cx.max_response_size.max(512);
+    if cx.response.capacity() < max {
+        if cx.protocol != Protocol::Tcp {
+            return Err(ServerError::ResponseBufferTooSmall);
+        }
+        cx.response.reserve(max.saturating_sub(cx.response.len()));
+    }
+    Ok(max)
+}
+
+/// Runs a Self Lookup, or returns `None` when the deadline passes first.
+async fn within<T>(deadline: Option<Instant>, lookup: impl Future<Output = T>) -> Option<T> {
+    match deadline {
+        None => Some(lookup.await),
+        Some(deadline) if Instant::now() < deadline => timeout_at(deadline, lookup).await.ok(),
+        Some(_) => None,
+    }
+}
+
 // RFC 6147 §5.1.4: IPv4-mapped AAAA records do not suppress DNS64 synthesis.
 fn has_usable_aaaa(message: &Message<'_>) -> bool {
     message
@@ -114,16 +264,83 @@ fn is_excluded_aaaa(rdata: &[u8]) -> bool {
     Ipv6Addr::from(bytes).to_ipv4_mapped().is_some()
 }
 
+// RFC 1034 §3.6.2: follow the CNAME records from the looked-up name to the last link.
+fn chain_end<'a>(response: &'a Message<'_>) -> Result<Option<NameRef<'a>>, ServerError> {
+    let Some(question) = response.questions().next() else {
+        return Ok(None);
+    };
+    let mut current = question.name;
+    let mut followed = false;
+    // Records in chain order need one pass; the bound keeps a shuffled or looping answer linear.
+    // Sixteen passes may move along the chain, and the next one only finds its end.
+    for _ in 0..=16 {
+        let mut moved = false;
+        for rr in response.answers() {
+            if rr.rtype == Type::CNAME
+                && rr.name == current
+                && let Ok(Rdata::Cname(target)) = rr.data()
+            {
+                current = target;
+                moved = true;
+            }
+        }
+        if !moved {
+            return Ok(followed.then_some(current));
+        }
+        followed = true;
+    }
+    Err(ServerError::SelfLookupDepth)
+}
+
+// RFC 6147 §§5.3.2–5.3.3: other records are returned unchanged.
+fn copy_record(
+    builder: &mut MessageBuilder<'_, Vec<u8>>,
+    section: Section,
+    rr: &Record<'_>,
+) -> Result<(), ServerError> {
+    let written = match rr.data() {
+        Ok(data) => builder.record_with(section, rr.name, rr.rtype, rr.class, rr.ttl, |writer| {
+            data.write(writer)
+        }),
+        // RFC 3597 §4: RDATA without names holds no compression pointer, so its octets can move.
+        Err(_) if has_no_names(rr.rtype) => {
+            builder.record(section, rr.name, rr.rtype, rr.class, rr.ttl, rr.rdata)
+        }
+        Err(_) if section == Section::Answer => return Err(ServerError::InvalidQuery),
+        // RFC 3597 §4: a pointer in moved RDATA would dangle; leave the record out.
+        Err(_) => return Ok(()),
+    };
+    written.map(drop).map_err(ServerError::Build)
+}
+
+// The types `Record::data` can reject whose RDATA holds no domain name.
+fn has_no_names(rtype: Type) -> bool {
+    matches!(
+        rtype,
+        Type::A
+            | Type::AAAA
+            | Type::TXT
+            | Type::HINFO
+            | Type::CAA
+            | Type::URI
+            | Type::DS
+            | Type::CDS
+            | Type::DNSKEY
+            | Type::CDNSKEY
+            | Type::NSEC3
+            | Type::NSEC3PARAM
+            | Type::TLSA
+            | Type::SSHFP
+            | Type::ZONEMD
+            | Type::EUI48
+            | Type::EUI64
+            | Type::CSYNC
+    )
+}
+
 fn filter_excluded_aaaa(cx: &mut Context<'_, '_>, original_wire: &[u8]) -> Result<(), ServerError> {
     let original = Message::parse(original_wire).map_err(|_| ServerError::InvalidQuery)?;
-    let max = cx.max_response_size.max(512);
-    if cx.response.capacity() < max {
-        if cx.protocol == Protocol::Tcp {
-            cx.response.reserve(max.saturating_sub(cx.response.len()));
-        } else {
-            return Err(ServerError::ResponseBufferTooSmall);
-        }
-    }
+    let max = response_capacity(cx)?;
     let mut builder = MessageBuilder::new(cx.response, max, original.id(), original.flags())
         .map_err(ServerError::Build)?;
     for question in original.questions() {
@@ -141,12 +358,7 @@ fn filter_excluded_aaaa(cx: &mut Context<'_, '_>, original_wire: &[u8]) -> Resul
             if section == Section::Answer && rr.rtype == Type::AAAA && is_excluded_aaaa(rr.rdata) {
                 continue;
             }
-            let data = rr.data().map_err(|_| ServerError::InvalidQuery)?;
-            builder
-                .record_with(section, rr.name, rr.rtype, rr.class, rr.ttl, |writer| {
-                    data.write(writer)
-                })
-                .map_err(ServerError::Build)?;
+            copy_record(&mut builder, section, &rr)?;
         }
     }
     let _ = builder.finish();
@@ -160,32 +372,50 @@ impl Plugin for Dns64 {
         let Some(question) = query.questions().next() else {
             return next.run(cx).await;
         };
-        // RFC 6147 §5.1: DNS64 applies to IN AAAA Queries from IPv6 clients.
-        // RFC 6147 §5.3.1: process PTR queries for nonmatching prefixes as normal DNS queries.
-        if question.qtype != Type::AAAA
-            || question.qclass != Class::IN
+        // RFC 6147 §3 case 4 and §5.5 item 3: with DO and CD set the client validates the data
+        // itself, so it gets no synthesis and no other change.
+        let validating =
+            query.flags() & 0x0010 != 0 && query.opt().is_some_and(|opt| opt.dnssec_ok());
+        // RFC 6147 §5.1: DNS64 applies to IN Queries from IPv6 clients.
+        if question.qclass != Class::IN
+            || validating
             || (!self.allow_ipv4
                 && (cx.client.is_ipv4() || cx.client.ip().to_canonical().is_ipv4()))
         {
             return next.run(cx).await;
         }
+        if question.qtype == Type::PTR {
+            return self.serve_ptr(question.name, cx, next).await;
+        }
+        if question.qtype != Type::AAAA {
+            return next.run(cx).await;
+        }
         // RFC 6147 §5.1: retrieve existing non-synthetic AAAA data before synthesis.
+        let start = Instant::now();
         let outcome = next.run(cx).await;
-        if outcome != Outcome::Response {
-            return outcome;
-        }
-        let original = match Message::parse(cx.response) {
-            Ok(message) => message,
-            Err(_) => return Outcome::Error(ServerError::InvalidQuery),
+        let original = match outcome {
+            Outcome::Response => match Message::parse(cx.response) {
+                Ok(message) => Some(message),
+                Err(_) => return Outcome::Error(ServerError::InvalidQuery),
+            },
+            // RFC 6147 §§5.1.2–5.1.3: SERVFAIL, from a timeout too, counts as an empty AAAA answer.
+            // A refusal or a rejected Query is a local verdict and starts no more work.
+            Outcome::Unanswered(Rcode::SERVFAIL) => None,
+            _ => return outcome,
         };
-        let original_flags = original.flags();
-        // RFC 6147 §5.1.1: return existing AAAA data without synthesis by default.
+        let original_flags = original.map(|message| message.flags());
+        let failed = original.is_none_or(|message| message.rcode() != Rcode::NOERROR);
         // RFC 6147 §5.1.2: NXDOMAIN remains a name error even when signatures are expired.
-        if original.rcode() == Rcode::NXDOMAIN {
+        if original.is_some_and(|message| message.rcode() == Rcode::NXDOMAIN) {
             return outcome;
         }
-        if !self.translate_all && has_usable_aaaa(&original) {
-            if has_excluded_aaaa(&original) {
+        // RFC 6147 §5.1.1: return existing AAAA data without synthesis by default.
+        if let Some(message) = original
+            && !failed
+            && !self.translate_all
+            && has_usable_aaaa(&message)
+        {
+            if has_excluded_aaaa(&message) {
                 // RFC 1035 §4.1.4: Snapshot this rare path before re-encoding compression pointers.
                 let original_wire = cx.response.clone();
                 return match filter_excluded_aaaa(cx, &original_wire) {
@@ -197,22 +427,29 @@ impl Plugin for Dns64 {
         }
         // RFC 6147 §5.1.7: cap synthesized TTL at the negative SOA TTL or 600 seconds.
         let soa_ttl = original
-            .authorities()
-            .filter(|rr| rr.rtype == Type::SOA)
-            .last()
+            .and_then(|message| {
+                message
+                    .authorities()
+                    .filter(|rr| rr.rtype == Type::SOA)
+                    .last()
+            })
             .map_or(600, |rr| rr.ttl);
+        let excluded = original.is_some_and(|message| has_excluded_aaaa(&message));
+        let deadline = failed.then(|| start + FAILURE_BUDGET);
         // RFC 6147 §5.1.6: Retrieve A records when the AAAA lookup provides no usable AAAA answer.
-        let mut lookup = match cx.self_lookup_ref(question.name, Type::A).await {
-            Ok(wire) => wire,
-            Err(error) => return Outcome::Error(error),
+        let mut lookup = match within(deadline, cx.self_lookup_ref(question.name, Type::A)).await {
+            Some(Ok(wire)) => wire,
+            Some(Err(error)) => return Outcome::Error(error),
+            None => return outcome,
         };
         let mut response = match Message::parse(&lookup) {
             Ok(message) => message,
             Err(_) => return Outcome::Error(ServerError::InvalidQuery),
         };
         // RFC 6147 §5.4: if the successful A lookup is empty, return the original AAAA response.
-        if response.rcode() == pharos_proto::Rcode::NOERROR && response.answer_count() == 0 {
-            if has_excluded_aaaa(&original) {
+        // RFC 6147 §5.1.6: after a failed AAAA lookup the empty A answer is the basis instead.
+        if !failed && response.rcode() == Rcode::NOERROR && response.answer_count() == 0 {
+            if excluded {
                 // RFC 1035 §4.1.4: Snapshot this rare path before re-encoding compression pointers.
                 let original_wire = cx.response.clone();
                 return match filter_excluded_aaaa(cx, &original_wire) {
@@ -225,44 +462,37 @@ impl Plugin for Dns64 {
         let mut lookup_chain = Vec::new();
         let mut cname_hops = 0;
         loop {
-            let target = if response.rcode() == Rcode::NOERROR
-                && !response.answers().any(|rr| rr.rtype == Type::A)
+            if response.rcode() != Rcode::NOERROR
+                || response.answers().any(|rr| rr.rtype == Type::A)
             {
-                response.answers().find_map(|rr| match rr.data().ok()? {
-                    Rdata::Cname(target) => Some(target.to_name()),
-                    _ => None,
-                })
-            } else {
-                None
+                break;
+            }
+            let target = match chain_end(&response) {
+                Ok(Some(target)) => target,
+                Ok(None) => break,
+                Err(error) => return Outcome::Error(error),
             };
-            let Some(target) = target else { break };
             // RFC 1034 §3.6.2: Bound alias chasing so cycles terminate with an error.
             // shortcut: allow eight A-target lookups; raise only with cycle-safe chain tracking.
             if cname_hops >= 8 {
                 return Outcome::Error(ServerError::SelfLookupDepth);
             }
             cname_hops += 1;
-            // RFC 6147 §5.1.5: Continue A lookup at each CNAME target until terminal data.
-            // shortcut: following a CNAME allocates the target Name and chain Vec; skipped for direct A answers.
-            lookup_chain.push(lookup);
-            lookup = match cx.self_lookup(&target, Type::A).await {
-                Ok(wire) => wire,
-                Err(error) => return Outcome::Error(error),
+            // RFC 6147 §5.1.5: Continue A lookup at the end of the chain until terminal data.
+            // shortcut: following a CNAME allocates the chain Vec; skipped for direct A answers.
+            let next = match within(deadline, cx.self_lookup_ref(target, Type::A)).await {
+                Some(Ok(wire)) => wire,
+                Some(Err(error)) => return Outcome::Error(error),
+                None => return outcome,
             };
+            lookup_chain.push(std::mem::replace(&mut lookup, next));
             response = match Message::parse(&lookup) {
                 Ok(message) => message,
                 Err(_) => return Outcome::Error(ServerError::InvalidQuery),
             };
         }
         let result = (|| {
-            let max = cx.max_response_size.max(512);
-            if cx.response.capacity() < max {
-                if cx.protocol == Protocol::Tcp {
-                    cx.response.reserve(max.saturating_sub(cx.response.len()));
-                } else {
-                    return Err(ServerError::ResponseBufferTooSmall);
-                }
-            }
+            let max = response_capacity(cx)?;
             // RFC 6147 §5.4: Assemble the response for the original question.
             // RFC 1035 §4.1.1: construct a Response for the original Question.
             // RFC 6604 §2.2: This response builder leaves AD clear.
@@ -273,9 +503,9 @@ impl Plugin for Dns64 {
                 } else {
                     0
                 }
-                // RFC 6147 §5.4: role flags come from the original AAAA response.
+                // RFC 6147 §5.4: role flags come from the original AAAA response, if there is one.
                 // RFC 6147 §5.4 and RFC 1035 §4.1.1: retain final RCODE and TC on truncation.
-                | (original_flags & 0x0480)
+                | (original_flags.unwrap_or(response.flags()) & 0x0480)
                 | (response.flags() & 0x020f);
             let mut builder = MessageBuilder::new(cx.response, max, cx.query.id(), flags)
                 .map_err(ServerError::Build)?;
@@ -288,6 +518,10 @@ impl Plugin for Dns64 {
                 for rr in message.answers() {
                     // RFC 6147 §5.1.7: Synthesize AAAA records from Answer-section A records.
                     if rr.rtype == Type::A {
+                        // RFC 6147 §5.1.6: a failed A lookup is returned as is, never synthesized.
+                        if response.rcode() != Rcode::NOERROR {
+                            continue;
+                        }
                         let ipv4: [u8; 4] =
                             rr.rdata.try_into().map_err(|_| ServerError::InvalidQuery)?;
                         // RFC 6052 §3.1: Do not use the Well-Known Prefix for non-global IPv4.
@@ -324,17 +558,7 @@ impl Plugin for Dns64 {
                             .map_err(ServerError::Build)?;
                     } else {
                         // RFC 6147 §5.3.3: Re-encode non-A Answer records, no AAAA synthesis.
-                        let data = rr.data().map_err(|_| ServerError::InvalidQuery)?;
-                        builder
-                            .record_with(
-                                Section::Answer,
-                                rr.name,
-                                rr.rtype,
-                                rr.class,
-                                rr.ttl,
-                                |writer| data.write(writer),
-                            )
-                            .map_err(ServerError::Build)?;
+                        copy_record(&mut builder, Section::Answer, &rr)?;
                     }
                 }
             }
@@ -346,12 +570,7 @@ impl Plugin for Dns64 {
                 // RFC 6147 §5.3.2: Do not synthesize records in the Additional section.
                 for rr in records {
                     // RFC 9460 §4.2.1: DNS64 leaves SvcParam IP hints unchanged.
-                    let data = rr.data().map_err(|_| ServerError::InvalidQuery)?;
-                    builder
-                        .record_with(section, rr.name, rr.rtype, rr.class, rr.ttl, |writer| {
-                            data.write(writer)
-                        })
-                        .map_err(ServerError::Build)?;
+                    copy_record(&mut builder, section, &rr)?;
                 }
             }
             let _ = builder.finish();

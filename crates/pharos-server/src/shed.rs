@@ -1,10 +1,12 @@
 //! Bounded, newest-first UDP response queue.
 
-use crate::metrics::ShedMetrics;
+use crate::{
+    metrics::ShedMetrics,
+    udp_source::{self, Reply},
+};
 use std::{
     future::{Future, poll_fn},
     io,
-    net::SocketAddr,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex,
@@ -18,7 +20,7 @@ const DEPTH: usize = 1024;
 const MAX_MESSAGE: usize = 65535;
 
 struct Inner {
-    entries: Vec<Option<(Vec<u8>, SocketAddr)>>,
+    entries: Vec<Option<(Vec<u8>, Reply)>>,
     free: Vec<Vec<u8>>,
     next: usize,
     size: usize,
@@ -92,7 +94,7 @@ impl ShedStack {
         self.metrics.query_drop();
     }
 
-    pub(crate) fn push(&self, data: Vec<u8>, peer: SocketAddr) {
+    pub(crate) fn push(&self, data: Vec<u8>, reply: Reply) {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
             self.metrics.response_drop();
@@ -108,14 +110,14 @@ impl ShedStack {
         } else {
             inner.size += 1;
         }
-        inner.entries[index] = Some((data, peer));
+        inner.entries[index] = Some((data, reply));
         inner.next = (index + 1) % inner.entries.len();
         self.size.store(inner.size, Ordering::Relaxed);
         drop(inner);
         self.notify.notify_one();
     }
 
-    fn pop(&self) -> Option<(Vec<u8>, SocketAddr)> {
+    fn pop(&self) -> Option<(Vec<u8>, Reply)> {
         let mut inner = self.inner.lock().unwrap();
         if inner.size == 0 {
             return None;
@@ -135,10 +137,10 @@ impl ShedStack {
 
     pub(crate) async fn writer(self: Arc<Self>, socket: Arc<UdpSocket>) {
         loop {
-            if let Some((data, peer)) = self.pop() {
+            if let Some((data, reply)) = self.pop() {
                 self.writing.store(true, Ordering::Relaxed);
-                match recover_write(socket.send_to(&data, peer)).await {
-                    Some(Ok(_)) => {}
+                match recover_write(udp_source::send(&socket, &data, reply)).await {
+                    Some(Ok(())) => {}
                     Some(Err(error)) => {
                         self.metrics.response_drop();
                         crate::logging::log(
@@ -173,9 +175,7 @@ impl Drop for ShedStack {
     }
 }
 
-async fn recover_write(
-    future: impl Future<Output = io::Result<usize>>,
-) -> Option<io::Result<usize>> {
+async fn recover_write<T>(future: impl Future<Output = io::Result<T>>) -> Option<io::Result<T>> {
     let mut future = std::pin::pin!(future);
     poll_fn(
         |cx| match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
