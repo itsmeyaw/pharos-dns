@@ -7,7 +7,10 @@ use std::{
     sync::Arc,
 };
 
-use crate::{Action, Error, Outcome, Protocol, admission::write_error};
+use crate::{
+    Action, Error, Outcome, Protocol,
+    admission::{write_error, write_error_without_opt, write_minimal},
+};
 
 /// Per-Query TSIG request; keys are shared with the Listener's configuration.
 pub enum TsigSigning {
@@ -91,11 +94,11 @@ pub(crate) fn finish(
             if qtype == Some(Type::IXFR) {
                 if let Err(error) = udp_ixfr(query, &mut stream, response) {
                     log(error);
-                    write_error(query, response, Rcode::SERVFAIL);
+                    write_error_without_opt(query, response, Rcode::SERVFAIL);
                 }
             } else {
                 // RFC 5936 §4.2: AXFR is carried over TCP, not UDP.
-                write_error(query, response, Rcode::REFUSED);
+                write_error_without_opt(query, response, Rcode::REFUSED);
             }
         }
         // RFC 1035 §4.1.1: Return an accepted response RCODE in the DNS header.
@@ -107,15 +110,28 @@ pub(crate) fn finish(
             ) {
                 return Action::Drop;
             }
-            write_error(query, response, code);
+            write_error_without_opt(query, response, code);
         }
         // RFC 1035 §4.1.1: Encode a processing error as RCODE 2 (SERVFAIL).
         // RFC 9250 §4.3.2: Return DNS errors, including SERVFAIL, in DNS Responses.
         Outcome::Error(error) => {
             log(error);
-            write_error(query, response, Rcode::SERVFAIL);
+            write_error_without_opt(query, response, Rcode::SERVFAIL);
         }
-        Outcome::Response => {}
+        Outcome::Response => {
+            // RFC 8945 §5.5: a signed Response that Pharos only relays passes unchanged, because
+            // any edit, OPT included, breaks its MAC.
+            if signing.is_none() && relays_signed_response(query, response) {
+                let limit = response_limit(query, protocol);
+                if response.len() > limit {
+                    // RFC 8945 §5.3: no signed truncated form exists without the key; TC without
+                    // a TSIG sends the client to TCP, where the signed Response fits.
+                    let flags = (u16::from_be_bytes([response[2], response[3]]) | 0x0200) & !0x002f;
+                    write_minimal(query, response, flags, Rcode::NOERROR, limit, query.opt());
+                }
+                return Action::Respond;
+            }
+        }
     }
     // RFC 8945 §5.3: the complete TSIG must fit within the advertised UDP size.
     let reserved = signing.as_ref().map_or(0, |request| match request {
@@ -154,23 +170,10 @@ pub(crate) fn finish(
                     .count();
             if before.is_some_and(|count| count > after) {
                 // RFC 8945 §5.3: a TSIG-truncated Response contains only the Question and TSIG.
+                // RFC 6891 §7: and the OPT, when the Query had one.
                 let flags = (message.flags() | 0x0200) & !0x000f;
-                let mut builder = MessageBuilder::new(
-                    response,
-                    response_limit(query, protocol) - reserved,
-                    query.id(),
-                    flags,
-                )
-                .map_err(Error::Build)?;
-                for question in query.questions() {
-                    if !builder
-                        .question(question.name, question.qtype, question.qclass)
-                        .map_err(Error::Build)?
-                    {
-                        return Err(Error::ResponseBufferTooSmall);
-                    }
-                }
-                let _ = builder.finish();
+                let limit = response_limit(query, protocol) - reserved;
+                write_minimal(query, response, flags, Rcode::NOERROR, limit, query.opt());
             }
             Ok(())
         })
@@ -210,6 +213,27 @@ fn append_extended_error(wire: &mut Vec<u8>, info_code: u16) -> Result<(), Error
     let new_len = u16::try_from(wire.len() - start).map_err(|_| Error::ResponseBufferTooSmall)?;
     wire[start - 2..start].copy_from_slice(&new_len.to_be_bytes());
     Ok(())
+}
+
+fn relays_signed_response(query: Message<'_>, response: &[u8]) -> bool {
+    // RFC 8945 §5.3: a TKEY Response can be signed although its Query is not.
+    let tkey = || {
+        query
+            .questions()
+            .next()
+            .is_some_and(|question| question.qtype == Type::TKEY)
+    };
+    // The count keeps an unsigned Query with OPT from walking its records.
+    let signed =
+        query.additional_count() > u16::from(query.opt().is_some()) && has_final_signature(query);
+    (signed || tkey()) && Message::parse(response).is_ok_and(has_final_signature)
+}
+
+// RFC 8945 §5.1 and RFC 2931 §3.1: TSIG or SIG(0), a SIG with Type Covered 0, is the last record.
+fn has_final_signature(message: Message<'_>) -> bool {
+    message.additionals().last().is_some_and(|record| {
+        record.rtype == Type::TSIG || record.rtype == Type::SIG && record.rdata.starts_with(&[0, 0])
+    })
 }
 
 fn udp_ixfr(
@@ -272,11 +296,29 @@ fn scrub(
     // RFC 6891 §6.1.1: an EDNS request requires an OPT record in the response.
     // RFC 7828 §3.3.1: UDP keepalive has no effect; only registered options are echoed.
     // RFC 6891 §6.2.6: Process EDNS options when forming the forwarder's client response.
-    let response_opt = query
+    let mut response_opt = query
         .opt()
         .map(|opt| opt.response_registered(existing, rcode));
     // RFC 5001 §3.4: Count NSID option bytes in the OPT length of the size budget.
-    let opt_len = response_opt.map_or(0, |opt| opt.wire_len());
+    let mut opt_len = response_opt.map_or(0, |opt| opt.wire_len());
+    // RFC 8914 §3: give up EDE before any other data, its EXTRA-TEXT first; TC marks a dropped one.
+    let records_end = wire.len() - existing.map_or(0, |opt| 11 + opt.options().as_bytes().len());
+    let mut ede_limit = usize::MAX;
+    let mut dropped_ede = false;
+    if let Some(opt) = response_opt.as_mut()
+        && records_end + opt_len > limit
+    {
+        ede_limit = 2;
+        *opt = opt.limit_ede(ede_limit);
+        opt_len = opt.wire_len();
+        if records_end + opt_len > limit {
+            ede_limit = 0;
+            *opt = opt.limit_ede(ede_limit);
+            let without = opt.wire_len();
+            dropped_ede = without < opt_len;
+            opt_len = without;
+        }
+    }
     // RFC 6891 §7: a truncated EDNS response must retain the question and OPT record.
     let budget = limit
         .checked_sub(opt_len)
@@ -299,6 +341,7 @@ fn scrub(
     ];
     let mut stopped = false;
     let mut required_truncated = false;
+    let mut patch = None;
     for (section, records) in [
         (1, message.answers()),
         (2, message.authorities()),
@@ -306,7 +349,19 @@ fn scrub(
     ] {
         for record in records {
             if record.rtype == Type::OPT {
-                // shortcut: records following OPT are dropped to preserve compression offsets.
+                // RFC 6891 §6.1.1: OPT need not be last; the records after it stay when only its
+                // CLASS and TTL change. A signature among them covers more than this Query asked for.
+                if counts[3] + 1 < message.additional_count()
+                    && wire.len() <= limit
+                    && let Some((size, ttl)) =
+                        response_opt.and_then(|opt| opt.header_for(record.rdata))
+                    && !has_final_signature(message)
+                {
+                    patch = Some((record.ttl_offset - 2, size, ttl));
+                    stopped = true;
+                    break;
+                }
+                // shortcut: records following a changed OPT are dropped to preserve compression offsets.
                 stopped = true;
                 break;
             }
@@ -322,6 +377,12 @@ fn scrub(
         if stopped {
             break;
         }
+    }
+    // RFC 1035 §4.1.3: CLASS then TTL; the RDATA and every offset stay where they are.
+    if let Some((class, size, ttl)) = patch {
+        wire[class..class + 2].copy_from_slice(&u16::to_be_bytes(size));
+        wire[class + 2..class + 6].copy_from_slice(&u32::to_be_bytes(ttl));
+        return Ok(());
     }
     if required_truncated {
         // RFC 2181 §9: Keep earlier complete RRsets and drop any group split by the cutoff.
@@ -351,7 +412,7 @@ fn scrub(
         missing_glue = omits_in_domain_glue(message, counts[3]);
     }
     // RFC 2181 §9 and RFC 4035 §3.1.1: optional Additional omissions alone do not set TC.
-    let truncated = missing_glue || counts[1..3] != original[1..3];
+    let truncated = dropped_ede || missing_glue || counts[1..3] != original[1..3];
     let existing_options_len = existing.map(|opt| opt.options().as_bytes().len());
     if response_opt.is_some() {
         counts[3] += 1;
@@ -369,12 +430,17 @@ fn scrub(
             None => {
                 wire.truncate(end);
                 opt.response_registered(None, rcode)
+                    .limit_ede(ede_limit)
                     .encode(wire)
                     .map_err(Error::Build)?;
             }
-            Some(len) if len <= 512 => encode_preserved_opt::<512>(opt, rcode, end, wire)?,
-            Some(len) if len <= 4096 => encode_preserved_opt::<4096>(opt, rcode, end, wire)?,
-            Some(_) => encode_preserved_opt::<65535>(opt, rcode, end, wire)?,
+            Some(len) if len <= 512 => {
+                encode_preserved_opt::<512>(opt, rcode, ede_limit, end, wire)?;
+            }
+            Some(len) if len <= 4096 => {
+                encode_preserved_opt::<4096>(opt, rcode, ede_limit, end, wire)?;
+            }
+            Some(_) => encode_preserved_opt::<65535>(opt, rcode, ede_limit, end, wire)?,
         }
     } else {
         wire.truncate(end);
@@ -396,6 +462,7 @@ fn scrub(
 fn encode_preserved_opt<const N: usize>(
     query: Opt<'_>,
     rcode: Rcode,
+    ede_limit: usize,
     end: usize,
     wire: &mut Vec<u8>,
 ) -> Result<(), Error> {
@@ -416,6 +483,7 @@ fn encode_preserved_opt<const N: usize>(
     wire.truncate(end);
     query
         .response_registered(Some(existing), rcode)
+        .limit_ede(ede_limit)
         .encode(wire)
         .map_err(Error::Build)
 }

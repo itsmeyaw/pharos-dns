@@ -1,4 +1,8 @@
-use pharos_proto::{Class, Message, MessageBuilder, NameRef, Opcode, Opt, Rcode, Type};
+use pharos_proto::{
+    Class, EdnsOptions, Message, MessageBuilder, NameRef, Opcode, Opt, Rcode, Type,
+};
+
+use crate::{Protocol, response_limit};
 
 /// Query admission result. `Respond` writes to the supplied Response buffer.
 // Keep the Message inline: boxing it would allocate for every Query.
@@ -94,39 +98,31 @@ pub fn admit_with_update<'a>(
         header_error(wire, response, Rcode::FORMERR);
         return Admission::Respond;
     };
+    // RFC 6891 §6.1.3: an unsupported EDNS version requires BADVERS before any other check.
+    if query
+        .badvers_response(response)
+        .expect("valid BADVERS Response")
+        .is_some()
+    {
+        return Admission::Respond;
+    }
     if query.has_nonfinal_tsig() {
         // RFC 8945 §5.2: a misplaced TSIG requires FORMERR even without a TSIG Plugin.
         header_error(wire, response, Rcode::FORMERR);
-        return Admission::Respond;
-    }
-    // RFC 2930 §3: A server without TKEY service returns NOTIMP (or REFUSED); Pharos returns NOTIMP.
-    if query.opcode() == Opcode::QUERY
-        && query
-            .questions()
-            .any(|question| question.qtype == Type::TKEY)
-    {
-        write_error(query, response, Rcode::NOTIMP);
         return Admission::Respond;
     }
     // RFC 1996 §3.9: hide ignored Authority and Additional records from handlers.
     let query = query.ignore_notify_sections();
     // RFC 1035 §4.1.1: RCODE 5 refuses an operation for policy reasons.
     // RFC 5625 §4.3: Allow non-IN QCLASS queries when forwarding is enabled.
+    // RFC 2930 §2: TKEY carries class ANY; the Server forwards it or answers NOTIMP.
     if !allow_non_in
         && query
             .questions()
             .next()
-            .is_some_and(|q| q.qclass != Class::IN)
+            .is_some_and(|q| q.qclass != Class::IN && q.qtype != Type::TKEY)
     {
         write_error(query, response, Rcode::REFUSED);
-        return Admission::Respond;
-    }
-    // RFC 6891 §6.1.3: an unsupported EDNS version requires BADVERS.
-    if query
-        .badvers_response(response)
-        .expect("valid BADVERS Response")
-        .is_some()
-    {
         return Admission::Respond;
     }
     Admission::Query(query)
@@ -154,6 +150,12 @@ fn header_error(wire: &[u8], response: &mut Vec<u8>, rcode: Rcode) {
     let mut pointer_budget = NameRef::MAX_MESSAGE_POINTER_HOPS;
     let parsed = Message::parse_with_pointer_budget(wire, &mut pointer_budget);
     let query = parsed.ok();
+    // RFC 6891 §6.1.3: an unsupported EDNS version requires BADVERS before any other error.
+    if let Some(query) = &query
+        && matches!(query.badvers_response(response), Ok(Some(_)))
+    {
+        return;
+    }
     // RFC 1035 §4.1.4: malformed-message recovery shares the aggregate pointer budget.
     // RFC 6891 §7: preserve raw OPT presence when strict option parsing fails.
     let raw_opt = if query.is_none() {
@@ -177,14 +179,17 @@ fn header_error(wire: &[u8], response: &mut Vec<u8>, rcode: Rcode) {
         response.extend_from_slice(&[0; 8]);
         return;
     };
-    // RFC 1035 §4.1.1: copy validated Questions into the Response.
-    if let Some(query) = &query {
-        for question in query.questions() {
-            let _ = builder.question(question.name, question.qtype, question.qclass);
+    // RFC 9619 §4: an over-count Query gets no Question back, so a Response never holds two.
+    if wire[4..6] == [0, 1] {
+        // RFC 1035 §4.1.1: copy the validated Question into the Response.
+        if let Some(query) = &query {
+            for question in query.questions() {
+                let _ = builder.question(question.name, question.qtype, question.qclass);
+            }
+        } else if let Some((name, qtype, qclass)) = raw_question(wire, &mut pointer_budget) {
+            // RFC 1035 §4.1.2: recover the Question from an otherwise malformed Message.
+            let _ = builder.question(name, qtype, qclass);
         }
-    } else if let Some((name, qtype, qclass)) = raw_question(wire, &mut pointer_budget) {
-        // RFC 1035 §4.1.2: recover the first Question from an otherwise malformed Message.
-        let _ = builder.question(name, qtype, qclass);
     }
     // RFC 6891 §7: include an OPT Response when a valid Query contained OPT.
     if let Some(opt) = query.as_ref().and_then(Message::opt) {
@@ -216,7 +221,7 @@ fn raw_question<'a>(
     wire: &'a [u8],
     pointer_budget: &mut usize,
 ) -> Option<(NameRef<'a>, Type, Class)> {
-    if wire.len() < 12 || u16::from_be_bytes([wire[4], wire[5]]) == 0 {
+    if wire.len() < 12 {
         return None;
     }
     let name = NameRef::parse_with_budget(wire, 12, pointer_budget).ok()?;
@@ -256,11 +261,12 @@ fn raw_opt(wire: &[u8], pointer_budget: &mut usize) -> Option<u16> {
                 let flags = u16::from_be_bytes([fields[6], fields[7]]);
                 let rdata_len = usize::from(u16::from_be_bytes([fields[8], fields[9]]));
                 let end = offset.checked_add(10 + rdata_len)?;
-                if end > wire.len() {
-                    return None;
-                }
+                // RFC 6891 §7: an OPT whose RDATA overruns the Message still shows EDNS support.
                 if rtype == Type::OPT.0 && section == 3 {
                     return Some(flags);
+                }
+                if end > wire.len() {
+                    return None;
                 }
                 offset = end;
             }
@@ -274,9 +280,22 @@ fn raw_opt(wire: &[u8], pointer_budget: &mut usize) -> Option<u16> {
 
 // RFC 5936 §2.2: AXFR errors end with one Response carrying the applicable RCODE.
 // RFC 5936 §2.2.1: Copy the AXFR ID, opcode, and error RCODE into error Responses.
+// RFC 6891 §6.1.1: a Query with OPT gets an OPT in every Response, errors included.
 pub fn write_error(query: Message<'_>, response: &mut Vec<u8>, rcode: Rcode) {
+    let limit = response_limit(query, Protocol::Udp);
+    let flags = error_flags(query, rcode);
+    write_minimal(query, response, flags, rcode, limit, query.opt());
+}
+
+/// `write_error` for a caller that adds the OPT itself: `scrub`, or a Zone Transfer (RFC 9103 §6.3.4).
+pub(crate) fn write_error_without_opt(query: Message<'_>, response: &mut Vec<u8>, rcode: Rcode) {
+    let flags = error_flags(query, rcode);
+    write_minimal(query, response, flags, rcode, usize::from(u16::MAX), None);
+}
+
+fn error_flags(query: Message<'_>, rcode: Rcode) -> u16 {
     // RFC 1035 §4.1.1: QR marks a response; the opcode and RD are copied from the query.
-    let flags = 0x8000
+    0x8000
         | (query.flags() & 0x7800)
         | if query.opcode() == Opcode::QUERY {
             // RFC 4035 §3.2.2: Copy the query's CD bit into the response.
@@ -284,14 +303,39 @@ pub fn write_error(query: Message<'_>, response: &mut Vec<u8>, rcode: Rcode) {
         } else {
             0
         }
-        | (rcode.0 & 15);
+        | (rcode.0 & 15)
+}
+
+/// Writes a Response of the header, the Query's Question and, for an `opt`, the Response OPT.
+pub(crate) fn write_minimal(
+    query: Message<'_>,
+    response: &mut Vec<u8>,
+    flags: u16,
+    rcode: Rcode,
+    limit: usize,
+    opt: Option<Opt<'_>>,
+) {
     // RFC 1035 §4.1.1: Copy the Query ID into the Response.
     // RFC 5936 §2.2.4: Leave the Authority section empty in AXFR error responses.
-    let mut builder = MessageBuilder::new(response, usize::from(u16::MAX), query.id(), flags)
-        .expect("valid maximum");
+    let mut builder =
+        MessageBuilder::new(response, limit, query.id(), flags).expect("valid maximum");
     // RFC 5936 §2.2.2: Copy the AXFR Query's Question into an error Response.
     if let Some(question) = query.questions().next() {
         let _ = builder.question(question.name, question.qtype, question.qclass);
     }
-    let _ = builder.finish();
+    let Some(opt) = opt else {
+        let _ = builder.finish();
+        return;
+    };
+    let mut echo = opt.response_registered(None, rcode);
+    // RFC 6891 §7: the OPT stays when its echoed options do not fit.
+    if builder.reserve_response_opt(&echo).is_err() {
+        let options = EdnsOptions::parse(&[]).expect("empty options");
+        echo = Opt::new(0, 0, 0, opt.flags(), options).response_registered(None, rcode);
+        if builder.reserve_response_opt(&echo).is_err() {
+            let _ = builder.finish();
+            return;
+        }
+    }
+    let _ = builder.finish_with_response_opt(&echo);
 }

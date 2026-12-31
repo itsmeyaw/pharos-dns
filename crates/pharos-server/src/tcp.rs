@@ -464,7 +464,11 @@ async fn serve<H, R, W>(
                             };
                             // RFC 5936 §2.2: one error Message with the Question ends the session.
                             response.clear();
-                            crate::write_error(query, &mut response, pharos_proto::Rcode::SERVFAIL);
+                            crate::admission::write_error_without_opt(
+                                query,
+                                &mut response,
+                                pharos_proto::Rcode::SERVFAIL,
+                            );
                             // RFC 5936 §2.2.1: AD and CD are zero in AXFR Responses.
                             response[3] &= !0x30;
                             transfer = None;
