@@ -254,7 +254,7 @@ fn generate_has_independent_default_ttl_and_owner() {
 #[test]
 fn class_inherits_last_explicit_class_and_rejects_query_classes() {
     let records = ZoneParser::new(
-        Cursor::new("a 60 CH A 192.0.2.1\nb A 192.0.2.2\n"),
+        Cursor::new("a 60 CH TXT x\nb TXT y\n"),
         ".".parse().unwrap(),
         "class-inheritance",
     )

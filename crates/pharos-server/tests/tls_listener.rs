@@ -6,7 +6,7 @@ use pharos_server::{
     Action, Handler, ListenerKey, ListenerRegistry, Protocol, TcpOptions, Transport,
     tls::{ClientAuth, ClientOptions, ServerOptions, ServerTls, TlsConnector, client_config},
 };
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
@@ -246,5 +246,63 @@ async fn tls_listener_without_an_identity_closes_connections() {
             .unwrap_or(0),
         0
     );
+    registry.shutdown().await.unwrap();
+}
+
+fn question(qtype: u16, edns_version: u8) -> Vec<u8> {
+    let mut wire = b"\0\x07\0\0\0\x01\0\0\0\0\0\x01\x07example\x03org\0".to_vec();
+    wire.extend_from_slice(&qtype.to_be_bytes());
+    wire.extend_from_slice(&[0, 1]);
+    wire.extend_from_slice(&[0, 0, 41, 4, 208, 0, edns_version, 0, 0, 0, 0]);
+    wire
+}
+
+// RFC 9103 §7.1, §7.2: XoT needs TLS 1.3 or later and ALPN "dot". Echo knows nothing about XoT, so
+// the Listener alone keeps the transfer from it.
+#[tokio::test]
+async fn transfers_reach_the_handler_only_over_xot() {
+    let mut handler = Echo::new("server");
+    handler.tls = handler.tls.with_alpn(&[pharos_server::tls::DOT_ALPN]);
+    let (registry, address) = listening(handler).await;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(
+        CertificateDer::pem_file_iter(fixture("ca.pem"))
+            .unwrap()
+            .map(Result::unwrap),
+    );
+    for (version, alpn, xot) in [
+        (&rustls::version::TLS13, Some("dot"), true),
+        (&rustls::version::TLS13, None, false),
+        (&rustls::version::TLS12, Some("dot"), false),
+        (&rustls::version::TLS12, None, false),
+    ] {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let mut config = rustls::ClientConfig::builder_with_provider(provider.into())
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_root_certificates(roots.clone())
+            .with_no_client_auth();
+        config.alpn_protocols = alpn.iter().map(|alpn| alpn.as_bytes().to_vec()).collect();
+        let tcp = TcpStream::connect(address).await.unwrap();
+        let mut stream = TlsConnector::from(std::sync::Arc::new(config))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        for qtype in [251, 252] {
+            let query = question(qtype, 0);
+            let response = exchange(&mut stream, &query).await;
+            if xot {
+                assert_eq!(response, query);
+            } else {
+                // QR and REFUSED; the OPT ends with EDE 21.
+                assert_eq!(response[2..4], [0x80, 5], "{version:?} {alpn:?} {qtype}");
+                assert_eq!(response[response.len() - 6..], [0, 15, 0, 2, 0, 21]);
+            }
+        }
+        // Other Queries, and a transfer that admission answers itself (BADVERS), are not refused.
+        for query in [question(6, 0), question(252, 1)] {
+            assert_eq!(exchange(&mut stream, &query).await, query);
+        }
+    }
     registry.shutdown().await.unwrap();
 }

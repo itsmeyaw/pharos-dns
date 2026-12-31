@@ -172,6 +172,11 @@ fn coredns_update_prescan_cases() {
             rr("wks.example.org.", Type(11), Class::IN, &[1, 2, 3, 4]),
             Rcode::FORMERR,
         ),
+        // RFC 1035 §3.2.1: valid character strings, but longer than RDLENGTH can state.
+        (
+            rr("www.example.org.", Type::TXT, Class::IN, &[0; 65536]),
+            Rcode::FORMERR,
+        ),
     ] {
         assert_eq!(validate_updates(&zone, &[expanded(&record)]), expected);
     }
@@ -223,8 +228,6 @@ fn coredns_rejects_every_unsupported_metadata_type() {
         Type::NSEC3,
         Type::NSEC3PARAM,
         Type::TALINK,
-        Type::CDS,
-        Type::CDNSKEY,
         Type::ZONEMD,
         Type::TA,
         Type::DLV,
@@ -630,4 +633,23 @@ fn coredns_delete_rrset_and_specific_record() {
             .iter()
             .any(|rr| rr.owner.to_string() == "www.example.org.")
     );
+}
+
+// RFC 6672 §2.4: an UPDATE cannot add data below a DNAME owner.
+#[test]
+fn ignores_data_added_below_a_dname() {
+    let original = zone();
+    let dname = rr(
+        "alias.example.org.",
+        Type::DNAME,
+        Class::IN,
+        "target.example.org.".parse::<Name>().unwrap().as_wire(),
+    );
+    let (with_dname, _) = original.apply_updates(&[dname]).unwrap();
+    let below = rr("x.alias.example.org.", Type::A, Class::IN, &[192, 0, 2, 9]);
+
+    let (unchanged, changed) = with_dname.apply_updates(&[below]).unwrap();
+
+    assert!(!changed);
+    assert_eq!(unchanged.records().len(), with_dname.records().len());
 }

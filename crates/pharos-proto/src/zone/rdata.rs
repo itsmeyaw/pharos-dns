@@ -111,6 +111,11 @@ fn parse_rdata_inner(
     if fields.is_empty() && rtype != Type::APL {
         return Err("missing RDATA".into());
     }
+    // RFC 1035 §5.1: a short decimal escape is malformed, also in generic RDATA words.
+    if let Some(field) = bad.iter().position(|&invalid| invalid) {
+        *index = field;
+        return Err(INVALID_ESCAPE.into());
+    }
     // RFC 3597 §5: generic RDATA can represent any RR type, including known types.
     if fields.first() == Some(&r"\#") {
         if fields.len() < 2 {
@@ -139,10 +144,6 @@ fn parse_rdata_inner(
         }
         // RFC 3597 §5: valid generic RDATA for known types stays byte-for-byte unchanged.
         return Ok(data);
-    }
-    if let Some(field) = bad.iter().position(|&invalid| invalid) {
-        *index = field;
-        return Err(INVALID_ESCAPE.into());
     }
     if let Some(result) = legacy::parse(rtype, fields, bad, raw_non_ascii, origin, timestamp_now)
         .or_else(|| advanced::parse(rtype, fields, bad, raw_non_ascii, origin))
@@ -302,10 +303,7 @@ fn parse_rdata_inner(
             let digest_type = num!(2, number(fields[2]))?;
             out.push(digest_type);
             let digest = at!(hex_error_index(fields, 3), hex(&fields[3..].concat()))?;
-            // RFC 4509 §2.2: SHA-256 DS digest is exactly 32 octets.
-            if digest_type == 2 && digest.len() != 32 {
-                return Err("SHA-256 DS digest must be 32 octets".into());
-            }
+            ds_digest_length(digest_type, digest.len())?;
             out.extend(digest);
         }
         // RFC 4034 §2.2: DNSKEY flags are decimal and its public key uses Base64 presentation.
@@ -518,6 +516,24 @@ fn parse_rdata_inner(
     Ok(out)
 }
 
+// Checked when zone text creates the record; wire parsing keeps what it receives.
+fn ds_digest_length(digest_type: u8, len: usize) -> Result<(), String> {
+    // RFC 4034 §5.1.4, RFC 4509 §2.2 and RFC 6605 §2: SHA-1, SHA-256 and SHA-384 digest sizes.
+    let expected = match digest_type {
+        1 => 20,
+        2 => 32,
+        4 => 48,
+        _ => return Ok(()),
+    };
+    if len == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "DS digest type {digest_type} must be {expected} octets"
+        ))
+    }
+}
+
 // RFC 3597 §5: known RDATA is unpacked and re-encoded in its type's wire format.
 fn generic_rdata(rtype: Type, data: &[u8]) -> Result<Vec<u8>, String> {
     // RFC 7477 §2.1.1.2: CSYNC has two defined flags and needs a bitmap block.
@@ -544,13 +560,32 @@ fn generic_rdata(rtype: Type, data: &[u8]) -> Result<Vec<u8>, String> {
             return Err("invalid generic ZONEMD digest length".into());
         }
     }
+    // RFC 4431 §2: DLV and TA share the DS layout, so the same digest lengths apply.
+    if matches!(rtype, Type::DS | Type::CDS | Type::DLV | Type::TA) && data.len() >= 4 {
+        ds_digest_length(data[3], data.len() - 4)?;
+    }
+    // RFC 4034 §§2.1.1–2.1.2: a created DNSKEY has reserved flags clear and Protocol 3.
+    if matches!(rtype, Type::DNSKEY | Type::CDNSKEY)
+        && let [high, low, protocol, ..] = *data
+        && (u16::from_be_bytes([high, low]) & !0x0181 != 0 || protocol != 3)
+    {
+        return Err("invalid generic DNSKEY flags or protocol".into());
+    }
     // Fields are integers, names, character strings, addresses, bitmaps, or opaque tails.
     let layout: &[u8] = match rtype.0 {
         1 => b"a",
         28 => b"v",
         2..=5 | 7..=9 | 12 | 23 | 39 => b"n",
         6 => b"nn44444",
-        13 | 20 => b"ss",
+        13 => b"ss",
+        // RFC 1183 §3.2: the ISDN subaddress is optional; the address is not.
+        20 if data
+            .first()
+            .is_some_and(|&len| len != 0 && usize::from(len) + 1 == data.len()) =>
+        {
+            b"s"
+        }
+        20 => b"ss",
         14 | 17 | 58 => b"nn",
         15 | 18 | 21 | 36 | 107 => b"2n",
         19 | 100 => b"s",
@@ -783,20 +818,26 @@ fn generic_rdata(rtype: Type, data: &[u8]) -> Result<Vec<u8>, String> {
                     pos += 4 + len;
                 }
             }
-            b'g' if !missing => match out[1] {
-                1 | 2 => {
-                    let n = if out[1] == 1 { 4 } else { 16 };
-                    out.extend_from_slice(remaining.get(..n).ok_or("truncated generic gateway")?);
-                    pos += n;
+            // RFC 4025 §2.5 and RFC 8777 §4.2.4: types 1–3 require a gateway, even at the end.
+            b'g' => {
+                // RFC 8777 §§4.2.2–4.2.3: AMTRELAY's D bit shares the octet with the relay type.
+                let mask = if rtype == Type::AMTRELAY { 0x7f } else { 0xff };
+                match out[1] & mask {
+                    kind @ (1 | 2) => {
+                        let n = if kind == 1 { 4 } else { 16 };
+                        out.extend_from_slice(
+                            remaining.get(..n).ok_or("truncated generic gateway")?,
+                        );
+                        pos += n;
+                    }
+                    3 => {
+                        pos = generic_name(data, pos, &mut out)?;
+                    }
+                    _ => {}
                 }
-                3 => {
-                    pos = generic_name(data, pos, &mut out)?;
-                }
-                _ => {}
-            },
-            b'g' => {}
+            }
             // RFC 8005 §5: Generic HIP RDATA is 4-octet header, HIT, public key, then RVS names.
-            b'h' if !missing => {
+            b'h' => {
                 let hit = usize::from(out[0]);
                 let key = usize::from(u16::from_be_bytes([out[2], out[3]]));
                 let size = hit + key;
@@ -806,7 +847,6 @@ fn generic_rdata(rtype: Type, data: &[u8]) -> Result<Vec<u8>, String> {
                     pos = generic_name(data, pos, &mut out)?;
                 }
             }
-            b'h' => {}
             // RFC 3123 §4: An APL item carries family, prefix, negation, length, and address data.
             b'q' => {
                 while pos < data.len() {

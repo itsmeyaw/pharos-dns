@@ -689,6 +689,12 @@ fn documented_generic_divergence(case: &Case, miekg: &str, pharos: &str) -> Opti
         if rtype == 249 {
             return Some("RFC 2930 §3: Pharos rejects transient TKEY zone records.");
         }
+        if matches!(rtype, 43 | 59 | 32768 | 32769) {
+            return Some("RFC 4509 §2.2: Pharos rejects the sample's short SHA-256 DS digest.");
+        }
+        if matches!(rtype, 48 | 60) && matches!(mutation, "flipped" | "pointer") {
+            return Some("RFC 4034 §2.1.1: Pharos rejects reserved DNSKEY flags in zone data.");
+        }
         if mutation == "extra" {
             return Some("RFC 3597 §5: Pharos rejects trailing octets after known RDATA layouts.");
         }
@@ -1087,6 +1093,8 @@ fn miekg_live_differential() {
                 | "rr-valid-MF"
                 | "rr-valid-DS"
                 | "rr-valid-CDS"
+                | "rr-valid-DLV"
+                | "rr-valid-TA"
                 | "rr-valid-ZONEMD"
                 | "rr-valid-TKEY"
         ) {
@@ -1125,7 +1133,7 @@ fn miekg_live_differential() {
             );
             continue;
         }
-        if matches!(case.name.as_str(), "rr-valid-SPF" | "rr-valid-DLV") {
+        if case.name == "rr-valid-SPF" {
             assert_eq!(expected, &actual, "{}: wire output", case.name);
             continue;
         }

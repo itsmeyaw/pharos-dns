@@ -1,4 +1,7 @@
-use pharos_proto::{Name, Type, zone::parse_rdata};
+use pharos_proto::{
+    Name, Type,
+    zone::{RecordTextError, ZoneError, ZoneParser, ZoneRecord, parse_rdata, parse_record_text},
+};
 
 fn parse(rtype: Type, fields: &[&str]) -> Result<Vec<u8>, pharos_proto::zone::RdataParseError> {
     parse_rdata(rtype, fields, &"example.".parse::<Name>().unwrap())
@@ -285,4 +288,200 @@ fn dnskey_accepts_registered_algorithm_mnemonic() {
         parse(Type::DNSKEY, &["257", "03", "RSASHA256", "AQID"]).unwrap(),
         [1, 1, 3, 8, 1, 2, 3]
     );
+}
+
+fn zone(text: &str) -> Result<Vec<ZoneRecord>, ZoneError> {
+    ZoneParser::new(text.as_bytes(), "example.".parse().unwrap(), "strict").collect()
+}
+
+// RFC 1035 §5.1: `\X` needs a non-digit X; a digit starts a three-digit `\DDD`.
+#[test]
+fn short_decimal_escapes_are_rejected_in_names_and_generic_data() {
+    for text in [
+        r"a\1 60 IN A 192.0.2.1",
+        r"a\12b 60 IN A 192.0.2.1",
+        "$ORIGIN a\\1.\nb 60 IN A 192.0.2.1",
+        "$GENERATE 1-1 a\\1 60 A 192.0.2.1",
+        r"a 60 IN TYPE65280 \# 1 0\1",
+    ] {
+        assert!(zone(text).is_err(), "{text}");
+    }
+    let path = std::env::temp_dir().join(format!("pharos-escape-{}.zone", std::process::id()));
+    std::fs::write(&path, "b 60 IN A 192.0.2.1\n").unwrap();
+    let mut parser = ZoneParser::new(
+        std::io::Cursor::new(format!("$INCLUDE {} a\\1.\n", path.display())),
+        "example.".parse().unwrap(),
+        "include",
+    );
+    parser.set_include_allowed(true);
+    let included = parser.collect::<Result<Vec<_>, _>>();
+    std::fs::remove_file(&path).unwrap();
+    assert!(included.is_err(), "{included:?}");
+    assert!(zone(r"a\001\.b 60 IN A 192.0.2.1").is_ok());
+}
+
+// RFC 1035 §3.3.10: NULL RRs are not allowed in master files.
+#[test]
+fn null_records_are_rejected() {
+    for text in [
+        r"a 60 IN NULL \# 1 ab",
+        r"a 60 IN TYPE10 \# 1 ab",
+        r"a 60 IN NULL \# 0",
+    ] {
+        assert!(zone(text).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn class_in_types_are_rejected_in_other_classes() {
+    for data in [
+        "A 192.0.2.1",
+        r"TYPE1 \# 4 c0000201",
+        "AAAA 2001:db8::1",
+        r"WKS \# 0",
+        "KX 1 .",
+        "SRV 1 1 1 .",
+        "APL 1:192.0.2.0/24",
+        "DHCID AAIBY2/AuCccgoJbsaxcQc9TUapptP69lOjxfNuVAA2kjEA=",
+        "SVCB 1 .",
+        "HTTPS 1 .",
+    ] {
+        for class in ["CH", "HS", "CLASS4096"] {
+            let text = format!("a 60 {class} {data}");
+            assert!(zone(&text).is_err(), "{text}");
+        }
+        assert!(zone(&format!("a 60 IN {data}")).is_ok(), "{data}");
+    }
+    assert!(zone("a 60 CH TXT x").is_ok());
+}
+
+// RFC 3596 §2.1: the record-text parser applies the Zone parser's class rule.
+#[test]
+fn record_text_rejects_class_in_types_in_other_classes() {
+    for text in [
+        "a 60 CH A 192.0.2.1",
+        "a 60 HS AAAA ::1",
+        "a 60 CH SRV 1 1 1 .",
+    ] {
+        let mut buffer = [0; 512];
+        assert_eq!(
+            parse_record_text(text, &"example.".parse().unwrap(), None, &mut buffer),
+            Err(RecordTextError::Invalid),
+            "{text}"
+        );
+    }
+}
+
+// RFC 6895 §3.1: 128–255 are reserved for QTYPEs and Meta-TYPEs.
+#[test]
+fn query_and_meta_type_codes_are_rejected_as_zone_data() {
+    for code in [128, 129, 200, 248] {
+        let text = format!(r"a 60 IN TYPE{code} \# 1 ab");
+        assert!(zone(&text).is_err(), "{text}");
+    }
+    assert!(zone(r"a 60 IN TYPE128 \# 0").is_err());
+    for text in [
+        r"a 60 IN TYPE127 \# 1 ab",
+        r"a 60 IN TYPE65280 \# 1 00",
+        "a 60 IN NSEC b RRSIG NSEC TYPE128",
+    ] {
+        assert!(zone(text).is_ok(), "{text}");
+    }
+}
+
+// RFC 4034 §5.1.4, RFC 4509 §2.2, RFC 6605 §2: SHA-1, SHA-256 and SHA-384 digests are fixed.
+#[test]
+fn ds_format_digests_have_the_length_of_their_type() {
+    for rtype in [Type::DS, Type::CDS, Type::DLV, Type::TA] {
+        for (digest_type, len) in [(1, 20), (2, 32), (4, 48)] {
+            for wrong in [1, len - 1, len + 1] {
+                let digest = "AB".repeat(wrong);
+                let fields = ["1", "8", &digest_type.to_string(), &digest];
+                assert!(parse(rtype, &fields).is_err(), "{rtype} {fields:?}");
+                let wire = format!("000108{digest_type:02x}{digest}");
+                let size = (wire.len() / 2).to_string();
+                let generic = [r"\#", &size, &wire];
+                assert!(parse(rtype, &generic).is_err(), "{rtype} {generic:?}");
+            }
+            let digest = "AB".repeat(len);
+            let fields = ["1", "8", &digest_type.to_string(), &digest];
+            assert!(parse(rtype, &fields).is_ok(), "{rtype} {fields:?}");
+        }
+    }
+    // RFC 8078 §4: the CDS delete signal uses digest type 0.
+    assert!(parse(Type::CDS, &["0", "0", "0", "00"]).is_ok());
+}
+
+// RFC 4034 §§2.1.1–2.1.2: a created DNSKEY has reserved flags clear and Protocol 3.
+#[test]
+fn generic_dnskey_data_follows_the_creation_rules() {
+    for rtype in [Type::DNSKEY, Type::CDNSKEY] {
+        for data in ["00020308aa", "02000308aa", "01010408aa", "01010008aa"] {
+            assert!(parse(rtype, &[r"\#", "5", data]).is_err(), "{rtype} {data}");
+        }
+        for data in ["01010308aa", "01810308aa", "0000030000"] {
+            assert!(parse(rtype, &[r"\#", "5", data]).is_ok(), "{rtype} {data}");
+        }
+    }
+}
+
+// RFC 8777 §4.2.2: the D bit shares the relay type octet and does not change the relay.
+#[test]
+fn generic_amtrelay_accepts_the_discovery_optional_bit() {
+    for wire in [
+        "0a80",
+        "0a81c0000201",
+        "0a8220010db8000000000000000000000001",
+        "0a830572656c617900",
+    ] {
+        let size = (wire.len() / 2).to_string();
+        assert!(
+            parse(Type::AMTRELAY, &[r"\#", &size, wire]).is_ok(),
+            "{wire}"
+        );
+    }
+    assert!(parse(Type::AMTRELAY, &[r"\#", "5", "0a81c00002"]).is_err());
+}
+
+// RFC 1183 §3.2: the ISDN subaddress is optional.
+#[test]
+fn generic_isdn_subaddress_is_optional() {
+    for data in ["023132", "023132023030"] {
+        let size = (data.len() / 2).to_string();
+        assert!(parse(Type::ISDN, &[r"\#", &size, data]).is_ok(), "{data}");
+    }
+    assert!(parse(Type::ISDN, &[r"\#", "0"]).is_err());
+    assert!(parse(Type::ISDN, &[r"\#", "1", "00"]).is_err());
+    assert!(parse(Type::HINFO, &[r"\#", "3", "023132"]).is_err());
+}
+
+// RFC 4025 §2.5 and RFC 8777 §§4.2.3–4.2.4: a gateway or relay type above 0 needs its field.
+#[test]
+fn generic_gateway_types_require_the_gateway() {
+    for kind in ["01", "02", "03", "81", "82", "83"] {
+        let data = format!("0a{kind}");
+        assert!(
+            parse(Type::AMTRELAY, &[r"\#", "2", &data]).is_err(),
+            "{data}"
+        );
+    }
+    for data in ["0a0102", "0a0202", "0a0302"] {
+        assert!(
+            parse(Type::IPSECKEY, &[r"\#", "3", data]).is_err(),
+            "{data}"
+        );
+    }
+    for data in ["0a00", "0a80"] {
+        assert!(parse(Type::AMTRELAY, &[r"\#", "2", data]).is_ok(), "{data}");
+    }
+    assert!(parse(Type::IPSECKEY, &[r"\#", "3", "0a0002"]).is_ok());
+}
+
+// RFC 8005 §5: the HIT and public key lengths in the header state octets that must follow.
+#[test]
+fn generic_hip_requires_the_octets_its_lengths_state() {
+    for data in ["01020000", "00020001", "10020084"] {
+        assert!(parse(Type::HIP, &[r"\#", "4", data]).is_err(), "{data}");
+    }
+    assert!(parse(Type::HIP, &[r"\#", "6", "01020001aabb"]).is_ok());
 }

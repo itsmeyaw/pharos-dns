@@ -255,6 +255,17 @@ pub(crate) fn has_ecs(message: &Message<'_>) -> bool {
     })
 }
 
+/// Whether `answer` repeats the Question section of `request`.
+// RFC 5452 §4.2: Response Question must match the outstanding Query.
+// RFC 7766 §7: Match the Response Question to the outstanding Query.
+pub(crate) fn same_questions(request: &Message<'_>, answer: &Message<'_>) -> bool {
+    request.question_count() == answer.question_count()
+        && request
+            .questions()
+            .zip(answer.questions())
+            .all(|(a, b)| a.name == b.name && a.qtype == b.qtype && a.qclass == b.qclass)
+}
+
 /// Whether TSIG or SIG(0) covers the Message's octets, so they must not change.
 pub(crate) fn has_transaction_security(message: &Message<'_>) -> bool {
     // RFC 8945 §5.1 and RFC 2931 §3.1: both are Additional records; SIG(0) is a SIG with Type Covered 0.
@@ -1014,13 +1025,8 @@ impl Proxy {
             }
             let counts: [u8; 6] = response[6..12].try_into().unwrap();
             response[6..12].fill(0);
-            let question_matches = Message::parse(&response[..length]).is_ok_and(|answer| {
-                answer.qr()
-                    && request.question_count() == answer.question_count()
-                    && request.questions().zip(answer.questions()).all(|(a, b)| {
-                        a.name == b.name && a.qtype == b.qtype && a.qclass == b.qclass
-                    })
-            });
+            let question_matches = Message::parse(&response[..length])
+                .is_ok_and(|answer| answer.qr() && same_questions(request, &answer));
             response[6..12].copy_from_slice(&counts);
             if !question_matches {
                 return Err(Error::Io(io::ErrorKind::InvalidData.into()));
@@ -1051,13 +1057,8 @@ impl Proxy {
             }
             // RFC 5452 §4.2: Response Question must match the outstanding Query.
             // RFC 7766 §7: Match the Response Question to the outstanding Query.
-            let same_questions = request.question_count() == answer.question_count()
-                && request
-                    .questions()
-                    .zip(answer.questions())
-                    .all(|(a, b)| a.name == b.name && a.qtype == b.qtype && a.qclass == b.qclass);
             // RFC 1035 §7.3: Discard query packets when responses are expected.
-            if !answer.qr() || !same_questions || !same_ecs(request, &answer) {
+            if !answer.qr() || !same_questions(request, &answer) || !same_ecs(request, &answer) {
                 return Err(Error::Mismatch(length));
             }
             let ttl_normalization = rrsets_ttl_normalization(&answer, &response[..length])
