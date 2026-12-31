@@ -679,8 +679,6 @@ async fn headless_query_retains_service_and_slices_during_hostname_chase() {
             "A 192.0.2.1",
             "CNAME lb.target.test.",
             "A 203.0.113.1",
-            "CNAME lb.target.test.",
-            "A 203.0.113.1",
             "A 192.0.2.2"
         ]
     );
@@ -689,7 +687,7 @@ async fn headless_query_retains_service_and_slices_during_hostname_chase() {
 }
 
 #[tokio::test]
-async fn mixed_addresses_and_chased_answers_follow_service_order() {
+async fn addresses_win_and_a_hostname_only_service_is_one_alias() {
     use pharos_corefile::configure;
     use pharos_server::Phase;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -823,10 +821,6 @@ async fn mixed_addresses_and_chased_answers_follow_service_order() {
         records,
         [
             (Type::A, "web.prod.example.com.".into()),
-            (Type::CNAME, "web.prod.example.com.".into()),
-            (Type::A, "lb.example.net.".into()),
-            (Type::CNAME, "web.prod.example.com.".into()),
-            (Type::A, "lb.example.net.".into()),
             (Type::A, "web.prod.example.com.".into())
         ]
     );
@@ -841,8 +835,6 @@ async fn mixed_addresses_and_chased_answers_follow_service_order() {
         addresses,
         [
             "192.0.2.1".parse::<std::net::Ipv4Addr>().unwrap(),
-            "203.0.113.1".parse().unwrap(),
-            "203.0.113.1".parse().unwrap(),
             "192.0.2.2".parse().unwrap()
         ]
     );
@@ -883,16 +875,19 @@ async fn mixed_addresses_and_chased_answers_follow_service_order() {
         assert_eq!(message.answer_count(), 0);
     }
 
+    let mut alias = store.with_read(|index| index.service_snapshot("prod", "web").unwrap());
+    std::sync::Arc::make_mut(&mut alias).external_ips = vec!["lb.example.net".into()];
+    let alias = lookup::Snapshot::Service(alias);
     let mut stale_wire = chased[0].answers[0].clone().unwrap();
     stale_wire[2] |= 0x02;
     let mut stale = [
         Chased {
-            ordinal: 2,
+            ordinal: 0,
             name: "old.example.net.".parse().unwrap(),
             answers: [Some(stale_wire), None],
         },
         Chased {
-            ordinal: 3,
+            ordinal: 1,
             name: chased[1].name.clone(),
             answers: chased[1].answers.clone(),
         },
@@ -916,7 +911,7 @@ async fn mixed_addresses_and_chased_answers_follow_service_order() {
             &external.zones[0],
             kubernetes,
             &store,
-            None,
+            Some(&alias),
             Some(&request),
             Rcode::NOERROR,
             &stale,
@@ -957,7 +952,7 @@ async fn mixed_addresses_and_chased_answers_follow_service_order() {
             &external.zones[0],
             kubernetes,
             &store,
-            None,
+            Some(&alias),
             Some(&request),
             Rcode::NOERROR,
             &stale
@@ -970,14 +965,15 @@ async fn mixed_addresses_and_chased_answers_follow_service_order() {
     );
 
     let srv_chased = [Chased {
-        ordinal: 2,
+        ordinal: 0,
         name: chased[0].name.clone(),
         answers: chased[0].answers.clone(),
     }];
     query.clear();
     let mut b = MessageBuilder::new(&mut query, 512, 1, 0).unwrap();
+    let port_owner: Name = "_http._tcp.web.prod.example.com.".parse().unwrap();
     b.question(
-        NameRef::parse(owner.as_wire(), 0).unwrap(),
+        NameRef::parse(port_owner.as_wire(), 0).unwrap(),
         Type::SRV,
         Class::IN,
     )
@@ -996,14 +992,15 @@ async fn mixed_addresses_and_chased_answers_follow_service_order() {
         response: &mut response,
         max_response_size: 4096,
     };
+    let port_request = lookup::parse(&[b"_http", b"_tcp", b"web", b"prod"]).unwrap();
     assert!(matches!(
         external.service_response(
             &mut cx,
             &external.zones[0],
             kubernetes,
             &store,
-            None,
-            Some(&request),
+            Some(&alias),
+            Some(&port_request),
             Rcode::NOERROR,
             &srv_chased
         ),
@@ -1017,35 +1014,17 @@ async fn mixed_addresses_and_chased_answers_follow_service_order() {
             _ => panic!("expected SRV"),
         })
         .collect();
-    assert_eq!(
-        srv,
-        [
-            ("web.prod.example.com.".into(), 80),
-            ("web.prod.example.com.".into(), 443),
-            ("lb.example.net.".into(), 80),
-            ("lb.example.net.".into(), 443),
-        ]
-    );
+    assert_eq!(srv, [("lb.example.net.".into(), 80)]);
     let extra: Vec<_> = message
         .additionals()
         .map(|rr| (rr.name.to_string(), rr.data().unwrap()))
         .collect();
     assert_eq!(
         extra,
-        [
-            (
-                "web.prod.example.com.".into(),
-                Rdata::A("192.0.2.1".parse().unwrap())
-            ),
-            (
-                "lb.example.net.".into(),
-                Rdata::A("203.0.113.1".parse().unwrap())
-            ),
-            (
-                "web.prod.example.com.".into(),
-                Rdata::A("192.0.2.2".parse().unwrap())
-            )
-        ]
+        [(
+            "lb.example.net.".into(),
+            Rdata::A("203.0.113.1".parse().unwrap())
+        )]
     );
 
     let mut snapshot = store.with_read(|index| index.service_snapshot("prod", "web").unwrap());
@@ -1101,8 +1080,6 @@ async fn mixed_addresses_and_chased_answers_follow_service_order() {
         addresses,
         [
             "198.51.100.1".parse::<std::net::Ipv4Addr>().unwrap(),
-            "203.0.113.1".parse().unwrap(),
-            "203.0.113.1".parse().unwrap(),
             "198.51.100.2".parse().unwrap()
         ]
     );

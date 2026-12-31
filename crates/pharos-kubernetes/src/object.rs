@@ -1,6 +1,10 @@
 //! Compact Kubernetes objects retained by the DNS store.
 
-use std::{collections::HashMap, net::Ipv6Addr, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    net::{IpAddr, Ipv6Addr},
+    sync::Arc,
+};
 
 use k8s_openapi::api::{core::v1, discovery::v1::EndpointSlice};
 
@@ -94,6 +98,18 @@ impl From<v1::Service> for Service {
                     .unwrap_or_default()
             }));
         }
+        // RFC 5952 §4: one text form per address, so PTR finds it and it is answered once.
+        // RFC 4291 §2.5.5.2: an IPv4-mapped address stands for that IPv4 address.
+        let mut seen = HashSet::new();
+        external_ips.retain_mut(|entry| {
+            // A load-balancer hostname stays as it is.
+            let Ok(ip) = entry.parse::<IpAddr>() else {
+                return true;
+            };
+            let ip = ip.to_canonical();
+            *entry = ip.to_string();
+            seen.insert(ip)
+        });
         // KEP-563 §Proposal > CoreDNS Operation: Retain every Service IP for A and AAAA.
         // Kubernetes DNS spec 1.1.0 §2.3.3: PTR lookup finds a ClusterIP however it is spelled.
         let cluster_ips = spec

@@ -38,7 +38,7 @@ fn child<'a>(labels: &[&[u8]], base: NameRef<'_>, wire: &'a mut [u8; 255]) -> Op
 }
 
 // RFC 1035 §3.1: Parse hostname text into a root-terminated DNS wire-format name.
-fn hostname<'a>(text: &str, strip: usize, wire: &'a mut [u8; 255]) -> Result<NameRef<'a>, Error> {
+fn hostname<'a>(text: &str, wire: &'a mut [u8; 255]) -> Result<NameRef<'a>, Error> {
     let mut presentation = [0u8; 1024];
     let bytes = text.as_bytes();
     if bytes.len() + 1 > presentation.len() {
@@ -54,16 +54,10 @@ fn hostname<'a>(text: &str, strip: usize, wire: &'a mut [u8; 255]) -> Result<Nam
     let text = std::str::from_utf8(&presentation[..len]).map_err(|_| Error::InvalidQuery)?;
     let parsed = Name::parse_absolute_into(text, wire)
         .map_err(|_| Error::Build(BuildError::InvalidRdata))?;
-    let name = NameRef::parse(parsed, 0).map_err(|_| Error::InvalidQuery)?;
-    let count = name.labels().count();
-    if strip == 0 || count <= strip {
-        return Ok(name);
-    }
-    let offset = name.labels().take(strip).map(|label| label.len() + 1).sum();
-    NameRef::parse(parsed, offset).map_err(|_| Error::InvalidQuery)
+    NameRef::parse(parsed, 0).map_err(|_| Error::InvalidQuery)
 }
 
-use super::lookup::endpoint_label;
+use super::lookup::{endpoint_label, published};
 
 fn endpoint_owner<'a>(
     label: &[u8],
@@ -74,7 +68,7 @@ fn endpoint_owner<'a>(
         return child(&[], base, wire);
     }
     let mut prefix_wire = [0; 255];
-    let prefix = hostname(std::str::from_utf8(label).ok()?, 0, &mut prefix_wire).ok()?;
+    let prefix = hostname(std::str::from_utf8(label).ok()?, &mut prefix_wire).ok()?;
     let mut n = 0;
     // RFC 1035 §3.1: concatenate the parsed endpoint labels with the Service name.
     for part in prefix.labels().chain(base.labels()) {
@@ -188,7 +182,7 @@ impl Snapshot<'_> {
             return self.ip(owner, Some(ip), self.ttl);
         }
         let mut wire = [0; 255];
-        let target = hostname(text, 0, &mut wire)?;
+        let target = hostname(text, &mut wire)?;
         // CoreDNS uses context.Background(), so upstream lookup fails during transfers.
         // RFC 1035 §3.3.1: CNAME RDATA names the canonical target.
         self.record(owner, Type::CNAME, self.service_ttl, |w| {
@@ -251,8 +245,10 @@ fn non_headless<'a>(
     seen: &mut HashMap<Seen<'a>, usize>,
 ) -> Result<(), Error> {
     seen.clear();
-    let mut bare_seen = false;
-    for ip in &service.external_ips {
+    // Queries weigh an SRV by the address and port pairs that its owner name matches.
+    let addresses = published(&service.external_ips).count();
+    for ip in published(&service.external_ips) {
+        let alias = normalized_ip(ip).is_none();
         // RFC 5936 §2.2: suppress repeated address RRs in the AXFR stream.
         if seen.insert(Seen::Address(CaseInsensitive(ip)), 0).is_none() {
             snapshot.address(base, ip)?;
@@ -262,15 +258,11 @@ fn non_headless<'a>(
             if !port.has_srv() {
                 continue;
             }
-            if !bare_seen {
-                let mut target_wire = [0; 255];
-                let target = if normalized_ip(ip).is_some() {
-                    base
-                } else {
-                    hostname(ip, 0, &mut target_wire)?
-                };
-                snapshot.srv(base, target, port.port, 100)?;
-                bare_seen = true;
+            // RFC 1034 §3.6.2: no SRV next to a CNAME.
+            // RFC 5936 §3: one SRV per port number at the Service name, as Queries answer.
+            if !alias && seen.insert(Seen::BarePort(port.port), 0).is_none() {
+                let weight = weight(addresses * service.ports.len());
+                snapshot.srv(base, base, port.port, weight)?;
             }
             if seen
                 .insert(
@@ -284,12 +276,13 @@ fn non_headless<'a>(
             let mut owner_wire = [0; 255];
             if let Some(owner) = named_owner(&port.name, &port.protocol, base, &mut owner_wire) {
                 let mut target_wire = [0; 255];
-                let target = if normalized_ip(ip).is_some() {
-                    base
+                let target = if alias {
+                    hostname(ip, &mut target_wire)?
                 } else {
-                    hostname(ip, 2, &mut target_wire)?
+                    base
                 };
-                snapshot.srv(owner, target, port.port, 100)?;
+                // The API server keeps port names unique, so one port matches this owner.
+                snapshot.srv(owner, target, port.port, weight(addresses))?;
             }
         }
     }
@@ -455,9 +448,11 @@ enum Seen<'a> {
     Address(CaseInsensitive<'a>),
     EndpointAddress(Label<'a>, CaseInsensitive<'a>),
     Bare(Target<'a>, i32),
+    BarePort(i32),
     EndpointBare(Target<'a>, i32),
     Named(CaseInsensitive<'a>, CaseInsensitive<'a>, i32, Label<'a>),
     Count(CaseInsensitive<'a>, CaseInsensitive<'a>),
+    EndpointCount(Label<'a>),
 }
 
 fn headless<'a, I>(
@@ -473,8 +468,11 @@ where
 {
     seen.clear();
     let mut total = 0;
-    for (_, port) in entries() {
+    for (address, port) in entries() {
         total += 1;
+        *seen
+            .entry(Seen::EndpointCount(Label(address, pod_names)))
+            .or_default() += 1;
         *seen
             .entry(Seen::Count(
                 CaseInsensitive(&port.name),
@@ -502,7 +500,7 @@ where
         let target = if ip.is_some() {
             Some(endpoint)
         } else {
-            hostname(&address.ip, 0, &mut host_wire).ok()
+            hostname(&address.ip, &mut host_wire).ok()
         };
         let duplicate_bare = target.is_some_and(|_| {
             seen.insert(
@@ -535,7 +533,7 @@ where
             let target = if ip.is_some() {
                 endpoint
             } else {
-                hostname(&address.ip, 0, &mut host_wire)?
+                hostname(&address.ip, &mut host_wire)?
             };
             if !duplicate_bare {
                 snapshot.srv(base, target, port.port, weight(total))?;
@@ -557,7 +555,7 @@ where
         let target = if ip.is_some() {
             endpoint
         } else {
-            hostname(&address.ip, 0, &mut host_wire)?
+            hostname(&address.ip, &mut host_wire)?
         };
         let duplicate_endpoint_srv = seen
             .insert(
@@ -574,7 +572,9 @@ where
             )
             .is_some();
         if !duplicate_endpoint_srv {
-            snapshot.srv(endpoint, target, port.port, 100)?;
+            // RFC 5936 §3: the weight a Query for this endpoint name gives.
+            let count = seen[&Seen::EndpointCount(Label(address, pod_names))];
+            snapshot.srv(endpoint, target, port.port, weight(count))?;
         }
         if !duplicate_named {
             let count =
@@ -609,10 +609,10 @@ fn scratch_capacity<'a>(
         let needed = if headless && service.external_ips.is_empty() && service.headless() {
             entries(index, service)
                 .count()
-                .checked_mul(4)
+                .checked_mul(7)
                 .ok_or(Error::ResponseBufferTooSmall)?
         } else if !service.external_ips.is_empty() {
-            service.ports.len()
+            service.external_ips.len() + 2 * service.ports.len()
         } else {
             0
         };
@@ -671,6 +671,15 @@ fn generate<'a>(
             ) else {
                 continue;
             };
+            // RFC 5936 §3: Queries give names under an apex label to the name server only.
+            let hidden = plugin.zones.iter().any(|zone| {
+                zone.apex
+                    .as_ref()
+                    .is_some_and(|apex| super::contains(base, apex))
+            });
+            if hidden {
+                continue;
+            }
             if is_headless {
                 let zone = snapshot.request.zone;
                 headless(

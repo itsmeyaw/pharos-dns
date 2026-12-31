@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use pharos_proto::{NameRef, Rcode, Type};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -18,7 +19,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 
-use crate::{Action, Handler, Protocol, TcpOptions};
+use crate::{Action, Admission, Handler, Outcome, Protocol, TcpOptions, admit, outcome::finish};
 
 // CoreDNS has no default connection limit; cap ours to bound resource use.
 // RFC 7766 §10: Bound concurrent connections and idle sessions to mitigate denial of service.
@@ -152,7 +153,7 @@ async fn serve_plain<H: Handler>(
 ) {
     disable_nagle(&stream);
     let (reader, writer) = stream.into_split();
-    serve(reader, writer, peer, handler, stop, options, None).await;
+    serve(reader, writer, peer, handler, stop, options, (None, false)).await;
 }
 
 // PROXY protocol §2: the header precedes any other bytes, so it is read before the TLS handshake or first frame.
@@ -189,7 +190,16 @@ async fn serve_proxied<H: Handler>(
         .await;
     } else {
         let (reader, writer) = tokio::io::split(accepted.stream);
-        serve(reader, writer, peer, handler, (stop, stopped), options, tlv).await;
+        serve(
+            reader,
+            writer,
+            peer,
+            handler,
+            (stop, stopped),
+            options,
+            (tlv, false),
+        )
+        .await;
     }
 }
 
@@ -227,10 +237,23 @@ async fn serve_tls_stream<H: Handler>(
             _ => return,
         },
     };
+    // RFC 9103 §7.1, §7.2: decided once per connection: XoT needs TLS 1.3 or later and ALPN "dot".
+    let (_, session) = stream.get_ref();
+    let non_xot = session.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3)
+        || session.alpn_protocol() != Some(crate::tls::DOT_ALPN);
     // RFC 5246 §10: DNS messages on this TLS stream use the record layer as application data.
     let (reader, writer) = tokio::io::split(stream);
     // RFC 8490 §11: Do not process DNS messages before the TLS handshake completes.
-    serve(reader, writer, peer, handler, (stop, stopped), options, tlv).await;
+    serve(
+        reader,
+        writer,
+        peer,
+        handler,
+        (stop, stopped),
+        options,
+        (tlv, non_xot),
+    )
+    .await;
 }
 
 async fn serve<H, R, W>(
@@ -240,7 +263,7 @@ async fn serve<H, R, W>(
     handler: Arc<H>,
     (stop, mut stopped): Stop,
     options: TcpOptions,
-    tlv: Option<Arc<str>>,
+    (tlv, non_xot): (Option<Arc<str>>, bool),
 ) where
     H: Handler,
     R: AsyncRead + Unpin + Send,
@@ -374,13 +397,22 @@ async fn serve<H, R, W>(
         response.clear();
         let mut task = Box::pin(async move {
             // RFC 9103 §6.4: Handle regular queries and zone transfers on the same TCP connection.
-            let action = match &tlv {
-                Some(tlv) => {
+            let refused = if non_xot {
+                refuse_transfer(&query, &mut response)
+            } else {
+                None
+            };
+            let action = match (refused, &tlv) {
+                (Some(start), _) => {
+                    handler.record_unhandled(&query, peer, Protocol::Tcp, &response, start);
+                    Action::Respond
+                }
+                (_, Some(tlv)) => {
                     // RFC 2136 §2.1: Accept UPDATE requests over TCP using DNS length framing.
                     H::handle_proxied(&handler, &query, peer, Protocol::Tcp, tlv, &mut response)
                         .await
                 }
-                None => {
+                (_, None) => {
                     H::handle_shared(&handler, &query, peer, Protocol::Tcp, &mut response).await
                 }
             };
@@ -533,6 +565,38 @@ async fn serve<H, R, W>(
         // RFC 7858 §3.4: Use rustls shutdown so DoT connections send TLS close_notify.
         let _ = timeout(options.write, writer.shutdown()).await;
     }
+}
+
+// RFC 9103 §7.1, §7.2, §7.8: a transfer Query on a non-XoT connection gets REFUSED with EDE 21
+// (Not Supported) here, before any Handler or Plugin can answer or relay it.
+/// Answer a transfer Query and return when that began; `None` leaves other Queries to the Handler.
+fn refuse_transfer(query: &[u8], response: &mut Vec<u8>) -> Option<std::time::Instant> {
+    // Peek at QR, OPCODE, QDCOUNT and QTYPE first, so that other Queries are not parsed twice.
+    if query.len() < 12 || query[2] & 0xf8 != 0 || query[4..6] != [0, 1] {
+        return None;
+    }
+    let transfer = NameRef::parse(query, 12)
+        .ok()
+        .and_then(|name| query.get(12 + name.wire_len()..)?.first_chunk())
+        .is_some_and(|qtype| matches!(Type(u16::from_be_bytes(*qtype)), Type::AXFR | Type::IXFR));
+    if !transfer {
+        return None;
+    }
+    let start = std::time::Instant::now();
+    // Admission still answers a malformed Query or an unknown EDNS version, without dispatching it.
+    let Admission::Query(message) = admit(query, true, response) else {
+        response.clear();
+        return None;
+    };
+    finish(
+        message,
+        Protocol::Tcp,
+        Outcome::Unanswered(Rcode::REFUSED),
+        response,
+        (None, Some(21)),
+        |error| crate::logging::log("ERROR", "server", &format!("transfer refusal: {error}")),
+    );
+    Some(start)
 }
 
 // RFC 6891 §6.1.2: an option-free OPT with a root name, counted in ARCOUNT.

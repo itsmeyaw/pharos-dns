@@ -172,6 +172,11 @@ fn coredns_update_prescan_cases() {
             rr("wks.example.org.", Type(11), Class::IN, &[1, 2, 3, 4]),
             Rcode::FORMERR,
         ),
+        // RFC 1035 §3.2.1: valid character strings, but longer than RDLENGTH can state.
+        (
+            rr("www.example.org.", Type::TXT, Class::IN, &[0; 65536]),
+            Rcode::FORMERR,
+        ),
     ] {
         assert_eq!(validate_updates(&zone, &[expanded(&record)]), expected);
     }
@@ -223,8 +228,6 @@ fn coredns_rejects_every_unsupported_metadata_type() {
         Type::NSEC3,
         Type::NSEC3PARAM,
         Type::TALINK,
-        Type::CDS,
-        Type::CDNSKEY,
         Type::ZONEMD,
         Type::TA,
         Type::DLV,

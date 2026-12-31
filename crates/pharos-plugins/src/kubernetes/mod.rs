@@ -820,7 +820,7 @@ impl pharos_server::Plugin for Kubernetes {
             count += 1;
         }
         let reverse_name = reverse::is_reverse(&labels[..count]);
-        let reverse_ip = (q.qtype == Type::PTR)
+        let reverse_ip = reverse_name
             .then(|| reverse::address(&labels[..count]))
             .flatten()
             .map(scratch::IpText::new);
@@ -848,9 +848,13 @@ impl pharos_server::Plugin for Kubernetes {
         let mut pod = None;
         let primary =
             NameRef::parse(self.zones[self.config.primary_zone_index].as_wire(), 0).unwrap();
-        let exists = if let Some(ip) = &reverse_ip {
+        // RFC 2308 §2.2: a known reverse owner exists for every QTYPE: NODATA, not NXDOMAIN.
+        let known_reverse = reverse_ip.as_ref().is_some_and(|ip| {
             store
                 .with_read(|index| visit_reverse(index, ip.as_str(), primary, &self.config, |_| {}))
+        });
+        let exists = if known_reverse || q.qtype == Type::PTR && reverse_ip.is_some() {
+            known_reverse
         } else if q.qtype == Type::SOA
             || count == 1 && labels[0] == b"dns-version" && q.qtype == Type::TXT
             || count == 2 && labels[0] == b"ns" && labels[1] == b"dns"
@@ -904,7 +908,10 @@ impl pharos_server::Plugin for Kubernetes {
         } else {
             false
         };
-        if !exists && self.fallthrough.iter().any(|z| contains(q.name, z)) {
+        // ADR 0003: `fallthrough` also passes on a QTYPE that a reverse owner's PTR does not answer,
+        // so the next Plugin keeps serving its records there. SOA was never passed on.
+        let passed_on = known_reverse && !matches!(q.qtype, Type::PTR | Type::ANY | Type::SOA);
+        if (!exists || passed_on) && self.fallthrough.iter().any(|z| contains(q.name, z)) {
             return next.run(cx).await;
         }
         // KEP-1645 MCS DNS §2.4.1: No ready endpoints means NXDOMAIN.
@@ -976,7 +983,11 @@ impl pharos_server::Plugin for Kubernetes {
             // RFC 1035 §4.1.2: Echo the Question name, type, and class in the response.
             b.question(q.name, q.qtype, q.qclass)?;
             let mut answers = 0usize;
-            if exists && let Some(ip) = &reverse_ip {
+            // RFC 1035 §3.2.3: only PTR and ANY match the PTR records.
+            if exists
+                && matches!(q.qtype, Type::PTR | Type::ANY)
+                && let Some(ip) = &reverse_ip
+            {
                 let mut error = None;
                 store.with_read(|index| {
                     // RFC 1035 §3.3.12: PTR RDATA points to another domain name.

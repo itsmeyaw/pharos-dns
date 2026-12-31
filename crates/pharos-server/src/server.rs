@@ -336,6 +336,33 @@ impl<C: Chain> Handler for Server<C> {
     fn udp_workers(&self) -> usize {
         self.udp_workers
     }
+    fn record_unhandled(
+        &self,
+        wire: &[u8],
+        peer: SocketAddr,
+        protocol: Protocol,
+        response: &[u8],
+        start: Instant,
+    ) {
+        if let Ok(query) = pharos_proto::Message::parse(wire) {
+            let rcode =
+                pharos_proto::Message::parse(response).map_or(0, |message| message.rcode().0);
+            if rcode != Rcode::BADVERS.0
+                && let Some(dropped) = &self.dropped
+            {
+                dropped.record(
+                    query.questions().next().map_or(0, |q| q.qtype.0),
+                    protocol == Protocol::Tcp,
+                    peer_is_ipv6(peer),
+                    query.opt().is_some_and(|opt| opt.dnssec_ok()),
+                    wire.len(),
+                    response.len(),
+                    rcode,
+                    start.elapsed().as_secs_f64(),
+                );
+            }
+        }
+    }
     fn parallel_query(
         &self,
         wire: &[u8],
@@ -489,24 +516,7 @@ impl<C: Chain> Server<C> {
         let mut query = match admit_with_update(wire, self.allow_non_in, allow_update, response) {
             Admission::Query(query) => query,
             Admission::Respond => {
-                if let Ok(query) = pharos_proto::Message::parse(wire) {
-                    let rcode = pharos_proto::Message::parse(response)
-                        .map_or(0, |message| message.rcode().0);
-                    if rcode != Rcode::BADVERS.0
-                        && let Some(dropped) = &self.dropped
-                    {
-                        dropped.record(
-                            query.questions().next().map_or(0, |q| q.qtype.0),
-                            protocol == Protocol::Tcp,
-                            peer_is_ipv6(peer),
-                            query.opt().is_some_and(|opt| opt.dnssec_ok()),
-                            wire.len(),
-                            response.len(),
-                            rcode,
-                            start.elapsed().as_secs_f64(),
-                        );
-                    }
-                }
+                self.record_unhandled(wire, peer, protocol, response, start);
                 return Action::Respond;
             }
             Admission::Drop => return Action::Drop,

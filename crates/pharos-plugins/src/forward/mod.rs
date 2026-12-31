@@ -11,7 +11,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use pharos_proto::{Message, Name, NameRef, Rcode, TsigRecord, Type};
+use pharos_proto::{Message, Name, NameRef, Rcode};
 use pharos_server::{
     Context, Next, Outcome, Plugin, Protocol,
     metrics::ForwardMetrics,
@@ -50,11 +50,6 @@ enum QueryMode {
     Unsigned,
     UnsignedEcs,
     Signed,
-}
-
-fn should_preserve_tsig_response(query_signed: bool, response: &[u8]) -> bool {
-    // RFC 8945 §5.5: Preserve a parseable TSIG response only for a signed forwarded Query.
-    query_signed && TsigRecord::parse(response).is_ok()
 }
 
 /// Multiple forward Directives form one contiguous Plugin Chain segment.
@@ -446,8 +441,8 @@ impl Plugin for Forward {
             } else {
                 original_query
             };
-            // RFC 8945 §5.5: Preserve upstream TSIG only for a TSIG-bearing client Query.
-            let query_signed = cx.query.additionals().any(|rr| rr.rtype == Type::TSIG);
+            // RFC 8945 §5.5, RFC 2931 §3.1: Preserve an upstream signature only for a signed client Query.
+            let query_signed = proxy::has_transaction_security(&cx.query);
             let query_has_ecs = if query_signed {
                 false
             } else if cx.query.wire_changed() {
@@ -483,6 +478,24 @@ impl Plugin for Forward {
                 }
                 Policy::Sequential => {}
             }
+            // A DoQ Upstream that cannot carry a signed Query has not failed: leave it out of this Query's order.
+            // RFC 5936 §2.2: not for a transfer, of which only the first Message is relayed.
+            if query_signed
+                && proxy::doq_breaks_signature(&cx.query)
+                && !proxy::is_transfer(&cx.query)
+            {
+                order.retain(|&upstream| {
+                    !stanza.proxies[upstream]
+                        .proxy
+                        .as_ref()
+                        .is_some_and(Proxy::uses_quic)
+                });
+                if order.is_empty() {
+                    // RFC 1035 §4.1.1: NOTIMP when the server does not support the requested kind of Query.
+                    return Outcome::Unanswered(Rcode::NOTIMP);
+                }
+            }
+            let count = order.len();
             // CoreDNS v1.15.0 plugin/forward/forward.go ServeDNS: the time of the first Query to an Upstream is the dnstap query time.
             #[cfg(feature = "plugin-dnstap")]
             let tapped_at = (!self.taps.is_empty()).then(std::time::SystemTime::now);
@@ -504,7 +517,7 @@ impl Plugin for Forward {
                 ..stanza.options
             };
             upstream_attempts.clear();
-            upstream_attempts.resize(count, 0);
+            upstream_attempts.resize(stanza.proxies.len(), 0);
             let mut i = 0;
             let mut fails = 0;
             let mut failovers = 0;
@@ -522,6 +535,10 @@ impl Plugin for Forward {
                     .any(|&upstream| upstream_attempts[upstream] < attempt_limit)
             {
                 if i == count {
+                    // With an Upstream left out, each of the others gets the Query once.
+                    if count < stanza.proxies.len() {
+                        break;
+                    }
                     i = 0;
                     fails = 0;
                 }
@@ -539,7 +556,7 @@ impl Plugin for Forward {
                     if stanza.failfast {
                         break;
                     }
-                    upstream_index = random(count);
+                    upstream_index = order[random(count)];
                     upstream = &stanza.proxies[upstream_index];
                 }
                 if upstream_attempts[upstream_index] >= attempt_limit {
@@ -625,16 +642,20 @@ impl Plugin for Forward {
                         continue;
                     }
                 };
-                let (mut rcode, mut answer_count, mut preserve_tsig_response) = {
+                let (mut rcode, mut answer_count, mut preserve_signed_response, mut tsig) = {
                     let response =
                         Message::parse(&wire[..exchange.len]).expect("proxy validated Response");
                     (
                         response.rcode(),
                         response.answer_count(),
-                        should_preserve_tsig_response(
+                        proxy::should_preserve_signed_response(
                             matches!(query_mode, QueryMode::Signed),
-                            &wire[..exchange.len],
+                            &response,
                         ),
+                        response
+                            .ad()
+                            .then(|| proxy::final_tsig(&response))
+                            .flatten(),
                     )
                 };
                 // RFC 7871 §7.1.3: Keep the original REFUSED candidate when fallback fails.
@@ -665,9 +686,13 @@ impl Plugin for Forward {
                                 .expect("proxy validated ECS-free Response");
                             rcode = response.rcode();
                             answer_count = response.answer_count();
-                            preserve_tsig_response = should_preserve_tsig_response(
+                            tsig = response
+                                .ad()
+                                .then(|| proxy::final_tsig(&response))
+                                .flatten();
+                            preserve_signed_response = proxy::should_preserve_signed_response(
                                 matches!(query_mode, QueryMode::Signed),
-                                &wire[..exchange.len],
+                                &response,
                             );
                         }
                         _ => use_refused_fallback = true,
@@ -694,9 +719,8 @@ impl Plugin for Forward {
                 }
                 if use_refused_fallback {
                     // RFC 8945 §§4.3, 5.3.1: Rewriting the Response invalidates its TSIG MAC.
-                    if !preserve_tsig_response {
-                        // RFC 4035 §4.6: Ignore AD from an upstream without a secure channel.
-                        cx.response[3] &= !0x20;
+                    if !preserve_signed_response {
+                        proxy::clear_ad(cx.response, tsig);
                     }
                     // RFC 8945 §5.5: Listener clears AD if it re-signs this forwarded Response.
                     cx.metadata.mark_forwarded_response();
@@ -710,9 +734,8 @@ impl Plugin for Forward {
                 cx.response.extend_from_slice(answer);
                 // RFC 8945 §§4.3, 5.3.1: Rewriting the Response invalidates its TSIG MAC.
                 // RFC 2535 §6.1: Clear AD from forwarded responses without transaction security.
-                if !preserve_tsig_response {
-                    // RFC 4035 §4.6: Ignore AD from an upstream without a secure channel.
-                    cx.response[3] &= !0x20;
+                if !preserve_signed_response {
+                    proxy::clear_ad(cx.response, tsig);
                 }
                 // RFC 8945 §5.5: Listener clears AD if it re-signs this forwarded Response.
                 cx.metadata.mark_forwarded_response();

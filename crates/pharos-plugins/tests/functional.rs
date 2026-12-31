@@ -484,3 +484,11 @@ mod whoami {
     #[path = "whoami.rs"]
     mod cases;
 }
+
+#[cfg(all(
+    feature = "plugin-file",
+    feature = "plugin-tls",
+    feature = "plugin-transfer"
+))]
+#[path = "functional/xot.rs"]
+mod xot;

@@ -937,6 +937,17 @@ pub trait Handler: Send + Sync + 'static {
     ) -> impl Future<Output = Action> + Send {
         self.handle_shared(query, peer, protocol, response)
     }
+
+    /// Record a Query that the Listener answered with `response` without calling this Handler.
+    fn record_unhandled(
+        &self,
+        _query: &[u8],
+        _peer: SocketAddr,
+        _protocol: Protocol,
+        _response: &[u8],
+        _start: std::time::Instant,
+    ) {
+    }
 }
 
 /// A DNS Listener serving UDP and TCP on the same address.
@@ -1503,6 +1514,18 @@ impl<H: Handler> Handler for Swappable<H> {
     }
     fn udp_workers(&self) -> usize {
         self.0.load().udp_workers()
+    }
+    fn record_unhandled(
+        &self,
+        query: &[u8],
+        peer: SocketAddr,
+        protocol: Protocol,
+        response: &[u8],
+        start: std::time::Instant,
+    ) {
+        self.0
+            .load()
+            .record_unhandled(query, peer, protocol, response, start);
     }
     fn parallel_query(&self, query: &[u8], peer: SocketAddr) -> Option<watch::Receiver<bool>> {
         self.0.load().parallel_query(query, peer)
