@@ -2213,3 +2213,50 @@ async fn compact_denial_replaces_the_stored_wildcard_proofs() {
         verify_signatures(&reply.authorities().collect::<Vec<_>>());
     }
 }
+
+// RFC 4035 §2.4: the parent Zone signs a DS RRset and the NSEC that denies one at the cut, also when
+// this server signs the child Zone too.
+#[cfg(feature = "plugin-file")]
+#[tokio::test]
+async fn ds_and_its_denial_are_signed_by_the_parent_zone() {
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dnssec");
+    let text = format!(
+        "miek.nl:0 {{\n dnssec miek.nl sub.miek.nl secure.miek.nl {{\n key file {fixtures}/Kmiek.nl.+013+59725 {fixtures}/Ksub.miek.nl.+013+59725 {fixtures}/Ksecure.miek.nl.+013+59725\n }}\n file {fixtures}/denial.zone\n}}"
+    );
+    let blocks = configure::<Chain>(&parse("Corefile", &text).unwrap(), directives()).unwrap();
+    let (mut listeners, _) = pharos_plugins::servers(blocks).unwrap();
+    let server = listeners.drain().next().unwrap().1;
+    // (QNAME, section with the signed records, the type it must cover)
+    for (qname, section, covered) in [
+        ("secure.miek.nl.", Section::Answer, Type::DS),
+        ("sub.miek.nl.", Section::Authority, Type::NSEC),
+    ] {
+        let wire = ask(&server, &do_query(&name(qname), Type::DS, Class::IN)).await;
+        let reply = Message::parse(&wire).unwrap();
+        let records: Vec<_> = if section == Section::Answer {
+            reply.answers().collect()
+        } else {
+            reply.authorities().collect()
+        };
+        let signers: Vec<_> = records
+            .iter()
+            .filter_map(|rr| match rr.data().unwrap() {
+                pharos_proto::Rdata::Rrsig {
+                    type_covered,
+                    signer,
+                    ..
+                } if type_covered == covered => Some(signer.to_name()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(signers, [name("miek.nl.")], "{qname}");
+        if covered == Type::NSEC {
+            // RFC 4035 §2.3: the parent's NSEC at a delegation asserts NS and no SOA.
+            let [(owner, _, bitmap, ..)] = &nsec_records(&reply)[..] else {
+                panic!("{qname}: expected one NSEC")
+            };
+            assert_eq!(*owner, name(qname));
+            assert_eq!(bitmap[2] & 0x22, 0x20, "{bitmap:?}");
+        }
+    }
+}

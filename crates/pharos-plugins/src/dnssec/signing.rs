@@ -276,7 +276,12 @@ impl Dnssec {
             // RFC 6604 §3: with no known last name there is none to prove; a name in the middle of
             // the chain has a CNAME.
             last.and_then(|last| {
-                let zone = self.zone_for(last).filter(|zone| self.has_key(zone))?;
+                // RFC 4035 §3.1.4.1: the parent Zone denies a DS; with no signed parent here, the
+                // child's Apex does.
+                let parent = (question.qtype == Type::DS)
+                    .then(|| self.parent_zone(last))
+                    .flatten();
+                let zone = parent.or_else(|| self.zone_for(last).filter(|z| self.has_key(z)))?;
                 Some((last, zone))
             })
         } else if referral && !message.authorities().any(|rr| rr.rtype == Type::DS) {
@@ -417,6 +422,21 @@ impl Dnssec {
             };
             found && self.zone_for(rr.name) == Some(zone)
         };
+        // RFC 4035 §2.4: the parent Zone signs DS, and the NSEC that denies it, as for a Referral.
+        let zone_of = |section, rtype, owner: NameRef<'_>| {
+            let at_cut = referral && section == Section::Authority;
+            let denies_ds = question.qtype == Type::DS
+                && section == Section::Authority
+                && rtype == Type::NSEC
+                && last == Some(owner);
+            if rtype == Type::DS || at_cut {
+                self.parent_zone(owner)
+            } else if denies_ds {
+                self.parent_zone(owner).or_else(|| self.zone_for(owner))
+            } else {
+                self.zone_for(owner)
+            }
+        };
         // RFC 4035 §3.1.1: Keep each Answer/Authority signature beside its covered RRset.
         for (section, records) in [
             (Section::Answer, message.answers()),
@@ -532,7 +552,7 @@ impl Dnssec {
                         {
                             continue;
                         }
-                        let Some(zone) = self.zone_for(rr.name) else {
+                        let Some(zone) = zone_of(section, rr.rtype, rr.name) else {
                             continue;
                         };
                         let group: Vec<_> = records
@@ -617,12 +637,7 @@ impl Dnssec {
                 if rrset_complete
                     && !matches!(rr.rtype, Type::RRSIG | Type::OPT | Type::TSIG)
                     && signs_section(section, rr.rtype, rr.name)
-                    // RFC 4035 §2.4: the parent Zone signs the DS and NSEC at a delegation.
-                    && let Some(zone) = if referral && section == Section::Authority {
-                        self.parent_zone(rr.name)
-                    } else {
-                        self.zone_for(rr.name)
-                    }
+                    && let Some(zone) = zone_of(section, rr.rtype, rr.name)
                 {
                     let (signed, omitted) = self.sign_set(
                         &mut builder,
