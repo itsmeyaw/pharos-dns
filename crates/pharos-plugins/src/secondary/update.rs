@@ -632,6 +632,9 @@ async fn refresh(shared: &Arc<Shared>, zone: &Arc<SecondaryZone>) {
             Duration::from_secs(10)
         };
         let wait = delay.min(limit);
+        // RFC 1034 §4.3.5 sets no jitter; it keeps Zones that share a dead Primary Server apart.
+        let spread = u16::try_from(wait.as_millis()).unwrap_or(u16::MAX);
+        let wait = wait + Duration::from_millis(random_delay(spread.clamp(1, 2000)).into());
         // RFC 9432 §5.1: Log transfer failures with errors to identify broken catalogs.
         pharos_server::logging::log(
             "WARN",
